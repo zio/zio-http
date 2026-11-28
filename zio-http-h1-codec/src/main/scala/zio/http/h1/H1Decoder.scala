@@ -71,7 +71,8 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   /** Per-message accumulators, cleared by [[resetMessage]] after every emit. */
   private var method: String                 = null
   private var target: String                 = null
-  private val headerFields                   = ListBuffer.empty[H1Header]
+  private val headerBlockBuilder             = new H1HeaderBlock.Builder
+  private var headersStart                   = 0
   private var headerCount                    = 0
   private var headerSectionBytes             = 0
   private var currentHeaders: H1Headers      = H1Headers.Empty
@@ -179,14 +180,15 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
 
   private def stepReqLine(): Either[H1Error, Boolean] =
     scanLine(limits.maxRequestLineLength, H1Error.LineTooLong("request line exceeds the bound")) match {
-      case H1Decoder.LineBlocked              => Right(false)
-      case H1Decoder.LineFailed(error)        => Left(error)
-      case H1Decoder.LineFound(content, next) =>
-        parseRequestLine(content) match {
+      case H1Decoder.LineBlocked                               => Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        parseRequestLine(latin1(contentStart, contentEnd)) match {
           case Left(error)                         => Left(error)
           case Right((parsedMethod, parsedTarget)) =>
             method = parsedMethod
             target = parsedTarget
+            headersStart = next
             lineStart = next
             scanFrom = next
             reqState = H1Decoder.Headers
@@ -197,30 +199,35 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   private def stepHeaders(): Either[H1Error, Boolean] = {
     val bound = limits.maxHeaderSectionBytes - headerSectionBytes - 2
     scanLine(bound, H1Error.HeaderSectionTooLarge("header section exceeds the bound")) match {
-      case H1Decoder.LineBlocked              => Right(false)
-      case H1Decoder.LineFailed(error)        => Left(error)
-      case H1Decoder.LineFound(content, next) =>
-        if (content.isEmpty) {
+      case H1Decoder.LineBlocked                               => Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) {
+          currentHeaders = H1Headers.fromBlock(headerBlockBuilder.result(buffer, headersStart, contentStart))
           lineStart = next
           scanFrom = next
           reqState = H1Decoder.AfterHeaders
           Right(true)
         } else
-          parseHeaderField(content) match {
-            case Left(error)  => Left(error)
-            case Right(field) =>
-              headerSectionBytes += content.length + 2
+          parseHeaderFieldRange(contentStart, contentEnd) match {
+            case Left(error)                                               => Left(error)
+            case Right((nameOffset, nameLength, valueOffset, valueLength)) =>
+              headerSectionBytes += (contentEnd - contentStart) + 2
               headerCount += 1
-              if (field.name.length > limits.maxHeaderNameLength)
-                Left(H1Error.HeaderNameTooLong("header name exceeds the bound: '" + field.name + "'"))
-              else if (field.value.length > limits.maxHeaderValueLength)
+              if (nameLength > limits.maxHeaderNameLength)
+                Left(
+                  H1Error.HeaderNameTooLong(
+                    "header name exceeds the bound: '" + latin1(nameOffset, nameOffset + nameLength) + "'",
+                  ),
+                )
+              else if (valueLength > limits.maxHeaderValueLength)
                 Left(H1Error.HeaderValueTooLong("header value exceeds the bound"))
               else if (headerSectionBytes > limits.maxHeaderSectionBytes)
                 Left(H1Error.HeaderSectionTooLarge("header section exceeds the bound"))
               else if (headerCount > limits.maxHeaderCount)
                 Left(H1Error.TooManyHeaders("too many header fields"))
               else {
-                headerFields += field
+                headerBlockBuilder.add(nameOffset, nameLength, valueOffset, valueLength)
                 lineStart = next
                 scanFrom = next
                 Right(true)
@@ -230,7 +237,6 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   }
 
   private def stepAfterHeaders(messages: ListBuffer[H1Request]): Either[H1Error, Boolean] = {
-    currentHeaders = H1Headers(headerFields.toList)
     validateRequestHost(target, currentHeaders) match {
       case Left(error) => Left(error)
       case Right(())   =>
@@ -285,14 +291,14 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
 
   private def stepChunkSize(): Either[H1Error, Boolean] =
     scanLine(limits.maxChunkLineLength, H1Error.LineTooLong("chunk-size line exceeds the bound")) match {
-      case H1Decoder.LineBlocked              => Right(false)
-      case H1Decoder.LineFailed(error)        => Left(error)
-      case H1Decoder.LineFound(content, next) =>
-        if (content.isEmpty) Left(H1Error.InvalidMessage("empty chunk-size line"))
-        else if (content.length > limits.maxChunkLineLength)
+      case H1Decoder.LineBlocked                               => Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) Left(H1Error.InvalidMessage("empty chunk-size line"))
+        else if (contentEnd - contentStart > limits.maxChunkLineLength)
           Left(H1Error.LineTooLong("chunk-size line exceeds the bound"))
         else
-          H1Validation.parseChunkSize(content) match {
+          H1Validation.parseChunkSize(latin1(contentStart, contentEnd)) match {
             case Left(error) => Left(error)
             case Right(size) =>
               if (size > limits.maxUndecodedBytes.toLong)
@@ -340,10 +346,10 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   private def stepChunkTrailer(messages: ListBuffer[H1Request]): Either[H1Error, Boolean] = {
     val bound = limits.maxTrailerSectionBytes - trailerSectionBytes - 2
     scanLine(bound, H1Error.TrailerSectionTooLarge("trailer section exceeds the bound")) match {
-      case H1Decoder.LineBlocked              => Right(false)
-      case H1Decoder.LineFailed(error)        => Left(error)
-      case H1Decoder.LineFound(content, next) =>
-        if (content.isEmpty) {
+      case H1Decoder.LineBlocked                               => Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) {
           val parsed      = trailerFields.toList
           val unannounced = parsed.find(header => !announcedTrailers.contains(header.name.toLowerCase))
           unannounced match {
@@ -353,10 +359,10 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
               Right(true)
           }
         } else
-          parseHeaderField(content) match {
+          parseHeaderField(latin1(contentStart, contentEnd)) match {
             case Left(error)  => Left(error)
             case Right(field) =>
-              trailerSectionBytes += content.length + 2
+              trailerSectionBytes += (contentEnd - contentStart) + 2
               trailerCount += 1
               if (field.name.equalsIgnoreCase("Content-Length") || field.name.equalsIgnoreCase("Transfer-Encoding"))
                 Left(H1Error.AmbiguousFraming("framing header inside trailers: '" + field.name + "'"))
@@ -409,7 +415,7 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
         scannedBytesCount += 1L
         val contentLength = i - lineStart
         scannedBytesCount += contentLength.toLong
-        return H1Decoder.LineFound(latin1(lineStart, i), i + 2)
+        return H1Decoder.LineFound(lineStart, i, i + 2)
       }
       if (i + 1 - lineStart > bound)
         return H1Decoder.LineFailed(boundError)
@@ -436,7 +442,8 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     scanFrom = start
     method = null
     target = null
-    headerFields.clear()
+    headerBlockBuilder.reset()
+    headersStart = 0
     headerCount = 0
     headerSectionBytes = 0
     currentHeaders = H1Headers.Empty
@@ -483,6 +490,8 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
       scanFrom -= start
       bodyStart -= start
       dataStart -= start
+      headersStart -= start
+      headerBlockBuilder.rebase(start)
       start = 0
       compactionCount += 1L
     }
@@ -764,6 +773,46 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     else Right(Some(H1ParsedHeaders(H1Headers(fields.result()), cursor)))
   }
 
+  /**
+   * Validates a field line in place and returns `(nameOffset, nameLength,
+   * valueOffset, valueLength)` as absolute buffer positions with the value
+   * OWS-trimmed. Mirrors [[parseHeaderField]] but never materialises a
+   * `String`; the decoder keeps the section as one byte block.
+   */
+  private def parseHeaderFieldRange(start: Int, end: Int): Either[H1Error, (Int, Int, Int, Int)] = {
+    val first      = buffer(start) & 0xff
+    if (first == ' ' || first == '\t')
+      return Left(H1Error.InvalidMessage("obs-fold continuation is forbidden"))
+    var colon      = start
+    while (colon < end && buffer(colon) != ':') colon += 1
+    if (colon >= end || colon == start) return Left(H1Error.InvalidMessage("header field without a colon"))
+    val before     = buffer(colon - 1) & 0xff
+    if (before == ' ' || before == '\t')
+      return Left(H1Error.InvalidMessage("whitespace before the header colon"))
+    var i          = start
+    while (i < colon) {
+      if (!H1Validation.isTokenByte(buffer(i)))
+        return Left(H1Error.InvalidMessage("invalid header name: '" + latin1(start, colon) + "'"))
+      i += 1
+    }
+    var valueStart = colon + 1
+    var valueEnd   = end
+    while (valueStart < valueEnd && isOWS(buffer(valueStart))) valueStart += 1
+    while (valueEnd > valueStart && isOWS(buffer(valueEnd - 1))) valueEnd -= 1
+    i = valueStart
+    while (i < valueEnd) {
+      if (!H1Validation.isHeaderValueByte(buffer(i)))
+        return Left(H1Error.InvalidMessage("invalid header value"))
+      i += 1
+    }
+    Right((start, colon - start, valueStart, valueEnd - valueStart))
+  }
+
+  private def isOWS(b: Byte): Boolean = {
+    val value = b & 0xff
+    value == ' ' || value == '\t'
+  }
+
   private def parseHeaderField(content: String): Either[H1Error, H1Header] = {
     val first  = if (content.isEmpty) ' ' else content.charAt(0)
     if (first == ' ' || first == '\t') return Left(H1Error.InvalidMessage("obs-fold continuation is forbidden"))
@@ -990,7 +1039,7 @@ private[h1] object H1Decoder {
   case object ChunkTrailer extends RequestState
 
   sealed trait LineResult
-  case object LineBlocked                                extends LineResult
-  final case class LineFound(content: String, next: Int) extends LineResult
-  final case class LineFailed(error: H1Error)            extends LineResult
+  case object LineBlocked                                                   extends LineResult
+  final case class LineFound(contentStart: Int, contentEnd: Int, next: Int) extends LineResult
+  final case class LineFailed(error: H1Error)                               extends LineResult
 }

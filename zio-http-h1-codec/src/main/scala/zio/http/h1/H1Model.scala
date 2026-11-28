@@ -28,15 +28,69 @@ object H1Header {
   }
 }
 
-final case class H1Headers(fields: List[H1Header]) {
-  def headerValues(name: String): List[String] =
-    fields.collect { case H1Header(n, v) if n.equalsIgnoreCase(name) => v }
+/**
+ * A decoded header section. The decoder emits the slice-backed
+ * [[H1Headers.Slices]] variant, which materialises a `String` only on access;
+ * constructed headers (responses, tests, the encoder) use [[H1Headers.Eager]].
+ * Both variants compare equal when they carry the same fields, so the eager
+ * view is a drop-in oracle for the slice form.
+ */
+sealed abstract class H1Headers {
+  def fields: List[H1Header]
 
-  def contains(name: String): Boolean = fields.exists(_.name.equalsIgnoreCase(name))
+  def headerValues(name: String): List[String]
+
+  def contains(name: String): Boolean
+
+  /**
+   * The retained block for slice-backed headers; [[H1HeaderBlock.Empty]] for
+   * eager ones.
+   */
+  def headerBlock: H1HeaderBlock
+
+  def isSliceBacked: Boolean
+
+  final override def equals(other: Any): Boolean =
+    other match {
+      case that: H1Headers => (this eq that) || fields == that.fields
+      case _               => false
+    }
+
+  final override def hashCode(): Int = fields.hashCode()
+
+  final override def toString: String = fields.mkString("H1Headers(", ", ", ")")
 }
 
 object H1Headers {
-  val Empty: H1Headers = H1Headers(Nil)
+  final class Eager(val fields: List[H1Header]) extends H1Headers {
+    def headerValues(name: String): List[String] =
+      fields.collect { case H1Header(n, v) if n.equalsIgnoreCase(name) => v }
+
+    def contains(name: String): Boolean = fields.exists(_.name.equalsIgnoreCase(name))
+
+    def headerBlock: H1HeaderBlock = H1HeaderBlock.Empty
+
+    def isSliceBacked: Boolean = false
+  }
+
+  final class Slices(private[h1] val block: H1HeaderBlock) extends H1Headers {
+    def fields: List[H1Header] = block.fields
+
+    def headerValues(name: String): List[String] = block.headerValues(name)
+
+    def contains(name: String): Boolean = block.contains(name)
+
+    def headerBlock: H1HeaderBlock = block
+
+    def isSliceBacked: Boolean = true
+  }
+
+  def apply(fields: List[H1Header]): H1Headers = new Eager(fields)
+
+  private[h1] def fromBlock(block: H1HeaderBlock): H1Headers =
+    if (block.isEmpty) Empty else new Slices(block)
+
+  val Empty: H1Headers = new Eager(Nil)
 }
 
 sealed trait H1BodyFraming extends Product with Serializable
@@ -99,6 +153,19 @@ private[h1] object H1Validation {
       i += 1
     }
     true
+  }
+
+  /**
+   * Byte-level twin of [[isTokenChar]]; the decoder validates names in place.
+   */
+  def isTokenByte(b: Byte): Boolean = isTokenChar((b & 0xff).toChar)
+
+  /**
+   * Byte-level twin of [[isHeaderValue]]: rejects controls, DEL and obs-text.
+   */
+  def isHeaderValueByte(b: Byte): Boolean = {
+    val value = b & 0xff
+    value >= 0x20 && value != 0x7f && value < 0x80
   }
 
   def isReasonPhrase(s: String): Boolean = {
