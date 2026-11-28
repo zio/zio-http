@@ -101,8 +101,28 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   private[h1] def scannedBytes: Long = scannedBytesCount
 
   def feed(bytes: Chunk[Byte]): Either[H1Error, List[H1Request]] = {
-    if (poisonedFlag) return Left(H1Error.DecoderPoisoned())
-    append(bytes)
+    if (poisonedFlag) Left(H1Error.DecoderPoisoned())
+    else {
+      append(bytes)
+      drainRequests()
+    }
+  }
+
+  /**
+   * Array-slice entry point for socket reads: appends `bytes[offset, offset +
+   * length)` directly, so a caller can feed a reused read buffer without the
+   * `Arrays.copyOf` + `Chunk.fromArray` pair [[feed]] needs. Shares the request
+   * state machine and error behaviour with [[feed]].
+   */
+  def feed(bytes: Array[Byte], offset: Int, length: Int): Either[H1Error, List[H1Request]] = {
+    if (poisonedFlag) Left(H1Error.DecoderPoisoned())
+    else {
+      append(bytes, offset, length)
+      drainRequests()
+    }
+  }
+
+  private def drainRequests(): Either[H1Error, List[H1Request]] = {
     val messages = ListBuffer.empty[H1Request]
     var failure  = Option.empty[H1Error]
     var running  = true
@@ -468,7 +488,25 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     }
 
   private def append(bytes: Chunk[Byte]): Unit = {
-    val needed = (end - start) + bytes.length
+    val length = bytes.length
+    ensureAppendCapacity(length)
+    if (length > 0) bytes.copyToArray(buffer, end, length)
+    end += length
+  }
+
+  private def append(bytes: Array[Byte], offset: Int, length: Int): Unit = {
+    ensureAppendCapacity(length)
+    if (length > 0) System.arraycopy(bytes, offset, buffer, end, length)
+    end += length
+  }
+
+  /**
+   * Makes room for `length` more bytes after the live window. Compaction and
+   * cursor rebasing stay identical to the pre-slice byte-loop append; only the
+   * copy itself is a bulk move.
+   */
+  private def ensureAppendCapacity(length: Int): Unit = {
+    val needed = (end - start) + length
     if (needed > buffer.length) {
       var capacity = buffer.length * 2
       while (capacity < needed) capacity *= 2
@@ -477,12 +515,6 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
       buffer = grown
       end = end - start
       start = 0
-    }
-    var i      = 0
-    while (i < bytes.length) {
-      buffer(end) = bytes(i)
-      end += 1
-      i += 1
     }
   }
 
