@@ -1024,8 +1024,8 @@ object ZClient extends ZClientPlatformSpecific {
     def ssl(ssl: ClientSSLConfig): Config = self.copy(ssl = Some(ssl))
 
     /**
-     * Returns a config with a connection pool of `size` connections for each
-     * location (scheme, host and port).
+     * Returns a config with a connection pool of at most `size` connections for
+     * each location (scheme, host and port). Connections are opened on demand.
      */
     def fixedConnectionPool(size: Int): Config =
       self.copy(connectionPool = ConnectionPoolConfig.Fixed(size))
