@@ -72,6 +72,8 @@ val routes = Routes(
 }
 ```
 
+To map each case of your own error type to its own status code, see [How to Map Domain Errors to HTTP Responses](../guides/map-domain-errors-to-http-responses.md).
+
 ## Request Context
 
 Handlers can access contextual information through:

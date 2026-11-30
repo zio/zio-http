@@ -195,6 +195,8 @@ trait Routes[-Env, +Err] {
 }
 ```
 
+For a step-by-step walkthrough that maps a sealed trait of domain errors to status codes, see [How to Map Domain Errors to HTTP Responses](../../guides/map-domain-errors-to-http-responses.md).
+
 ## Running an App
 
 ZIO HTTP server needs `Routes[Env, Response]` for running, so routes that have a `Response` as the error type.

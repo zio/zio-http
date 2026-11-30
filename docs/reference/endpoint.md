@@ -504,6 +504,8 @@ val endpoint: Endpoint[Int, (Int, Header.Authorization), AppError, Book, AuthTyp
 
 The `Endpoint#outErrors` method takes a list of `HttpCodec` that describes the error types and their corresponding status codes.
 
+For a step-by-step walkthrough that compares this approach with mapping errors on `Routes`, see [How to Map Domain Errors to HTTP Responses](../guides/map-domain-errors-to-http-responses.md).
+
 <details>
 <summary><b>Full Implementation Showcase</b></summary>
 
