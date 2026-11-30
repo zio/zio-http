@@ -409,7 +409,7 @@ lazy val zioHttpExample = (project in file("zio-http-example"))
       "dev.zio" %% "zio-metrics-connectors-prometheus" % "2.6.0",
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpCli, zioHttpGen, zioHttpDatastarSdk)
+  .dependsOn(zioHttpJVM, zioHttpCli, zioHttpGen, zioHttpDatastarSdk, zioHttpMetrics)
 
 lazy val zioHttpExampleDatastarChat = (project in file("zio-http-example-datastar-chat"))
   .disablePlugins(ScalafixPlugin)
@@ -660,7 +660,7 @@ lazy val docs = project
       "JWT_CORE_VERSION"   -> JwtCoreVersion,
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk)
+  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk, zioHttpMetrics)
   .enablePlugins(WebsitePlugin)
   .dependsOn(zioHttpTestkit)
 

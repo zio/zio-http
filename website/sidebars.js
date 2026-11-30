@@ -238,6 +238,7 @@ const sidebars = {
   guides: [
     "guides/integration-with-zio-config",
     "guides/testing-http-apps",
+    "guides/expose-prometheus-metrics",
     {
        type: "category",
        collapsed: false,

@@ -273,6 +273,8 @@ libraryDependencies += "dev.zio" %% "zio-metrics-connectors-prometheus" % "2.3.1
 
 To integrate with other metrics systems, please refer to the [ZIO Metrics Connectors](https://zio.dev/zio-metrics-connectors/) documentation.
 
+The `zio-http-metrics` module wraps this middleware, the `/metrics` route, and the Prometheus layers into one call; see [How to Expose Prometheus Metrics](../../guides/expose-prometheus-metrics.md).
+
 ```scala mdoc:passthrough
 import utils._
 
