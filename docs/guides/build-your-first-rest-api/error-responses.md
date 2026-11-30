@@ -37,7 +37,7 @@ object ApiError {
 }
 ```
 
-Next, add a second helper next to `jsonResponse`, inside `object BooksApp`:
+Next, add a second helper below `jsonResponse`, inside `object BooksApp` (the snippet repeats `jsonResponse` for context, so add only `errorResponse`):
 
 ```scala mdoc:silent
 def jsonResponse[A](status: Status, value: A)(implicit schema: Schema[A]): Response =
@@ -83,7 +83,7 @@ final case class InMemoryBookRepo(books: Ref[Map[Int, Book]]) extends BookRepo {
 }
 ```
 
-`ZIO.fromOption(current.get(id))` turns the `Option` into an effect that succeeds with the book or fails when there is none, and `orElseFail(BookNotFound(id))` names that failure.
+`ZIO.fromOption(current.get(id))` turns the `Option` into an effect that succeeds with the book or fails when there is none, and `ZIO#orElseFail(BookNotFound(id))` names that failure.
 
 Now the handler for `GET /books/{id}` must deal with both outcomes. `ZIO#mapBoth` maps the failure and the success at once: the failure becomes a `404` error response, and the book becomes a `200` JSON response:
 
@@ -98,7 +98,7 @@ Method.GET / "books" / int("id") -> handler { (id: Int, _: Request) =>
 }
 ```
 
-Here is the payoff of typed errors: the compiler now makes sure we handle "not found". Try replacing `ZIO#mapBoth` with `map(book => jsonResponse(Status.Ok, book))`. The handler would then fail with a `BookNotFound` instead of a `Response`, and the program no longer compiles, because `Routes[BookRepo, Response]` only accepts handlers that fail with a `Response`.
+Here is the payoff of typed errors: the compiler now makes sure we handle "not found". Try replacing `ZIO#mapBoth` with `ZIO#map(book => jsonResponse(Status.Ok, book))`. The handler would then fail with a `BookNotFound` instead of a `Response`, and the program no longer compiles, because `Routes[BookRepo, Response]` only accepts handlers that fail with a `Response`.
 
 ## 3. Reject a Malformed Query Parameter
 
@@ -123,7 +123,7 @@ Line by line:
 
 - `req.query[Option[Int]]("limit")` reads and converts `limit`, returning an `Either`.
 - `ZIO.fromEither(...)` turns the `Either` into an effect that fails with the `Left` or succeeds with the `Right`.
-- `orElseFail(errorResponse(Status.BadRequest, ...))` replaces that failure with a `400` JSON error response, so the effect now fails with a `Response`.
+- `ZIO#orElseFail(errorResponse(Status.BadRequest, ...))` replaces that failure with a `400` JSON error response, so the effect now fails with a `Response`.
 - `limit.getOrElse(10)` keeps the default of `10` when `limit` is missing.
 
 ## 4. Explain a Bad Request Body

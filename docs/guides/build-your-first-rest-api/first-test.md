@@ -28,7 +28,7 @@ libraryDependencies += "dev.zio" %% "zio-test-sbt" % "@ZIO_VERSION@" % Test
 testFrameworks += new TestFramework("zio.test.sbt.ZTestFramework")
 ```
 
-The `% Test` suffix keeps both libraries out of the application itself, and the `testFrameworks` line tells sbt how to find and run ZIO tests. Tests live in their own folder, next to `main`: create `src/test/scala/BooksAppSpec.scala`.
+The `% Test` suffix keeps both libraries out of the application itself, and the `testFrameworks` line tells sbt how to find and run ZIO tests. Tests live in their own folder, next to `main`: create `src/test/scala/BooksAppSpec.scala`. The code in the next four sections goes into that file, below one `import zio.test._` and the `import zio.http._` and `import zio._` lines it needs.
 
 ```scala mdoc:invisible
 // The finished app from part 5. On this page, the tests call BooksApp.routes.

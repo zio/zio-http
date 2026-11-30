@@ -15,7 +15,7 @@ In this part, we give our API something to serve: a fixed list of books. We add 
 
 ## 1. Model the Books
 
-A REST API is about resources, and our resource is a book. Let's model it with a case class and a fixed list of three books, placed above `object BooksApp` and inside it:
+A REST API is about resources, and our resource is a book. Let's model it with a case class, which goes above `object BooksApp`, plus a fixed list of three books and a `describe` helper, which go inside it:
 
 ```scala mdoc:silent
 import zio._
@@ -41,7 +41,7 @@ The `Book` case class holds the four fields of a book, `books` is our in-memory 
 
 Query parameters are the `key=value` pairs after the `?` in a URL, as in `/books?author=William%20Gibson&limit=1`. They are optional by nature, so our route must work with or without them. We want two of them: `author` keeps only the books by that author, and `limit` caps the number of books returned.
 
-To read them, the handler needs the request itself. When a handler is a function that takes a `Request`, ZIO HTTP passes the incoming request to it. Add this route to the `Routes(...)` list:
+To read them, the handler needs the request itself. When a handler is a function that takes a `Request`, ZIO HTTP passes the incoming request to it. Add this route to the `Routes(...)` list; routes in the list are separated by commas:
 
 ```scala mdoc:compile-only
 Method.GET / "books" -> handler { (req: Request) =>

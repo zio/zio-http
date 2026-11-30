@@ -11,7 +11,7 @@ keywords:
   - "Service"
 ---
 
-At the end of part 3, `POST /books` answered `201 Created` but forgot the book right away, because our books lived in a fixed `List`. In this part, we move the books into a **service**: a small component with its own interface that owns the data and can change it safely while many requests run at the same time. We then hand the service to our routes with a **`ZLayer`**, ZIO's way of building a dependency once and giving it to the code that needs it.
+In part 3, `POST /books` answers `201 Created` but forgets the book right away, because our books live in a fixed `List`. In this part, we move the books into a **service**: a small component with its own interface that owns the data and can change it safely while many requests run at the same time. We then hand the service to our routes with a **`ZLayer`**, ZIO's way of building a dependency once and giving it to the code that needs it.
 
 ## 1. Describe the Service
 
@@ -87,7 +87,7 @@ object InMemoryBookRepo {
 }
 ```
 
-`Ref.make(...)` is an effect that creates the `Ref` with its first value, `map(InMemoryBookRepo(_))` wraps the `Ref` in our implementation, and `ZLayer.fromZIO(...)` turns that effect into a layer. Its type, `ULayer[BookRepo]`, says the layer needs nothing, cannot fail, and produces a `BookRepo`. The fixed `books` list inside `object BooksApp` is no longer needed, so you can delete it.
+`Ref.make(...)` is an effect that creates the `Ref` with its first value, `ZIO#map(InMemoryBookRepo(_))` wraps the `Ref` in our implementation, and `ZLayer.fromZIO(...)` turns that effect into a layer. Its type, `ULayer[BookRepo]`, says the layer needs nothing, cannot fail, and produces a `BookRepo`. The fixed `books` list inside `object BooksApp` is no longer needed, so you can delete it.
 
 ```scala mdoc:invisible
 // Setup from part 3, unchanged: the JSON helper.
@@ -134,7 +134,7 @@ Method.POST / "books" -> handler { (req: Request) =>
 
 ## 5. Provide the Layer
 
-Because the handlers now ask for a `BookRepo`, the type of our routes changes. The first type parameter of `Routes` lists what the routes need from the environment:
+Because the handlers now ask for a `BookRepo`, the type of our routes changes. The first type parameter of `Routes` lists what the routes need from the environment. Change the type of `routes` and keep the four routes we wrote above (`GET /health`, `GET /books`, `GET /books/{id}` and `POST /books`) inside it:
 
 ```scala
 val routes: Routes[BookRepo, Response] =

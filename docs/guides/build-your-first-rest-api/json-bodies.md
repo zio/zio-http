@@ -15,7 +15,7 @@ So far, our API answers with plain text, which is easy for people to read but aw
 
 ## 1. Derive a Schema for Each Type
 
-ZIO Schema comes with ZIO HTTP, so there is nothing to add to `build.sbt`. To give `Book` a schema, add a companion object that derives one. A client that creates a book doesn't know its id yet (the server assigns it), so we also add a `NewBook` type for the request body, without an `id` field:
+ZIO Schema comes with ZIO HTTP, so there is nothing to add to `build.sbt`. To give `Book` a schema, add a companion object right below the `Book` case class (the snippet repeats the case class for context) that derives one. A client that creates a book doesn't know its id yet (the server assigns it), so we also add a `NewBook` type for the request body, without an `id` field:
 
 ```scala mdoc:silent
 import zio._
@@ -61,7 +61,7 @@ Line by line:
 - `jsonResponse[A](status: Status, value: A)` works for any type `A`: a `Book`, a `List[Book]`, and later an error message.
 - `(implicit schema: Schema[A])` asks Scala to find the schema of `A`, such as the one we just derived for `Book`.
 - `Response(status, body = Body.json(value))` builds a response with the given status and the value encoded as JSON.
-- `contentType(MediaType.application.json)` adds the `content-type: application/json` header to the response.
+- `Response#contentType(MediaType.application.json)` adds the `content-type: application/json` header to the response.
 
 :::note
 `Body.json` marks the body itself as JSON, but a `Response` built with `Response(status, body = ...)` does not copy that into its headers, so we set the header ourselves.
@@ -108,7 +108,7 @@ Line by line:
 
 - `Method.POST / "books"` matches `POST` requests to `/books`; a `GET` to the same path still goes to our listing route.
 - `req.body.asJson[NewBook]` is an effect that decodes the body into a `NewBook`, or fails with an exception when the body is not a valid `NewBook`.
-- `orElseFail(Response.badRequest)` replaces that exception with a `400 Bad Request` response. Remember that `Server.serve` needs every failure to be a `Response`; this line makes it so.
+- `ZIO#orElseFail(Response.badRequest)` replaces that exception with a `400 Bad Request` response. Remember that `Server.serve` needs every failure to be a `Response`; this line makes it so.
 - `for { ... } yield ...` chains the steps: decode the body, then build the book, then answer. If decoding fails, the remaining steps are skipped and the server sends the `400` response.
 - `Book(books.size + 1, ...)` gives the new book the next id.
 - `jsonResponse(Status.Created, book)` answers `201 Created`, the status REST APIs use for a successfully created resource, with the new book as JSON.
@@ -168,7 +168,7 @@ Finally, ask for the book we just created:
 curl -i localhost:8080/books/4
 ```
 
-The answer is `404 Not Found`. Our `POST` route built the new book and sent it back, but `books` is a fixed `List`, so the book was never saved:
+The answer is `404 Not Found`. Our `POST` route built the new book and sent it back, but `books` is a fixed `List`, so the book is never saved:
 
 ```
 HTTP/1.1 404 Not Found

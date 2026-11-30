@@ -18,7 +18,7 @@ Welcome to the ZIO HTTP REST API tutorial! This tutorial is for Scala developers
 
 By the end of this tutorial, you will understand:
 
-- How a ZIO HTTP server turns a request into a response with `Routes` and handlers
+- How a ZIO HTTP server turns a request into a response with [`Routes`](../../reference/routing/routes.md) and handlers
 - How to read path parameters and query parameters from a request
 - How to send and receive JSON with ZIO Schema
 - How to share state between requests with a service provided by a `ZLayer`
