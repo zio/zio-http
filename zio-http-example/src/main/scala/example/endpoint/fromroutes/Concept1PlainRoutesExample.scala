@@ -21,7 +21,7 @@ import zio.http._
  */
 object Concept1PlainRoutesExample extends ZIOAppDefault {
 
-  val routes: Routes[MovieRepo, Response] =
+  val plainRoutes: Routes[MovieRepo, Response] =
     Routes(
       Method.GET / "movies"               -> handler { (req: Request) =>
         val year = req.query[Int]("year").toOption
@@ -43,5 +43,5 @@ object Concept1PlainRoutesExample extends ZIOAppDefault {
       },
     )
 
-  def run = Server.serve(routes).provide(Server.default, MovieRepo.layer)
+  def run = Server.serve(plainRoutes).provide(Server.default, MovieRepo.layer)
 }
