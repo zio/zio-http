@@ -268,4 +268,5 @@ All runnable code from this guide is in [`zio-http-example/src/main/scala/exampl
 - [Routes](../reference/routing/routes.md#handling-errors-in-routes) lists every error-handling method on `Routes`, including the ones that receive the `Cause` or the `Request`.
 - [Endpoint](../reference/endpoint.md#multiple-failure-outputs-endpointouterrors) covers error outputs in more depth, and its OpenAPI section shows how the declared errors appear in the generated documentation.
 - [Response](../reference/response/response.md) lists the constructors for building error responses by hand.
+- [Part 5: Error Responses](./build-your-first-rest-api/error-responses.md) of the Build Your First REST API tutorial introduces typed errors and JSON error bodies at a beginner's pace.
 - [Handler](../reference/handler.md#error-management) shows the `Handler` operators, such as `Handler#mapError`, for mapping errors in a single handler before it becomes a route.
