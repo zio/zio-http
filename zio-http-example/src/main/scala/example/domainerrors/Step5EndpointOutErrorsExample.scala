@@ -36,6 +36,12 @@ object Step5EndpointOutErrorsExample extends ZIOAppDefault {
         HttpCodec.error[BookOnLoan](Status.Conflict),
       )
 
+  val borrowBookEither: Endpoint[Int, Int, Either[BookOnLoan, BookNotFound], Book, AuthType.None] =
+    Endpoint(Method.POST / "books" / int("id") / "borrow")
+      .out[Book]
+      .outError[BookNotFound](Status.NotFound)
+      .outError[BookOnLoan](Status.Conflict)
+
   val endpointApp: Routes[Any, Response] =
     Routes(borrowBook.implement(id => BookRepo.borrow(id)))
 

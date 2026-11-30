@@ -17,7 +17,7 @@ We start with the shape most ZIO code already has, an effect that fails with a s
 
 ## The Problem
 
-Business logic written with ZIO usually reports expected failures in the error channel, as a type such as `IO[BookError, Book]`. HTTP clients do not see Scala types, though: they see a status code and a body. Something has to decide that a missing book is `404 Not Found` and that a book on loan is `409 Conflict`, and the server refuses to start until that decision is made, because `Server.serve` only accepts routes whose error type is `Response`.
+Business logic written with ZIO usually reports expected failures in the error channel, as a type such as `IO[BookError, Book]`. HTTP clients do not see Scala types, though: they see a status code and a body. Something has to decide that a missing book is `404 Not Found` and that a book on loan is `409 Conflict`, and the program does not compile until that decision is made, because `Server.serve` only accepts routes whose error type is `Response` or `Nothing`.
 
 Without a single place for that decision, the mapping tends to spread. Each handler catches its own errors and builds its own response, so the same `case BookNotFound(id) => ...` line is copied into every handler that looks up a book, and the copies drift apart: one returns `404` with a message, another returns `400`, a third returns `500` because someone called `orDie` to make the types line up. A client then gets different answers for the same failure depending on which URL it called, and adding a new error case means finding every copy.
 
@@ -101,7 +101,7 @@ val app: Routes[Any, Response] =
   }
 ```
 
-`Routes#handleError` returns `Routes[Any, Nothing]`: no error is left unhandled. We annotate the value as `Routes[Any, Response]`, the type `Server.serve` asks for, which `Nothing` satisfies. `Response.notFound` and `Response.error` both build a response with an error status and the given text, HTML-escaped, as the body.
+`Routes#handleError` returns `Routes[Any, Nothing]`: no error is left unhandled. We annotate the value as `Routes[Any, Response]`, which `Nothing` satisfies, and `Server.serve` accepts either error type. `Response.notFound` and `Response.error` both build a response with an error status and the given text, HTML-escaped, as the body.
 
 Because the match is over a sealed trait, the compiler checks it. If we add a third `BookError` case and forget to map it, Scala 2.13 warns `match may not be exhaustive` at the `routes.handleError` call, so the new error cannot silently fall through.
 
