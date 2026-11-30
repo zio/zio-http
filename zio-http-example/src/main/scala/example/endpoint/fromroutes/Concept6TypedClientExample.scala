@@ -22,7 +22,7 @@ object Concept6TypedClientExample extends ZIOAppDefault {
 
   val clientCalls: ZIO[Client & Scope, Nothing, Unit] =
     for {
-      client  <- ZIO.service[Client]
+      client <- ZIO.service[Client]
       executor = EndpointExecutor(client, url"http://localhost:8080")
       created <- executor(MovieEndpoints.createMovie(NewMovie("Perfect Days", 2023)))
       _       <- Console.printLine(s"created: $created").orDie

@@ -14,8 +14,8 @@ import zio.http.endpoint._
 /**
  * From Routes to Declarative Endpoints — 2. Describe a Route as an Endpoint
  *
- * The `GET /movies` route rewritten as an endpoint: first the description,
- * then its implementation.
+ * The `GET /movies` route rewritten as an endpoint: first the description, then
+ * its implementation.
  */
 object Concept2FirstEndpointExample extends ZIOAppDefault {
 

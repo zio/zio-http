@@ -14,8 +14,8 @@ import zio.http.endpoint.openapi._
 /**
  * From Routes to Declarative Endpoints — 4. Generate the OpenAPI Document
  *
- * Generates the OpenAPI document of the movie API from its endpoints and
- * prints it.
+ * Generates the OpenAPI document of the movie API from its endpoints and prints
+ * it.
  */
 object Concept4OpenAPIExample extends ZIOAppDefault {
 
