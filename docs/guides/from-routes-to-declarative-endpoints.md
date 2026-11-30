@@ -12,7 +12,7 @@ keywords:
   - "EndpointExecutor"
 ---
 
-Welcome! This tutorial is for Scala developers who can already write a small ZIO HTTP server with `Routes` and handlers, and who now want to describe their API once and get documentation and a client for free. You don't need any prior experience with the `Endpoint` API, OpenAPI or Swagger UI to follow along. If you have never written a ZIO HTTP route, start with the "Build Your First REST API" tutorial and come back here afterwards.
+Welcome! This tutorial is for Scala developers who can already write a small ZIO HTTP server with `Routes` and handlers, and who now want to describe their API once and get documentation and a client for free. You don't need any prior experience with the [`Endpoint`](../reference/endpoint.md) API, OpenAPI or Swagger UI to follow along. If you have never written a ZIO HTTP route, start with the "Build Your First REST API" tutorial and come back here afterwards.
 
 ## Learning Objectives
 
@@ -448,7 +448,7 @@ This is the moment to step back: `MovieEndpoints.getMovie` is a single value. Th
 
 ## Putting It Together
 
-The complete example combines everything in one program. It differs from the sections in two ways: the server and the client run in the same program, and the server starts with `Server.install` instead of `Server.serve`. `Server.install` returns as soon as the routes are installed, so the program can run the client calls of section 6 against its own server, and then waits with `ZIO.never` so you can keep exploring Swagger UI until you press Ctrl+C:
+The complete example combines everything in one program. It differs from the sections in these ways: the server and the client run in the same program, so one `provide` supplies `Server.default`, `MovieRepo.layer` and `Client.default` together. The server starts with `Server.install` instead of `Server.serve`, and `Server.install` returns the port as soon as the routes are installed, so the program prints the Swagger UI address, runs the client calls of section 6 with `ZIO.scoped` against its own server, and then waits with `ZIO.never` so you can keep exploring Swagger UI until you press Ctrl+C. It also writes the Swagger UI routes inline in `app` instead of in a separate `swaggerRoutes` value, and it does not print the OpenAPI document of section 4:
 
 ```scala mdoc:passthrough
 import utils._
