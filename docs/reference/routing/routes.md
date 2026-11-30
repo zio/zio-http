@@ -5,6 +5,10 @@ title: Routes
 
 `Routes` models a collection of routes, each of which is defined by a pattern and a handler. This data type can be thought of as modeling a routing table, which decides where to direct every endpoint in an API based on both method and path of the request.
 
+:::tip
+New to ZIO HTTP? The [Build Your First REST API](../../guides/build-your-first-rest-api/index.md) tutorial introduces `Routes` step by step, as part of a small books API.
+:::
+
 Let's see an example of a simple `Routes` that has two routes:
 
 ```scala mdoc:compile-only
