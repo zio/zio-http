@@ -236,6 +236,19 @@ const sidebars = {
     },
   ],
   guides: [
+    {
+      type: "category",
+      collapsed: false,
+      label: "Tutorials",
+      link: {
+        type: "generated-index",
+        description:
+          "Step-by-step learning paths for newcomers to ZIO HTTP.",
+      },
+      items: [
+        "guides/from-routes-to-declarative-endpoints",
+      ],
+    },
     "guides/integration-with-zio-config",
     "guides/testing-http-apps",
     {
