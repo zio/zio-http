@@ -238,6 +238,7 @@ const sidebars = {
   guides: [
     "guides/integration-with-zio-config",
     "guides/testing-http-apps",
+    "guides/map-domain-errors-to-http-responses",
     {
        type: "category",
        collapsed: false,
