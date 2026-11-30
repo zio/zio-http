@@ -10,7 +10,7 @@ import zio.http._
 object OrderRoutes {
   val routes: Routes[Any, Response] =
     Routes(
-      Method.GET / "orders"                 -> handler(Response.text("order-1, order-2")),
+      Method.GET / "orders"                  -> handler(Response.text("order-1, order-2")),
       Method.GET / "orders" / int("orderId") -> handler { (orderId: Int, _: Request) =>
         if (orderId == 1) Response.text("order-1") else Response.notFound
       },
