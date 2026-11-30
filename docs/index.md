@@ -102,3 +102,7 @@ object GreetingClient extends ZIOAppDefault {
   def run = app.provide(Client.default)
 }
 ```
+
+### Next Steps
+
+To go from these two snippets to a complete application, follow the [Build Your First REST API](./guides/build-your-first-rest-api/index.md) tutorial. It builds a small books API step by step, with path and query parameters, JSON bodies, error responses and a first test.

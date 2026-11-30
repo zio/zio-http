@@ -246,11 +246,25 @@ const sidebars = {
           "Step-by-step learning paths for newcomers to ZIO HTTP.",
       },
       items: [
+        {
+          type: "category",
+          label: "Build Your First REST API",
+          link: { type: "doc", id: "guides/build-your-first-rest-api/index" },
+          items: [
+            "guides/build-your-first-rest-api/first-route",
+            "guides/build-your-first-rest-api/path-and-query-parameters",
+            "guides/build-your-first-rest-api/json-bodies",
+            "guides/build-your-first-rest-api/books-service",
+            "guides/build-your-first-rest-api/error-responses",
+            "guides/build-your-first-rest-api/first-test",
+          ],
+        },
         "guides/from-routes-to-declarative-endpoints",
       ],
     },
     "guides/integration-with-zio-config",
     "guides/testing-http-apps",
+    "guides/expose-prometheus-metrics",
     {
        type: "category",
        collapsed: false,
