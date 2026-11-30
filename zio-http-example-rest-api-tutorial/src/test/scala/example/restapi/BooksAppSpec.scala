@@ -1,7 +1,7 @@
 //> using scala 2.13.18
 //> using dep dev.zio::zio-http:3.12.0
-//> using test.dep dev.zio::zio-test:2.1.26
-//> using test.dep dev.zio::zio-test-sbt:2.1.26
+//> using dep dev.zio::zio-test:2.1.26
+//> using dep dev.zio::zio-test-sbt:2.1.26
 //> using file ../../../../main/scala/example/restapi/BooksApp.scala
 // Run from this folder:  scala-cli test BooksAppSpec.scala
 // Or from zio-http-example-rest-api-tutorial:  sbt test
