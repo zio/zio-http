@@ -164,6 +164,7 @@ lazy val exampleProjects: Seq[ProjectReference] =
       zioHttpExampleJwtBearerRefreshTokenAuth,
       zioHttpExampleOauthBearerTokenAuth,
       zioHttpExampleWebauthn,
+      zioHttpExampleRestApiTutorial,
     )
 
 lazy val aggregatedProjects: Seq[ProjectReference] =
@@ -409,7 +410,7 @@ lazy val zioHttpExample = (project in file("zio-http-example"))
       "dev.zio" %% "zio-metrics-connectors-prometheus" % "2.6.0",
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpCli, zioHttpGen, zioHttpDatastarSdk)
+  .dependsOn(zioHttpJVM, zioHttpCli, zioHttpGen, zioHttpDatastarSdk, zioHttpMetrics)
 
 lazy val zioHttpExampleDatastarChat = (project in file("zio-http-example-datastar-chat"))
   .disablePlugins(ScalafixPlugin)
@@ -660,7 +661,7 @@ lazy val docs = project
       "JWT_CORE_VERSION"   -> JwtCoreVersion,
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk)
+  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk, zioHttpMetrics)
   .enablePlugins(WebsitePlugin)
   .dependsOn(zioHttpTestkit)
 
@@ -692,3 +693,6 @@ lazy val zioHttpExampleOauthBearerTokenAuth =
 
 lazy val zioHttpExampleWebauthn =
   RootProject(file("zio-http-example-webauthn"))
+
+lazy val zioHttpExampleRestApiTutorial =
+  RootProject(file("zio-http-example-rest-api-tutorial"))
