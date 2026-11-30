@@ -164,6 +164,7 @@ lazy val exampleProjects: Seq[ProjectReference] =
       zioHttpExampleJwtBearerRefreshTokenAuth,
       zioHttpExampleOauthBearerTokenAuth,
       zioHttpExampleWebauthn,
+      zioHttpExampleRestApiTutorial,
     )
 
 lazy val aggregatedProjects: Seq[ProjectReference] =
@@ -692,3 +693,6 @@ lazy val zioHttpExampleOauthBearerTokenAuth =
 
 lazy val zioHttpExampleWebauthn =
   RootProject(file("zio-http-example-webauthn"))
+
+lazy val zioHttpExampleRestApiTutorial =
+  RootProject(file("zio-http-example-rest-api-tutorial"))
