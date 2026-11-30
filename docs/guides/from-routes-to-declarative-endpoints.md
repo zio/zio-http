@@ -12,7 +12,7 @@ keywords:
   - "EndpointExecutor"
 ---
 
-Welcome! This tutorial is for Scala developers who can already write a small ZIO HTTP server with `Routes` and handlers, and who now want to describe their API once and get documentation and a client for free. You don't need any prior experience with the [`Endpoint`](../reference/endpoint.md) API, OpenAPI or Swagger UI to follow along. If you have never written a ZIO HTTP route, start with the "Build Your First REST API" tutorial and come back here afterwards.
+Welcome! This tutorial is for Scala developers who can already write a small ZIO HTTP server with `Routes` and handlers, and who now want to describe their API once and get documentation and a client for free. You don't need any prior experience with the [`Endpoint`](../reference/endpoint.md) API, OpenAPI or Swagger UI to follow along. If you have never written a ZIO HTTP route, start with the [Build Your First REST API](./build-your-first-rest-api/index.md) tutorial and come back here afterwards.
 
 ## Learning Objectives
 
