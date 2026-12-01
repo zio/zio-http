@@ -80,9 +80,9 @@ ZIO's default config provider reads environment variables first and JVM system p
 
 Any key that is not set keeps the value of `Server.Config.default`. Durations accept forms such as `30s`, `30 seconds`, and `PT30S`. The [Server Config](../reference/configs/server-config.md) reference lists every key.
 
-To see what the layer reads, we can load the same configuration from a map of system-property keys and look at the result:
+To see what the layer reads, we can load the same configuration from a map of system-property keys:
 
-```scala mdoc
+```scala mdoc:silent
 val settings = ConfigProvider.fromMap(
   Map(
     "zio.http.server.binding-port"              -> "9000",
@@ -96,13 +96,26 @@ val loaded: Server.Config =
       .run(ZIO.withConfigProvider(settings)(ZIO.config(Server.Config.config.nested("zio", "http", "server"))))
       .getOrThrowFiberFailure()
   }
+```
 
+Then we look at a few fields of the result:
+
+```scala mdoc
 loaded.address.getPort
 loaded.gracefulShutdownTimeout
 loaded.keepAlive
 ```
 
 The port and the timeout come from the map, and `keepAlive` keeps its default. In a deployment, setting `ZIO_HTTP_SERVER_BINDING_PORT=9000` and `ZIO_HTTP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT=30s` in the environment has the same effect.
+
+One field differs from `Server.default` even when nothing is set: the configuration that `Server.configured()` reads enables request streaming unless its `enabled` key is `false`, while `Server.Config.default` disables it with a maximum content length of 100 KiB:
+
+```scala mdoc
+loaded.requestStreaming
+Server.Config.default.requestStreaming
+```
+
+To keep the behavior of `Server.default`, set `ZIO_HTTP_SERVER_REQUEST_STREAMING_ENABLED=false`, and `ZIO_HTTP_SERVER_REQUEST_STREAMING_MAXIMUM_CONTENT_LENGTH` to change the 102400-byte limit. [Enabling Streaming of Request Bodies](../reference/server.md#enabling-streaming-of-request-bodies) explains what each setting means for your handlers.
 
 A value that cannot be read, such as a port of `eighty`, fails the `Server.configured()` layer with a `RuntimeException` whose message starts with `Configuration error:`, so the server stops at startup instead of running with a setting you did not intend.
 
