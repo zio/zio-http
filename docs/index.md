@@ -35,7 +35,7 @@ Some of the key features of ZIO HTTP are:
 
 **Template System**: A built-in DSL facilitates writing HTML templates using Scala code.
 
-**OpenAPI Support**: Built-in support is available for generating OpenAPI documentation for HTTP applications, and conversely, for generating HTTP endpoints from OpenAPI documentation.
+**OpenAPI Support**: Built-in support is available for generating OpenAPI documentation for HTTP applications, and conversely, for generating HTTP endpoints from OpenAPI documentation. The guide [How to Generate Server and Client Code from an OpenAPI Spec](guides/generate-code-from-openapi.md) shows the second direction, from a spec file to a running server and client.
 
 **ZIO HTTP CLI**: Command-line applications can be built to interact with HTTP APIs by leveraging the power of [ZIO CLI](https://zio.dev/zio-cli) and ZIO HTTP.
 
