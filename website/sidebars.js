@@ -264,6 +264,7 @@ const sidebars = {
     },
     "guides/integration-with-zio-config",
     "guides/testing-http-apps",
+    "guides/map-domain-errors-to-http-responses",
     "guides/expose-prometheus-metrics",
     {
        type: "category",
