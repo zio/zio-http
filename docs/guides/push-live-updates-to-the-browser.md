@@ -322,6 +322,6 @@ All runnable code from this guide is in [`zio-http-example/src/main/scala/exampl
 
 - [Response](../reference/response/response.md) lists the other server-sent event constructors, such as `Response.fromServerSentEvent` for a single event.
 - [Endpoint](../reference/endpoint.md) shows how to declare a server-sent event stream with `Endpoint#outStream`, so the stream appears in the generated OpenAPI documentation.
-- [WebSocket](../reference/socket/socket.md) and [WebSocketFrame](../reference/socket/websocketframe.md) cover the WebSocket API in depth, including every frame and channel event.
+- [Socket](../reference/socket/socket.md) and [WebSocketFrame](../reference/socket/websocketframe.md) cover the WebSocket API in depth, including every frame and channel event.
 - [Client](../reference/client.md) shows how to consume server-sent events and WebSockets from a zio-http client, for example in tests.
 - [Building a Real-time Chat with Datastar](./real-time-chat-with-datastar.md) builds a larger live application on server-sent events, with the Datastar library updating the page.
