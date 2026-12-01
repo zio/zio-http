@@ -267,6 +267,9 @@ const sidebars = {
     "guides/map-domain-errors-to-http-responses",
     "guides/expose-prometheus-metrics",
     "guides/log-http-requests",
+    "guides/push-live-updates-to-the-browser",
+    "guides/package-and-deploy-a-server",
+    "guides/talk-stomp-over-websocket",
     "guides/call-other-services-reliably",
     {
        type: "category",
