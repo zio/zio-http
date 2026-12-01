@@ -226,7 +226,7 @@ The client waits for `CONNECTED` before it subscribes, so its `SUBSCRIBE` and `S
 
 ## Running the Conversation
 
-The program installs the routes on the server, connects the client, and waits for both promises. `connect` returns as soon as the WebSocket handshake is done, and the WebSocket stays open until the `Scope` closes, so the waiting happens inside `ZIO.scoped`:
+The program installs the routes on the server, connects the client, and waits for both promises. The server binds to any free port, and `Server.install` returns that port, so the client connects to it. `connect` returns as soon as the WebSocket handshake is done, and the WebSocket stays open until the `Scope` closes, so the waiting happens inside `ZIO.scoped`:
 
 ```scala mdoc:compile-only
 val conversation: ZIO[Server with Client, Throwable, Unit] =
@@ -244,7 +244,7 @@ val conversation: ZIO[Server with Client, Throwable, Unit] =
   } yield ()
 
 val program: Task[Unit] =
-  conversation.provide(Server.default, Client.default)
+  conversation.provide(Server.defaultWith(_.onAnyOpenPort), Client.default)
 ```
 
 It prints the session `id` from `CONNECTED`, and then the destination, the subscription `id`, and the body of the `MESSAGE`:
@@ -270,19 +270,26 @@ def stompToText(frame: StompFrame): WebSocketFrame =
   WebSocketFrame.text(frame.encode.asString(Charsets.Utf8))
 ```
 
-`stompToText` is the counterpart of `toWebSocketFrame` for a peer that expects text messages. In a handler, a case for `ChannelEvent.Read(frame: WebSocketFrame.Text)` calls `stompFromText` the same way the binary case calls `asStompFrame`:
+`stompToText` is the counterpart of `toWebSocketFrame` for a peer that expects text messages. In a handler, a case for `ChannelEvent.Read(frame: WebSocketFrame.Text)` calls `stompFromText` the same way the binary case calls `asStompFrame`.
+
+`stompFromText` is `StompFrame.decode` lifted into a ZIO effect. Decoding a `MESSAGE` frame that arrived as text gives back its command and its body:
+
+```scala mdoc:silent
+val textFrame =
+  WebSocketFrame.Text("MESSAGE\ndestination:/topic/greetings\nsubscription:sub-0\nmessage-id:1\n\nHi\u0000")
+
+val decoded: Either[String, StompFrame] =
+  StompFrame.decode(Chunk.fromArray(textFrame.text.getBytes(Charsets.Utf8)))
+```
 
 ```scala mdoc
-val textFrame = WebSocketFrame.Text("MESSAGE\ndestination:/topic/greetings\nsubscription:sub-0\nmessage-id:1\n\nHi\u0000")
-
-Unsafe.unsafe { implicit unsafe =>
-  Runtime.default.unsafe.run(stompFromText(textFrame)).getOrThrowFiberFailure()
-}
+decoded.map(_.command)
+decoded.map(_.body.map(_.asString(Charsets.Utf8)))
 ```
 
 ## Putting It Together
 
-The complete example is the endpoint of [Serving a STOMP Endpoint](#serving-a-stomp-endpoint), the client of [Writing the STOMP Client](#writing-the-stomp-client), and the program of [Running the Conversation](#running-the-conversation) in one `ZIOAppDefault`, with the frames of [Building STOMP Frames](#building-stomp-frames) and the `sendStomp` helper. It runs the conversation once and exits:
+The complete example is the endpoint of [Serving a STOMP Endpoint](#serving-a-stomp-endpoint), the client of [Writing the STOMP Client](#writing-the-stomp-client), and the program of [Running the Conversation](#running-the-conversation) in one `ZIOAppDefault`, with the frames of [Building STOMP Frames](#building-stomp-frames) and the `sendStomp` helper. The value `program` of that section is the app's `run`, so the example runs the conversation once and exits:
 
 ```scala mdoc:passthrough
 import utils._
