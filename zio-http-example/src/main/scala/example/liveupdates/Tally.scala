@@ -7,8 +7,8 @@ package example.liveupdates
 import zio.schema.{DeriveSchema, Schema}
 
 /**
- * The vote totals of a "tabs or spaces?" poll, shared by every browser that
- * has the page open.
+ * The vote totals of a "tabs or spaces?" poll, shared by every browser that has
+ * the page open.
  */
 case class Tally(tabs: Int, spaces: Int) {
   def vote(choice: String): Tally = choice match {
