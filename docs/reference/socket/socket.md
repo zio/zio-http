@@ -31,6 +31,8 @@ a `Response` we return `Unit`, because we use the channel to write content direc
 
 For a step-by-step walkthrough that builds a live-updating page over a WebSocket and compares it with server-sent events, see [How to Push Live Updates to the Browser](../../guides/push-live-updates-to-the-browser.md).
 
+To exchange STOMP frames over a WebSocket with the `zio-http-stomp` module, see [How to Talk STOMP over WebSocket](../../guides/talk-stomp-over-websocket.md).
+
 ## Channel
 
 Essentially, whenever there is a connection created between a server and client a channel is created on both sides. The
@@ -57,5 +59,3 @@ The type `WebSocketChannelEvent` is a type alias to `ChannelEvent[WebsocketFrame
 We can use `Http.collect` to select the events that we care about for our use case, like in the above example we are
 only interested in the `ChannelRead` event. There are other life cycle events such as `ChannelRegistered`
 and `ChannelUnregistered` that one might want to hook onto for some other use cases.
-
-To exchange STOMP frames over a WebSocket with the `zio-http-stomp` module, see [How to Talk STOMP over WebSocket](../../guides/talk-stomp-over-websocket.md).
