@@ -171,7 +171,7 @@ val brokenModel: String =
      |""".stripMargin
 ```
 
-The model also lists an error, `BookNotFound`, that it never defines. Both problems are reported, each with the shape it was found in and an error code:
+The model also lists an error, `BookNotFound`, that it never defines. Every problem is reported with the shape it was found in and an error code. The label mismatch is reported twice, once for the operation and once for the member:
 
 ```scala mdoc
 SmithyEndpointGen.fromString(brokenModel).left.foreach(println)
@@ -329,7 +329,7 @@ The bookstore uses only part of what the generator reads. This table lists how t
 | `operation` with `@http`                        | One endpoint in the `Endpoints` object, named after the operation in camel case                  |
 | `{label}` in the `@http` URI                    | A path segment codec of the label member's type, such as `string("id")`                          |
 | Input member with `@httpQuery("name")`          | `.query(HttpCodec.query[T]("name"))`, a required query parameter even without `@required`        |
-| Input member with `@httpHeader("name")`         | A required `String` header codec, even without `@required`                                       |
+| Input member with `@httpHeader("name")`         | A required header codec: a typed `HeaderCodec.<name>` for a well-known header name such as `Authorization`, otherwise `HeaderCodec.name[String]("name")` with the name in lowercase; required even without `@required` |
 | Other input members, or one with `@httpPayload` | The request body: the whole input structure, or the `@httpPayload` member's type                 |
 | `code` in `@http`                               | The success status, `200 OK` by default                                                          |
 | `errors` and `@httpError(n)`                    | `.outError[E](status = ...)`; an error without `@httpError` gets `500 Internal Server Error`     |
@@ -340,15 +340,15 @@ The bookstore uses only part of what the generator reads. This table lists how t
 | `enum`                                          | A sealed trait with one case class per value; JSON uses the case name, not the value after `=`   |
 | `timestamp`, `blob`, `document`                 | `java.time.Instant`, `Chunk[Byte]`, `zio.json.ast.Json`                                          |
 
-The generator produces no code for operations without `@http`, for `service` and `resource` shapes, for authentication traits, and for `@httpHeader` members of output structures.
+The generator produces no code for operations without `@http`, for `service` and `resource` shapes, or for authentication traits. It adds no response header codec for `@httpHeader` members of output structures; such a member stays an ordinary field of the output case class and is written in the JSON body.
 
-The first table rows explain a choice in the bookstore model: an `@httpQuery` member always becomes a required query parameter, so a parameter that clients may leave out is better kept out of the query, for example in the request body. The same holds for `@httpHeader`.
+The query row explains a choice in the bookstore model: an `@httpQuery` member always becomes a required query parameter, so a parameter that clients may leave out is better kept out of the query, for example in the request body. The same holds for `@httpHeader`.
 
-`SmithyConfig.preserveFieldNames` keeps member names as they are in the model, without the camel case conversion. Pass it as the second argument of `fromString`, `fromFile`, `generateFromFile`, or the other methods.
+`SmithyConfig.preserveFieldNames` keeps member names as they are in the model, without the camel case conversion. Pass it as the second argument of `fromString`, `fromFile`, or `fromDirectory`, or as the last argument of `generate` and `generateFromFile`.
 
 ## Running the Examples
 
-All runnable code from this guide is in [`zio-http-example/src/main/scala/example/smithy/`](https://github.com/zio/zio-http/tree/main/zio-http-example/src/main/scala/example/smithy), together with the model and the generated code in its `generated` folder. To run the server, run `scala-cli run BookstoreServer.scala` from that folder, or `sbt "zioHttpExample/runMain example.smithy.BookstoreServer"` from the repository root, and send it the `curl` requests above. To regenerate the code after changing `bookstore.smithy`, run `sbt "zioHttpExample/runMain example.smithy.GenerateBookstoreEndpoints"` from the repository root.
+All runnable code from this guide is in [`zio-http-example/src/main/scala/example/smithy/`](https://github.com/zio/zio-http/tree/main/zio-http-example/src/main/scala/example/smithy), together with the model and the generated code in its `generated` folder. To run the server, run `scala-cli run BookstoreServer.scala` from that folder, or `sbt "zioHttpExample/runMain example.smithy.BookstoreServer"` from the repository root, and send it the `curl` requests above. To regenerate the code after changing `bookstore.smithy`, run `sbt "zioHttpExample/runMain example.smithy.GenerateBookstoreEndpoints"` from the repository root, then `sbt fmt`, which sorts the imports of the generated files the way the repository's scalafix rules expect.
 
 ## Going Further
 
