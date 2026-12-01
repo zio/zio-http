@@ -16,8 +16,8 @@ import zio.http._
  * `Server.configured()`, for example `ZIO_HTTP_SERVER_BINDING_PORT=9000` or
  * `ZIO_HTTP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT=30s`, and logs the mode chosen by
  * `ZIO_HTTP_MODE`. On SIGTERM it stops accepting connections and lets the
- * in-flight requests finish, so a `GET /report` sent just before
- * `docker stop` still gets its response.
+ * in-flight requests finish, so a `GET /report` sent just before `docker stop`
+ * still gets its response.
  */
 object DeployableServer extends ZIOAppDefault {
 
