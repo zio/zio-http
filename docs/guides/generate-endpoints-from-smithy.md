@@ -90,7 +90,7 @@ The parts that matter to the generator are:
 
 ## Generate Code from a String with `SmithyEndpointGen.fromString`
 
-`SmithyEndpointGen.fromString` takes a model as Smithy IDL text and returns `Either[String, Code.Files]`. `Code.Files` is a description of Scala source files, not compiled endpoints: the generator writes code for us to compile, the same way the [OpenAPI generator](../reference/openapi-gen-sbt-plugin.md) does.
+`SmithyEndpointGen.fromString` takes a model as Smithy IDL text and returns `Either[String, Code.Files]`. `Code.Files` is a description of Scala source files, not compiled endpoints: the generator writes code for us to compile, the same way the OpenAPI generator does in [How to Generate Server and Client Code from an OpenAPI Spec](./generate-code-from-openapi.md).
 
 To see what it produces, we give it a model with just one operation:
 
@@ -361,6 +361,7 @@ All runnable code from this guide is in [`zio-http-example/src/main/scala/exampl
 ## Going Further
 
 - [Endpoint](../reference/endpoint.md) covers the API that the generated code uses, including clients and OpenAPI documentation built from the same endpoints.
+- [How to Generate Server and Client Code from an OpenAPI Spec](./generate-code-from-openapi.md) is the same task for an OpenAPI spec, and also calls the generated endpoints through a typed client.
 - [OpenAPI codegen sbt plugin](../reference/openapi-gen-sbt-plugin.md) generates endpoints from an OpenAPI document instead, as part of the sbt build.
 - [How to Map Domain Errors to HTTP Responses](./map-domain-errors-to-http-responses.md) shows how `outError` turns typed errors into status codes and bodies.
 - [The Smithy IDL specification](https://smithy.io/2.0/spec/idl.html) describes the full model language.
