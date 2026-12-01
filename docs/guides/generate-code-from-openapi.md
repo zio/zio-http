@@ -148,12 +148,25 @@ $ curl -X POST http://localhost:8080/pets -H 'Content-Type: application/json' -d
 $ curl -i http://localhost:8080/pets/42
 HTTP/1.1 404 Not Found
 content-type: application/json
+date: Tue, 01 Dec 2026 19:49:01 GMT
 content-length: 34
 
 {"message":"No pet has the id 42"}
 ```
 
 The JSON bodies use the field names of the spec, because the generated case classes use them as their field names.
+
+A request without `limit` fails to decode, because the generated `listPets` requires the query parameter:
+
+```
+$ curl -i http://localhost:8080/pets
+HTTP/1.1 400 Bad Request
+content-type: text/html
+date: Tue, 01 Dec 2026 19:49:01 GMT
+content-length: 190
+
+<html><body><h1>Codec Error</h1><p>There was an error en-/decoding the request/response</p><p id="name">MissingQueryParams</p><p id="message">Missing query parameters limit</p></body></html>
+```
 
 ## Calling the API with the Generated Endpoints
 
@@ -167,7 +180,7 @@ printSource("zio-http-example-openapi-codegen/src/main/scala/example/petstore/Pe
 
 `executor(PetId.getPet(42L))` fails with the generated `Error` type when the server responds with a 404, and `ZIO#either` turns that failure into a `Left` so the program can print it.
 
-With the server running, run the client with `sbt "runMain example.petstore.PetStoreClient"`. It prints:
+Start a fresh server, then run the client with `sbt "runMain example.petstore.PetStoreClient"`. It prints:
 
 ```
 created: Pet(2,Whiskers,Some(cat))
