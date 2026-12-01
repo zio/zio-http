@@ -356,5 +356,6 @@ All runnable code from this guide is in [`zio-http-example/src/main/scala/exampl
 ## Going Further
 
 - The [Client](../reference/client.md) reference covers the other client aspects, such as [`ZClientAspect.debug`](../reference/client.md#debugging-aspects) and [`ZClientAspect.followRedirects`](../reference/client.md#follow-redirects), and the rest of [`ZClient.Config`](../reference/client.md#configuring-zio-http-client), including SSL and proxies.
+- [How to Log HTTP Requests and Add Log Annotations](./log-http-requests.md) does for a server what the logging section does for a client: one log line per request, with `Middleware.requestLogging`.
 - ZIO's [Schedule](https://zio.dev/reference/schedule/) documentation lists the other schedules and combinators, such as `Schedule.spaced` for a fixed delay and `Schedule.upTo` for a time budget.
 - To check how your service reacts when a dependency misbehaves, test it against a fake service as in [How to Test HTTP Applications](./testing-http-apps.md).
