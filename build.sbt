@@ -648,6 +648,7 @@ lazy val docs = project
     libraryDependencies ++= Seq(
       `jwt-core`,
       "dev.zio" %% "zio-test" % ZioVersion,
+      `zio-json-yaml`,
       `zio-config`,
       `zio-config-magnolia`,
       `zio-config-typesafe`,
