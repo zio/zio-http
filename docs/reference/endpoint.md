@@ -835,6 +835,8 @@ printSource("zio-http-example/src/main/scala/example/endpoint/BooksEndpointExamp
 ```
 </details>
 
+For a step-by-step walk from plain routes to endpoints, an OpenAPI document, Swagger UI and a typed client built from the same endpoints, see the tutorial [From Routes to Declarative Endpoints](../guides/from-routes-to-declarative-endpoints.md).
+
 ## Generating Endpoint from OpenAPI Spec
 
 With ZIO HTTP, we can generate endpoints from an OpenAPI specification. To do this, first, we need to add the following line to the `build.sbt` file:

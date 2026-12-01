@@ -259,6 +259,7 @@ const sidebars = {
             "guides/build-your-first-rest-api/first-test",
           ],
         },
+        "guides/from-routes-to-declarative-endpoints",
       ],
     },
     "guides/integration-with-zio-config",
