@@ -259,7 +259,7 @@ Report ready
 
 ## Putting It Together
 
-The complete server combines the routes, the `Server.configured()` layer, and the startup log line from the sections above. It is the `example.deploy.DeployableServer` that the `build.sbt` above names as its main class:
+The complete server combines the routes, the `Server.configured()` layer, and the startup log line from the sections above. It differs from the earlier snippets in three ways: the routes are defined directly in the `DeployableServer` object instead of in `OrderRoutes`, the object lives in the `example.deploy` package, and a single `run` logs the mode and then serves the routes. It is the `example.deploy.DeployableServer` that the `build.sbt` above names as its main class:
 
 ```scala mdoc:passthrough
 import utils._
