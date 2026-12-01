@@ -338,6 +338,8 @@ data: 13:51:34.041464
 ...
 ```
 
+For a step-by-step walkthrough that builds a live-updating page on such a stream and compares it with WebSockets, see [How to Push Live Updates to the Browser](../../guides/push-live-updates-to-the-browser.md).
+
 ### Creating a Response from a WebSocketApp
 
 The `Response.fromWebSocketApp` constructor takes a `WebSocketApp` and creates a `Response` with a WebSocket connection:
