@@ -34,7 +34,7 @@ object HtmxOrdersExample extends ZIOAppDefault {
           hxSwapAttr   := "innerHTML",
           "Load orders",
         ),
-        div(idAttr := "orders", "No orders loaded yet."),
+        div(idAttr     := "orders", "No orders loaded yet."),
       ),
     )
 
