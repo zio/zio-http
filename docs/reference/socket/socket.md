@@ -55,3 +55,5 @@ The type `WebSocketChannelEvent` is a type alias to `ChannelEvent[WebsocketFrame
 We can use `Http.collect` to select the events that we care about for our use case, like in the above example we are
 only interested in the `ChannelRead` event. There are other life cycle events such as `ChannelRegistered`
 and `ChannelUnregistered` that one might want to hook onto for some other use cases.
+
+To exchange STOMP frames over a WebSocket with the `zio-http-stomp` module, see [How to Talk STOMP over WebSocket](../../guides/talk-stomp-over-websocket.md).
