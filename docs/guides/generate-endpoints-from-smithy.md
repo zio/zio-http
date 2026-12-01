@@ -123,24 +123,22 @@ val getBookModel: String =
 
 `CodeGen.renderedFiles` turns the `Code.Files` into source text, keyed by the path of each file. It takes the base package for the generated code:
 
-```scala mdoc
+```scala mdoc:silent
 val generated = SmithyEndpointGen.fromString(getBookModel)
 
 val sources: Either[String, Map[String, String]] =
   generated.map(files => CodeGen.renderedFiles(files, "example.bookstore"))
+```
 
+The keys of the map are the paths of the generated files:
+
+```scala mdoc
 sources.map(_.keys.toList.sorted)
 ```
 
 The generator produced one file per structure, under `component`, and one `Endpoints.scala` file with an `Endpoints` object that holds one endpoint for each operation. The paths are relative to the base package: `Endpoints.scala` declares `package example.bookstore`, and the structure files declare `package example.bookstore.component`.
 
-The `Endpoints` object for this model declares `getBook`:
-
-```scala mdoc
-sources.map(_("Endpoints.scala").linesIterator.filter(_.contains("getBook")).mkString.trim)
-```
-
-`CodeGen.renderedFiles` does not format the code. In the next section, `CodeGen.writeFiles` formats it with scalafmt when it writes the files.
+`CodeGen.renderedFiles` does not format the code. In the next section, `CodeGen.writeFiles` formats it with scalafmt when it writes the files, and we look at the generated code for the whole bookstore.
 
 ## Read Validation Errors
 
