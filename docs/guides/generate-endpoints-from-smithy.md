@@ -12,13 +12,13 @@ keywords:
   - "zio-http-gen"
 ---
 
-In this guide, we start from an API that is described in a [Smithy](https://smithy.io/) model and end with a ZIO HTTP server that implements it. By the end, you will have a small bookstore service whose endpoints and data types were generated from a `.smithy` file by `SmithyEndpointGen`, and whose handlers are the only code written by hand.
+In this guide, we start from an API that is described in a [Smithy](https://smithy.io/) model and end with a ZIO HTTP server that implements it. By the end, you will have a small bookstore service whose endpoints and data types come from a `.smithy` file through `SmithyEndpointGen`, and whose handlers are the only code written by hand.
 
 We first generate code from a model held in a string with `SmithyEndpointGen.fromString`, to see what the generator produces and how it reports a broken model. Then we generate the same kind of code from a `.smithy` file with `SmithyEndpointGen.fromFile`, write it to Scala source files, and implement and serve the generated endpoints.
 
 ## The Problem
 
-Teams that design their APIs in Smithy keep the model as the source of truth: it names every operation, its HTTP method and path, its inputs and outputs, and its errors. A ZIO HTTP server for that API needs the same information again, as `Endpoint` values and as case classes with a `Schema` for every structure.
+Teams that design their APIs in Smithy keep the model as the source of truth: it names every operation, its HTTP method and path, its inputs and outputs, and its errors. A ZIO HTTP server for that API needs the same information again, as [`Endpoint`](../reference/endpoint.md) values and as case classes with a `Schema` for every structure.
 
 Writing that code by hand means copying the model into Scala and keeping the copy up to date. For example, a hand-written version of one bookstore operation looks like this:
 
@@ -136,13 +136,13 @@ The keys of the map are the paths of the generated files:
 sources.map(_.keys.toList.sorted)
 ```
 
-The generator produced one file per structure, under `component`, and one `Endpoints.scala` file with an `Endpoints` object that holds one endpoint for each operation. The paths are relative to the base package: `Endpoints.scala` declares `package example.bookstore`, and the structure files declare `package example.bookstore.component`.
+The generator produces one file per structure, under `component`, and one `Endpoints.scala` file with an `Endpoints` object that holds one endpoint for each operation. The paths are relative to the base package: `Endpoints.scala` declares `package example.bookstore`, and the structure files declare `package example.bookstore.component`.
 
 `CodeGen.renderedFiles` does not format the code. In the next section, `CodeGen.writeFiles` formats it with scalafmt when it writes the files, and we look at the generated code for the whole bookstore.
 
 ## Read Validation Errors
 
-Before it generates anything, `fromString` validates the model, and it returns a `Left` with every problem it found. Here the URI has a `{id}` label, but the input structure names its member `bookId`:
+Before it generates anything, `SmithyEndpointGen.fromString` validates the model, and it returns a `Left` with every problem it found. Here the URI has a `{id}` label, but the input structure names its member `bookId`:
 
 ```scala mdoc:silent
 val brokenModel: String =
@@ -182,12 +182,12 @@ SmithyEndpointGen.fromString("").map(_.files.isEmpty)
 ```
 
 :::tip
-To generate code without validating the model, pass `SmithyConfig.fast` as the second argument of `fromString`. `SmithyConfig` is in the same package as `SmithyEndpointGen`.
+To generate code without validating the model, pass `SmithyConfig.fast` as the second argument of `SmithyEndpointGen.fromString`. `SmithyConfig` is in the same package as `SmithyEndpointGen`.
 :::
 
 ## Generate Source Files from a `.smithy` File
 
-A real model lives in a file. `SmithyEndpointGen.fromFile` reads a `.smithy` file and returns the same `Either[String, Code.Files]` as `fromString`, with a `Left` also when the file cannot be read. `CodeGen.writeFiles` then writes the files to disk:
+A real model lives in a file. `SmithyEndpointGen.fromFile` reads a `.smithy` file and returns the same `Either[String, Code.Files]` as `SmithyEndpointGen.fromString`, with a `Left` also when the file cannot be read. `CodeGen.writeFiles` then writes the files to disk:
 
 ```scala mdoc:compile-only
 import java.nio.file.Paths
@@ -274,7 +274,7 @@ import utils._
 printSource("zio-http-example/src/main/scala/example/smithy/BookstoreServer.scala")
 ```
 
-The function passed to `implement` takes the endpoint's input, which the generated declarations decide:
+The function passed to `Endpoint#implement` takes the endpoint's input, which the generated declarations decide:
 
 - **`getBook`** takes the `id` from the path as a `String`. Its body is declared as `Unit`, so the `id` is the whole input. Its effect may fail with `BookNotFound`, the error type the model declares.
 - **`searchBooks`** takes the `author` query parameter as a `String`.
@@ -322,27 +322,37 @@ The missing book gets the `404` status and the JSON body of `BookNotFound`, and 
 
 The bookstore uses only part of what the generator reads. This table lists how the Smithy elements it supports turn into code:
 
-| Smithy                                          | Generated code                                                                                   |
-|-------------------------------------------------|--------------------------------------------------------------------------------------------------|
-| `operation` with `@http`                        | One endpoint in the `Endpoints` object, named after the operation in camel case                  |
-| `{label}` in the `@http` URI                    | A path segment codec of the label member's type, such as `string("id")`                          |
-| Input member with `@httpQuery("name")`          | `.query(HttpCodec.query[T]("name"))`, a required query parameter even without `@required`        |
-| Input member with `@httpHeader("name")`         | A required header codec: a typed `HeaderCodec.<name>` for a well-known header name such as `Authorization`, otherwise `HeaderCodec.name[String]("name")` with the name in lowercase; required even without `@required` |
-| Other input members, or one with `@httpPayload` | The request body: the whole input structure, or the `@httpPayload` member's type                 |
-| `code` in `@http`                               | The success status, `200 OK` by default                                                          |
-| `errors` and `@httpError(n)`                    | `.outError[E](status = ...)`; an error without `@httpError` gets `500 Internal Server Error`     |
-| `structure`                                     | A case class with a derived `Schema`; members without `@required` become `Option`                |
-| `snake_case` member name                        | A camel case field with `@fieldName("snake_case")`                                               |
-| `list` and `map`                                | `Chunk[T]` and `Map[K, V]`                                                                       |
-| `union`                                         | A sealed trait                                                                                   |
-| `enum`                                          | A sealed trait with one case class per value; JSON uses the case name, not the value after `=`   |
-| `timestamp`, `blob`, `document`                 | `java.time.Instant`, `Chunk[Byte]`, `zio.json.ast.Json`                                          |
+| Smithy                                          | Generated code                                                                                    |
+|-------------------------------------------------|---------------------------------------------------------------------------------------------------|
+| `operation` with `@http`                        | One endpoint in the `Endpoints` object, named after the operation in camel case                   |
+| `{label}` in the `@http` URI                    | A path segment codec of the label member's type, such as `string("id")`                           |
+| Input member with `@httpQuery("name")`          | `Endpoint#query(HttpCodec.query[T]("name"))`, a required query parameter even without `@required` |
+| Input member with `@httpHeader("name")`         | A required header codec, even without `@required`                                                 |
+| Other input members, or one with `@httpPayload` | The request body: the whole input structure, or the `@httpPayload` member's type                  |
+| `code` in `@http`                               | The success status, `200 OK` by default                                                           |
+| `errors` and `@httpError(n)`                    | `.outError[E](status = ...)`; an error without `@httpError` gets `500 Internal Server Error`      |
+| `structure`                                     | A case class with a derived `Schema`; members without `@required` become `Option`                 |
+| `snake_case` member name                        | A camel case field with `@fieldName("snake_case")`                                                |
+| `list` and `map`                                | `Chunk[T]` and `Map[K, V]`                                                                        |
+| `union`                                         | A sealed trait                                                                                    |
+| `enum`                                          | A sealed trait with one case class per value; JSON uses the case name, not the value after `=`    |
+| `timestamp`, `blob`, `document`                 | `java.time.Instant`, `Chunk[Byte]`, `zio.json.ast.Json`                                           |
+
+An `@httpHeader` member whose name is well known, such as `Authorization`, gets a typed `HeaderCodec.<name>`; any other name gets `HeaderCodec.name[String]("name")` with the name in lowercase.
 
 The generator produces no code for operations without `@http`, for `service` and `resource` shapes, or for authentication traits. It adds no response header codec for `@httpHeader` members of output structures; such a member stays an ordinary field of the output case class and is written in the JSON body.
 
 The query row explains a choice in the bookstore model: an `@httpQuery` member always becomes a required query parameter, so a parameter that clients may leave out is better kept out of the query, for example in the request body. The same holds for `@httpHeader`.
 
-`SmithyConfig.preserveFieldNames` keeps member names as they are in the model, without the camel case conversion. Pass it as the second argument of `fromString`, `fromFile`, or `fromDirectory`, or as the last argument of `generate` and `generateFromFile`.
+`SmithyConfig.preserveFieldNames` keeps member names as they are in the model, without the camel case conversion:
+
+```scala mdoc:compile-only
+import zio.http.gen.smithy.SmithyConfig
+
+val keepNames = SmithyEndpointGen.fromString(getBookModel, SmithyConfig.preserveFieldNames)
+```
+
+Pass it as the second argument of `SmithyEndpointGen.fromString`, `SmithyEndpointGen.fromFile`, or `SmithyEndpointGen.fromDirectory`, or as the last argument of `SmithyEndpointGen.generate` and `SmithyEndpointGen.generateFromFile`.
 
 ## Running the Examples
 
