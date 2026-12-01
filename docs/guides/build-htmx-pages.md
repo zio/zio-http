@@ -171,4 +171,4 @@ The complete example is in [`zio-http-example/src/main/scala/example/htmx/`](htt
 
 - The module has attributes for the other HTTP methods (`hxPostAttr`, `hxPutAttr`, `hxPatchAttr`, `hxDeleteAttr`), for choosing the event that sends the request (`hxTriggerAttr`), and for updating several parts of the page from one response (`hxSwapOobAttr`). Each renders the htmx attribute of the same name; the [htmx reference](https://htmx.org/reference/) describes what each one does.
 - The [Template](../reference/body/template.md) reference covers the rest of the `zio.http.template` DSL, including how to compose `Html` values into reusable components.
-- For server-pushed updates over Server-Sent Events instead of request-and-swap, see [Building a Real-time Chat with Datastar](real-time-chat-with-datastar.md).
+- For updates that the server pushes to the page instead of request-and-swap, see [How to Push Live Updates to the Browser](push-live-updates-to-the-browser.md), which uses server-sent events and WebSockets, and [Building a Real-time Chat with Datastar](real-time-chat-with-datastar.md).
