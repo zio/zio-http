@@ -1,6 +1,7 @@
 package example.smithy.generated.component
 
 import zio.Chunk
+
 import zio.schema._
 
 case class BookList(

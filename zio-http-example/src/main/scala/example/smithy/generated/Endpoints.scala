@@ -1,9 +1,10 @@
 package example.smithy.generated
 
-import example.smithy.generated.component._
 import zio.http._
 import zio.http.codec._
 import zio.http.endpoint._
+
+import example.smithy.generated.component._
 
 object Endpoints {
   import zio.http._
