@@ -335,6 +335,8 @@ Now, if we call one of the routes with the `X-Correlation-ID` header, we should 
 timestamp=2024-04-12T08:16:26.034894Z level=INFO thread=#zio-fiber-44 message="Http request served" location=example.HelloWorldWithLogging.backend file=HelloWorldWithLogging.scala line=20 method=GET correlation-id=34fab1bb-eeca-4b4f-975d-12f18e94f2e7 duration_ms=77 url=/json response_size=27 status_code=200 request_size=0
 ```
 
+[How to Log HTTP Requests and Add Log Annotations](../../guides/log-http-requests.md) combines request logging, log annotations, and `Middleware.tracing` on one server.
+
 ### Serving Static Files Middleware
 
 With the `Middleware.serveDirectory` and `Middleware.serveResources` middlewares, we can serve static files from a directory or resource directory in the classpath:
