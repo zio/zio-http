@@ -270,6 +270,7 @@ const sidebars = {
     "guides/push-live-updates-to-the-browser",
     "guides/package-and-deploy-a-server",
     "guides/talk-stomp-over-websocket",
+    "guides/generate-code-from-openapi",
     "guides/generate-endpoints-from-smithy",
     {
        type: "category",

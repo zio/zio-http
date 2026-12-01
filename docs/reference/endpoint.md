@@ -856,6 +856,8 @@ import utils._
 printSource("zio-http-example/src/main/scala/example/endpoint/GenerateEndpointFromOpenAPIExample.scala")
 ```
 
+To run the generator from sbt on every compile, and then implement the generated endpoints as a server and call them as a client, see [How to Generate Server and Client Code from an OpenAPI Spec](../guides/generate-code-from-openapi.md).
+
 ## Generating URLs from Endpoints
 
 Endpoints can generate URLs for their path parameters without manually concatenating strings. Three helpers are available:
