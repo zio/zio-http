@@ -31,6 +31,15 @@ object RetryExample extends ZIOAppDefault {
   val retryPolicy: Schedule[Any, Any, Any] =
     Schedule.exponential(100.millis).jittered && Schedule.recurs(3)
 
+  val retryingClient: URIO[Client, Client] =
+    ZIO.serviceWith[Client](_.retry(retryPolicy))
+
+  val transientOnly: Schedule[Any, Throwable, Any] =
+    retryPolicy && Schedule.recurWhile[Throwable] {
+      case _: ServerError | _: TimeoutException => true
+      case _                                    => false
+    }
+
   val logRequests =
     ZClientAspect.requestLogging(
       level = (status: Status) => if (status.isError) LogLevel.Warning else LogLevel.Info,
