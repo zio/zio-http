@@ -65,7 +65,7 @@ The htmx attributes are values of the `zio.http.template` DSL, described in the 
 
 An htmx attribute is applied like any other attribute of the template DSL: assign it a value with `:=` and pass it to the element. This button asks htmx to send `GET /orders` when it is clicked, and to put the response inside the element with the ID `orders`:
 
-```scala mdoc
+```scala mdoc:silent
 val loadOrdersButton: Html =
   button(
     hxGetAttr    := "/orders",
@@ -73,8 +73,12 @@ val loadOrdersButton: Html =
     hxSwapAttr   := "innerHTML",
     "Load orders",
   )
+```
 
-loadOrdersButton.encode
+Rendering the button with `encode` shows the htmx attributes in the HTML:
+
+```scala mdoc
+println(loadOrdersButton.encode)
 ```
 
 Each attribute does one job:
@@ -112,7 +116,7 @@ The fragment is the HTML that replaces the content of that `div`. It is an ordin
 def orderList(orders: List[String]): Html =
   ul(orders.map(order => li(order)))
 
-orderList(List("order-1", "order-2")).encode
+println(orderList(List("order-1", "order-2")).encode)
 ```
 
 ## Serving the Page and the Fragment
