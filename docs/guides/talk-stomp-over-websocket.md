@@ -316,3 +316,4 @@ All runnable code from this guide is in [`zio-http-example/src/main/scala/exampl
 - `StompFrame` has constructors for the other STOMP commands: `unsubscribe`, `ack` and `nack` for client acknowledgement, `begin`, `commit` and `abort` for transactions, and `error` for a server that rejects a frame.
 - `StompVersion.parseAcceptVersions` and `StompVersion.negotiate` pick the protocol version a server answers with from the `accept-version` header of a `CONNECT` frame.
 - [Socket](../reference/socket/socket.md) and [WebSocketFrame](../reference/socket/websocketframe.md) cover the WebSocket API the STOMP frames travel on.
+- [How to Push Live Updates to the Browser](push-live-updates-to-the-browser.md) serves a WebSocket to a browser and compares it with server-sent events.
