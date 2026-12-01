@@ -285,17 +285,6 @@ A 1 GiB download from this handler also completes with a 128 MiB heap.
 To serve files that the client may download in pieces, use `Handler.fromFile` instead of building the response yourself. It answers `Range` requests with `206 Partial Content`, so an interrupted download can resume, and it sets the `Content-Type` from the file extension and the `ETag` and `Last-Modified` headers.
 :::
 
-<details>
-  <summary>Runnable version, with the download route served on port 8080: <code>Step6DownloadExample.scala</code></summary>
-
-```scala mdoc:passthrough
-import utils._
-
-printSource("zio-http-example/src/main/scala/example/largefiles/Step6DownloadExample.scala")
-```
-
-</details>
-
 ## Putting It Together
 
 The complete example serves both routes from one server: the upload route with the size limit from [Limit the Upload Size](#limit-the-upload-size) and the download route from [Serve a File as a Download](#serve-a-file-as-a-download). It uses the streaming server layer for both, because the upload route needs it and the download route works on either:
