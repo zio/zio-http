@@ -269,6 +269,7 @@ const sidebars = {
     "guides/log-http-requests",
     "guides/push-live-updates-to-the-browser",
     "guides/package-and-deploy-a-server",
+    "guides/talk-stomp-over-websocket",
     "guides/upload-and-download-large-files",
     {
        type: "category",
