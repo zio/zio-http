@@ -1,8 +1,8 @@
 //> using scala 2.13.18
 //> using dep "dev.zio::zio-http:3.12.0"
 //> using file Uploads.scala
-// Run from this folder:  scala-cli run Step5StreamToDiskExample.scala
-// Or from the repository root:  sbt "zioHttpExample/runMain example.largefiles.Step5StreamToDiskExample"
+// Run from this folder:  scala-cli run Step5LimitUploadSizeExample.scala
+// Or from the repository root:  sbt "zioHttpExample/runMain example.largefiles.Step5LimitUploadSizeExample"
 
 package example.largefiles
 
@@ -15,22 +15,30 @@ import zio.stream.ZSink
 import zio.http._
 
 /**
- * Upload and Download Large Files with Streaming — Stream Each File Part to
- * Disk
+ * Upload and Download Large Files with Streaming — Limit the Upload Size
  *
- * A server with request streaming turned on that writes every file part of a
- * multipart upload to the `uploads` directory as its bytes arrive.
+ * The streaming upload server from the previous section, with a 100 MiB limit
+ * per file: a larger file is deleted and the request fails with 413 Request
+ * Entity Too Large.
  */
-object Step5StreamToDiskExample extends ZIOAppDefault {
+object Step5LimitUploadSizeExample extends ZIOAppDefault {
+
+  val maxFileSize: Long = 100L * 1024 * 1024
 
   def saveFile(part: FormField.StreamingBinary): IO[Response, String] =
     for {
-      name    <- ZIO
+      name <- ZIO
         .fromOption(part.filename.flatMap(Uploads.safeName))
         .orElseFail(Response.badRequest("A file name may only contain letters, digits, dots, underscores and hyphens"))
+      path = Uploads.uploadDir.resolve(name)
       written <- part.data
-        .run(ZSink.fromPath(Uploads.uploadDir.resolve(name)))
+        .take(maxFileSize + 1)
+        .run(ZSink.fromPath(path))
         .orElseFail(Response.internalServerError(s"Could not write $name"))
+      _       <- ZIO.when(written > maxFileSize) {
+        ZIO.attemptBlocking(Files.deleteIfExists(path)).ignore *>
+          ZIO.fail(Response.error(Status.RequestEntityTooLarge, s"$name is larger than $maxFileSize bytes"))
+      }
     } yield s"$name: $written bytes"
 
   val upload: Handler[Any, Response, Request, Response] =

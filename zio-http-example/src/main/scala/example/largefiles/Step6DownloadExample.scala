@@ -1,8 +1,8 @@
 //> using scala 2.13.18
 //> using dep "dev.zio::zio-http:3.12.0"
 //> using file Uploads.scala
-// Run from this folder:  scala-cli run Step7DownloadExample.scala
-// Or from the repository root:  sbt "zioHttpExample/runMain example.largefiles.Step7DownloadExample"
+// Run from this folder:  scala-cli run Step6DownloadExample.scala
+// Or from the repository root:  sbt "zioHttpExample/runMain example.largefiles.Step6DownloadExample"
 
 package example.largefiles
 
@@ -16,7 +16,7 @@ import zio.http._
  * A server that sends a file from the `uploads` directory as a download. The
  * file is read in chunks while the response is written.
  */
-object Step7DownloadExample extends ZIOAppDefault {
+object Step6DownloadExample extends ZIOAppDefault {
 
   val download: Handler[Any, Nothing, (String, Request), Response] =
     handler { (name: String, _: Request) =>
