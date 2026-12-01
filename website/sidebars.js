@@ -268,6 +268,7 @@ const sidebars = {
     "guides/expose-prometheus-metrics",
     "guides/log-http-requests",
     "guides/push-live-updates-to-the-browser",
+    "guides/package-and-deploy-a-server",
     "guides/build-htmx-pages",
     {
        type: "category",
