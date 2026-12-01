@@ -14,7 +14,7 @@ keywords:
 
 In this guide, we generate ZIO HTTP endpoints from a service described in a `.proto` file. By the end, an sbt build turns the `.proto` file into an `Endpoint` for every method of the service, a server implements those endpoints, and a client calls them with the same generated values.
 
-We add the `sbt-zio-http-grpc` protoc plugin to an sbt build, describe a small inventory service in a `.proto` file, look at the code the plugin generates, and then serve and call the endpoints. The last section lists what the generated endpoints send and accept, and which `.proto` layouts the plugin supports.
+We add the `sbt-zio-http-grpc` protoc plugin to an sbt build, describe a small inventory service in a `.proto` file, look at the code the plugin generates, and then serve and call the endpoints. The last two sections list what the generated endpoints send and accept, and which `.proto` layouts the plugin supports.
 
 ## The Problem
 
@@ -63,7 +63,16 @@ The `sbt-zio-http-grpc` plugin removes the Scala copy. It runs as part of `proto
 
 ## Prerequisites
 
-The plugin runs inside sbt through [sbt-protoc](https://github.com/thesamet/sbt-protoc), the sbt plugin that runs `protoc`, and it builds on the message classes that [ScalaPB](https://scalapb.github.io/) generates. You need an sbt project; sbt-protoc downloads `protoc` itself.
+The plugin runs inside sbt through [sbt-protoc](https://github.com/thesamet/sbt-protoc), the sbt plugin that runs `protoc`, and it builds on the message classes that [ScalaPB](https://scalapb.github.io/) generates. You need an sbt project; sbt-protoc downloads `protoc` itself. By the end of this guide, the project has these files:
+
+```
+build.sbt
+project/plugins.sbt
+src/main/protobuf/inventory.proto
+src/main/protobuf/package.proto
+src/main/scala/example/protobuf/InventoryServer.scala
+src/main/scala/example/protobuf/InventoryClient.scala
+```
 
 This guide assumes you know how to define and implement an `Endpoint`. If not, start with [Endpoint](../reference/endpoint.md).
 
@@ -216,16 +225,36 @@ The response body is the bare `StockReply`: field 1 holds the string `apple` and
 
 The bodies are encoded by ZIO Schema's protobuf codec from the derived schemas, not by ScalaPB. That codec numbers the fields of a message by their position in the case class, and it has its own encoding for optional values, collections, enums, and `oneof`s. Its bytes are the same as the bytes of the `.proto` encoding only for messages like the ones in this guide, whose fields are all of type `string`, `bool`, `int32`, `int64`, `float`, or `double` and are numbered 1, 2, 3, and so on in the order they are declared. For any other message, such as one with a nested message, an `optional` or `repeated` field, an enum, a `oneof`, or a gap in its field numbers, call the endpoints with a ZIO HTTP client built from the same generated endpoints, as in the previous section.
 
-The plugin also expects a particular layout of the `.proto` files:
+## Which `.proto` Layouts the Plugin Supports
 
-- Declare one service per `.proto` file. The plugin writes one `Schemas.scala` per service into the package of the file, so a file with two services makes `protoc` fail with `shop/inventory/Schemas.scala: Tried to write the same file twice.`
+The plugin expects a particular layout of the `.proto` files. For example, a file that declares two services makes `protoc` fail:
+
+```
+shop/inventory/Schemas.scala: Tried to write the same file twice.
+```
+
+The rules are:
+
+- Declare one service per `.proto` file. The plugin writes one `Schemas.scala` per service into the package of the file, so the error above appears when a file declares two services.
 - Declare the request and response messages of a service in the same file as the service, and import no other `.proto` file there. The plugin turns each import into a Scala import named after the imported file, such as `import shop.common.proto._` for `import "common.proto";`, and that import does not compile.
 - Keep ScalaPB options in a separate file with `scope: PACKAGE`, as `package.proto` does in this guide. That file declares no service, so the import rule above does not apply to it.
 - Avoid `bytes` fields in request and response messages. ScalaPB generates them as `ByteString`, and ZIO Schema cannot derive a schema for `ByteString`.
 
 ## Running the Example
 
-All code from this guide is in the standalone sbt project [`zio-http-example-protobuf-endpoints`](https://github.com/zio/zio-http/tree/main/zio-http-example-protobuf-endpoints). From that folder, start the server with `sbt "runMain example.protobuf.InventoryServer"`, and in a second terminal run the client with `sbt "runMain example.protobuf.InventoryClient"`. The server listens on port 8080.
+All code from this guide is in the standalone sbt project [`zio-http-example-protobuf-endpoints`](https://github.com/zio/zio-http/tree/main/zio-http-example-protobuf-endpoints). From that folder, start the server:
+
+```bash
+sbt "runMain example.protobuf.InventoryServer"
+```
+
+In a second terminal, run the client:
+
+```bash
+sbt "runMain example.protobuf.InventoryClient"
+```
+
+The server listens on port 8080.
 
 ## Going Further
 
