@@ -510,6 +510,8 @@ object HandlerAspect {
 }
 ```
 
+For a walkthrough that applies it to a server, tunes the log level and logged headers, and adds a request ID to every log line, see [How to Log HTTP Requests and Add Log Annotations](../../guides/log-http-requests.md).
+
 ## Running Effect Before/After Every Request
 
 The `runBefore` and `runAfter` aspects are useful for running an effect before and after every request. These aspects can be used to perform some side effects like logging, metrics and debugging, before and after every request.
