@@ -29,6 +29,10 @@ of collecting `Request` we collect `Channel` or more specifically `WebSocketChan
 returning
 a `Response` we return `Unit`, because we use the channel to write content directly.
 
+For a step-by-step walkthrough that builds a live-updating page over a WebSocket and compares it with server-sent events, see [How to Push Live Updates to the Browser](../../guides/push-live-updates-to-the-browser.md).
+
+To exchange STOMP frames over a WebSocket with the `zio-http-stomp` module, see [How to Talk STOMP over WebSocket](../../guides/talk-stomp-over-websocket.md).
+
 ## Channel
 
 Essentially, whenever there is a connection created between a server and client a channel is created on both sides. The
