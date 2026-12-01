@@ -856,6 +856,8 @@ import utils._
 printSource("zio-http-example/src/main/scala/example/endpoint/GenerateEndpointFromOpenAPIExample.scala")
 ```
 
+To generate endpoints from the services of a Protocol Buffers `.proto` file instead, see [How to Generate Endpoints from Protobuf Files](../guides/generate-endpoints-from-protobuf.md).
+
 ## Generating URLs from Endpoints
 
 Endpoints can generate URLs for their path parameters without manually concatenating strings. Three helpers are available:
