@@ -268,5 +268,5 @@ All runnable code from this guide is in [`zio-http-example/src/main/scala/exampl
 
 - [HandlerAspect](../reference/aop/handler_aspect.md#request-logging-handler-aspect) lists the parameters of `requestLogging`.
 - [Middleware](../reference/aop/middleware.md#log-annotation-middleware) lists every form of `Middleware.logAnnotate`.
-- [Client](../reference/client.md) shows `ZClientAspect.requestLogging`, which logs the requests a ZIO HTTP client sends.
+- [Client](../reference/client.md#logging-aspects) shows `ZClientAspect.requestLogging`, which logs the requests a ZIO HTTP client sends.
 - [Logging](https://zio.dev/reference/observability/logging) in the ZIO documentation covers log levels, spans, and annotations in ZIO itself.
