@@ -175,7 +175,7 @@ None of the three limits the whole request: a service that sends one byte every 
 :::
 
 <details>
-  <summary>Runnable version: <code>PerRequestTimeoutExample.scala</code></summary>
+  <summary>Runnable version, which starts the inventory service and prints the result of the timed-out call: <code>PerRequestTimeoutExample.scala</code></summary>
 
 ```scala mdoc:passthrough
 import utils._
@@ -263,7 +263,7 @@ val transientOnly: Schedule[Any, Throwable, Any] =
 ```
 
 <details>
-  <summary>Runnable version: <code>RetryExample.scala</code></summary>
+  <summary>Runnable version, which sends the retried request to the service and prints the body: <code>RetryExample.scala</code></summary>
 
 ```scala mdoc:passthrough
 import utils._
@@ -320,7 +320,7 @@ That is five rounds of 200 milliseconds, one for each group of four requests.
 The pool is the client's concurrency limit for each service it calls. Size it to what the remote service can take: a large pool lets a burst of requests through all at once, and a small one makes requests queue in your service instead. The [connection pooling](../reference/client.md#connection-pooling) section of the client reference lists the per-host variants of these configurations.
 
 <details>
-  <summary>Runnable version: <code>ConnectionPoolExample.scala</code></summary>
+  <summary>Runnable version, which times the twenty requests after a warm-up run: <code>ConnectionPoolExample.scala</code></summary>
 
 ```scala mdoc:passthrough
 import utils._
@@ -332,7 +332,7 @@ printSource("zio-http-example/src/main/scala/example/clientresilience/Connection
 
 ## Putting It Together
 
-The complete example wraps the four pieces in an `InventoryClient` class, so the rest of a program calls `inventory.get("/stock/42")` and gets the logging, the timeouts, the retries and the pool without repeating them. It differs from the sections in three ways: the per-attempt timeout is five seconds, an outer `timeoutFail` gives up after twelve seconds in total, however many attempts are left, and the class reads the response body, so `get` returns a `String`. The pool has eight connections.
+The complete example wraps the four pieces in an `InventoryClient` class, so the rest of a program calls `inventory.get("/stock/42")` and gets the logging, the timeouts, the retries and the pool without repeating them. It differs from the sections in four ways: `get` takes a path and builds the URL from the service's base URL, an outer `timeoutFail` gives up after twelve seconds in total however many attempts are left, the class reads the response body so `get` returns a `String`, and the pool has eight connections.
 
 ```scala mdoc:passthrough
 import utils._
