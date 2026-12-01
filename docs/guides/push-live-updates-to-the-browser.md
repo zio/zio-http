@@ -299,9 +299,7 @@ B received {"tabs":2,"spaces":1}
 
 Each client first receives the current totals, then every vote, its own included. After A closes, B goes on voting and receiving totals.
 
-:::note
 A browser's `WebSocket` does not reconnect on its own. If the connection drops, the page has to open a new socket, for example from the socket's `onclose` handler. Because the server sends the current totals first on every new connection, a page that reconnects catches up straight away.
-:::
 
 <details>
   <summary>Runnable version, with the model from <code>Tally.scala</code>: <code>WebSocketPoll.scala</code></summary>
