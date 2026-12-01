@@ -17,7 +17,9 @@ import zio.http.gen.smithy.SmithyEndpointGen
  *
  * Reads `bookstore.smithy`, generates the endpoint and data type sources, and
  * writes them, formatted with the repository's scalafmt configuration, to the
- * `generated` folder next to this file.
+ * `generated` folder next to this file. In this repository, run `sbt fmt`
+ * afterwards, so the imports of the generated files follow the scalafix rules
+ * of the build.
  */
 object GenerateBookstoreEndpoints {
 

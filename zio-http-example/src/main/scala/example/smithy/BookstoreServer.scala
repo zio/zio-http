@@ -18,8 +18,7 @@ import example.smithy.generated.component._
  * Endpoints
  *
  * Implements the endpoints that `GenerateBookstoreEndpoints` generated from
- * `bookstore.smithy`, keeps the books in a `Ref`, and serves them on port
- * 8080.
+ * `bookstore.smithy`, keeps the books in a `Ref`, and serves them on port 8080.
  */
 object BookstoreServer extends ZIOAppDefault {
 
@@ -48,8 +47,7 @@ object BookstoreServer extends ZIOAppDefault {
     Map("1" -> Book(id = "1", title = "Zionomicon", author = "John De Goes", publishedYear = None))
 
   def run =
-    for {
-      books <- Ref.make(initialBooks)
-      _     <- Server.serve(routes(books)).provide(Server.default)
-    } yield ()
+    Ref.make(initialBooks).flatMap { books =>
+      Server.serve(routes(books)).provide(Server.default)
+    }
 }
