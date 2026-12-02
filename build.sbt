@@ -165,6 +165,7 @@ lazy val exampleProjects: Seq[ProjectReference] =
       zioHttpExampleOauthBearerTokenAuth,
       zioHttpExampleWebauthn,
       zioHttpExampleRestApiTutorial,
+      zioHttpExampleOpenApiCodegen,
       zioHttpExampleProtobufEndpoints,
     )
 
@@ -648,6 +649,7 @@ lazy val docs = project
     libraryDependencies ++= Seq(
       `jwt-core`,
       "dev.zio" %% "zio-test" % ZioVersion,
+      `zio-json-yaml`,
       `zio-config`,
       `zio-config-magnolia`,
       `zio-config-typesafe`,
@@ -697,6 +699,9 @@ lazy val zioHttpExampleWebauthn =
 
 lazy val zioHttpExampleRestApiTutorial =
   RootProject(file("zio-http-example-rest-api-tutorial"))
+
+lazy val zioHttpExampleOpenApiCodegen =
+  RootProject(file("zio-http-example-openapi-codegen"))
 
 lazy val zioHttpExampleProtobufEndpoints =
   RootProject(file("zio-http-example-protobuf-endpoints"))
