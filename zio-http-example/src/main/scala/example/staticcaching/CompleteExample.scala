@@ -65,7 +65,7 @@ object CompleteExample extends ZIOAppDefault {
 
   val conditionalGet: HandlerAspect[Any, Unit] =
     Middleware.intercept { (request, response) =>
-      val servedFile = response.status == Status.Ok || response.status == Status.PartialContent
+      val servedFile  = response.status == Status.Ok || response.status == Status.PartialContent
       val notModified =
         request.method == Method.GET && servedFile &&
           request.header(Header.IfNoneMatch).zip(response.header(Header.ETag)).exists { case (inm, etag) =>
