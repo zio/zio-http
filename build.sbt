@@ -170,6 +170,7 @@ lazy val exampleProjects: Seq[ProjectReference] =
       zioHttpExampleOauthBearerTokenAuth,
       zioHttpExampleWebauthn,
       zioHttpExampleRestApiTutorial,
+      zioHttpExampleProtobufEndpoints,
     )
 
 lazy val aggregatedProjects: Seq[ProjectReference] =
@@ -702,6 +703,9 @@ lazy val zioHttpExampleWebauthn =
 
 lazy val zioHttpExampleRestApiTutorial =
   RootProject(file("zio-http-example-rest-api-tutorial"))
+
+lazy val zioHttpExampleProtobufEndpoints =
+  RootProject(file("zio-http-example-protobuf-endpoints"))
 
 // zio-http-example-openapi-codegen is not a RootProject of this build. Its
 // project/plugins.sbt puts zio-http-gen on the sbt classpath, and inside this
