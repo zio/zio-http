@@ -272,6 +272,7 @@ const sidebars = {
     "guides/talk-stomp-over-websocket",
     "guides/generate-code-from-openapi",
     "guides/generate-endpoints-from-smithy",
+    "guides/call-other-services-reliably",
     {
        type: "category",
        collapsed: false,
