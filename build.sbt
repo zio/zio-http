@@ -657,6 +657,7 @@ lazy val docs = project
       `zio-config`,
       `zio-config-magnolia`,
       `zio-config-typesafe`,
+      h2,
     ),
     publish / skip                             := true,
     mdocOut                                    := file("website/docs"),
@@ -666,6 +667,7 @@ lazy val docs = project
       "ZIO_CONFIG_VERSION" -> ZioConfigVersion,
       "ZIO_JSON_VERSION"   -> ZioJsonVersion,
       "JWT_CORE_VERSION"   -> JwtCoreVersion,
+      "H2_VERSION"         -> H2Version,
     ),
   )
   .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk, zioHttpHtmx, zioHttpMetrics, zioHttpStomp)
