@@ -275,6 +275,7 @@ const sidebars = {
     "guides/call-other-services-reliably",
     "guides/build-htmx-pages",
     "guides/generate-endpoints-from-protobuf",
+    "guides/call-an-api-from-scala-js",
     "guides/upload-and-download-large-files",
     {
        type: "category",
