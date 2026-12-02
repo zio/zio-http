@@ -71,7 +71,7 @@ The endpoints in this guide take their input from the path, the query string and
 
 ## The Endpoints to Expose
 
-The to-do API has three endpoints. `getTodo` returns one item or a `404 Not Found` with a message, `deleteTodo` needs an `x-api-key` header and answers `403 Forbidden` for a wrong key, and `listTodos` filters the items by a `done` query parameter. The text after `??` on each endpoint is its documentation, which the help page shows next to the command:
+The to-do API has three endpoints. `TodoEndpoints.getTodo` returns one item or a `404 Not Found` with a message, `TodoEndpoints.deleteTodo` needs an `x-api-key` header and answers `403 Forbidden` for a wrong key, and `TodoEndpoints.listTodos` filters the items by a `done` query parameter. The text after `??` on each endpoint is its documentation, which the help page shows next to the command:
 
 ```scala mdoc:silent
 import zio.schema._
@@ -138,7 +138,7 @@ object TodoServer extends ZIOAppDefault {
 
 ## Generating the Command-Line App
 
-`HttpCliApp.fromEndpoints` takes the app's name, version and one-line summary, the endpoints to turn into commands, and the host and port of the server. Its `cliApp` field is a ZIO CLI `CliApp`, and extending `ZIOCliDefault` turns it into a program that reads its arguments from the command line. We start with the `getTodo` and `deleteTodo` endpoints:
+`HttpCliApp.fromEndpoints` takes the app's name, version and one-line summary, the endpoints to turn into commands, and the host and port of the server. Its `cliApp` field is a ZIO CLI `CliApp`, and extending `ZIOCliDefault` turns it into a program that reads its arguments from the command line. We start with the `TodoEndpoints.getTodo` and `TodoEndpoints.deleteTodo` endpoints:
 
 ```scala mdoc:compile-only
 import zio._
@@ -203,7 +203,7 @@ Each command line comes from one endpoint:
 - The header `x-api-key` becomes the option `--x-api-key <text>`.
 - The text on the right is the endpoint's documentation.
 
-A query parameter becomes an option too. For the Boolean `done` parameter of `listTodos`, it is the flag `[--done]`: the brackets mark it as optional, and leaving it out sends `done=false`.
+A query parameter becomes an option too. For the Boolean `done` parameter of `TodoEndpoints.listTodos`, it is the flag `[--done]`: the brackets mark it as optional, and leaving it out sends `done=false`.
 
 :::note
 Read the options of every command from the top-level help. `--help` after a command name prints the help of the first command in the list.
@@ -270,7 +270,7 @@ printSource("zio-http-example/src/main/scala/example/cliclient/Step4GenerateCliE
 
 ## When Two Endpoints Get the Same Name
 
-The command name keeps only the method and the literal path segments, so path parameters and query parameters do not change it. Adding `listTodos` (`GET /todos?done=...`) next to `getTodo` (`GET /todos/{id}`) therefore gives two commands named `get-todos`:
+The command name keeps only the method and the literal path segments, so path parameters and query parameters do not change it. Adding `TodoEndpoints.listTodos` (`GET /todos?done=...`) next to `TodoEndpoints.getTodo` (`GET /todos/{id}`) therefore gives two commands named `get-todos`:
 
 ```scala mdoc:compile-only
 import zio._
@@ -316,7 +316,7 @@ A list endpoint and a get-by-ID endpoint on the same path is a common shape for 
 
 ## Using HTTP-Style Command Names
 
-The `cliStyle` parameter of `HttpCliApp.fromEndpoints` selects how commands are named. The default, `true`, gives the names we have used so far. With `cliStyle = false`, a command is named like an HTTP request line: the same method word, a space, and the path, with the names of the query parameters after a `?`. That keeps `listTodos` apart from `getTodo`:
+The `cliStyle` parameter of `HttpCliApp.fromEndpoints` selects how commands are named. The default, `true`, gives the names in the sections above. With `cliStyle = false`, a command is named like an HTTP request line: the same method word, a space, and the path, with the names of the query parameters after a `?`. That keeps `TodoEndpoints.listTodos` apart from `TodoEndpoints.getTodo`:
 
 ```scala mdoc:compile-only
 import zio._

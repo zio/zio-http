@@ -13,11 +13,11 @@ import zio.cli._
 import zio.http.endpoint.cli._
 
 /**
- * Build a Command-Line Client from Your Endpoints — Generating the
- * Command-Line App
+ * Build a Command-Line Client from Your Endpoints — Generating the Command-Line
+ * App
  *
- * A command-line app with one command per endpoint, sending its requests to
- * the to-do server on localhost:8080.
+ * A command-line app with one command per endpoint, sending its requests to the
+ * to-do server on localhost:8080.
  */
 object Step4GenerateCliExample extends ZIOCliDefault {
   val cliApp =
