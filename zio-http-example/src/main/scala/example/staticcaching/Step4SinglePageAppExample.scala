@@ -19,7 +19,7 @@ import zio.http._
  */
 object Step4SinglePageAppExample extends ZIOAppDefault {
 
-  // Setup from section 3: the site directory and the assets middleware
+  // Setup from the previous section: the site directory and the assets middleware
   val siteDir = new File("site")
 
   val assets: Middleware[Any] =

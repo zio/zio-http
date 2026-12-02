@@ -199,7 +199,7 @@ content-length: 0
 Every other path gets `index.html`, `/favicon.ico` and `/robots.txt` included. Put such files under `/assets` and link to them from the page, or give each one its own route.
 
 <details>
-  <summary>Runnable version, with setup from section 3: <code>Step4SinglePageAppExample.scala</code></summary>
+  <summary>Runnable version, with the site directory and assets middleware of the previous section: <code>Step4SinglePageAppExample.scala</code></summary>
 
 ```scala mdoc:passthrough
 import utils._
@@ -267,7 +267,7 @@ Send `immutable` and a long `max-age` only for files whose names change with the
 :::
 
 <details>
-  <summary>Runnable version, with setup from sections 3–4: <code>Step5CacheControlExample.scala</code></summary>
+  <summary>Runnable version, with the setup of the two previous sections: <code>Step5CacheControlExample.scala</code></summary>
 
 ```scala mdoc:passthrough
 import utils._

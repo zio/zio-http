@@ -20,7 +20,7 @@ import zio.http._
  */
 object Step5CacheControlExample extends ZIOAppDefault {
 
-  // Setup from sections 3-4: the assets middleware and the index.html fallback
+  // Setup from the two previous sections: the assets middleware and the index.html fallback
   val siteDir = new File("site")
 
   val assets: Middleware[Any] =
