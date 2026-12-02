@@ -348,6 +348,8 @@ import utils._
 printSource("zio-http-example/src/main/scala/example/StaticFiles.scala")
 ```
 
+Both middlewares send `ETag` and `Last-Modified` headers but no `Cache-Control`. [How to Serve Static Files with Caching Headers](../../guides/serve-static-files-with-caching-headers.md) serves a single-page app with them, sets `Cache-Control` by path, and answers `If-None-Match` with `304 Not Modified`.
+
 ### Ensure Header Middleware
 
 The `Middleware.ensureHeader` middleware guarantees that a specific header is present in incoming requests. If the header already exists, the request passes through unchanged. If the header is missing, the middleware adds it with a provided default value.
