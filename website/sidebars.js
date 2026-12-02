@@ -274,6 +274,7 @@ const sidebars = {
     "guides/generate-endpoints-from-smithy",
     "guides/call-other-services-reliably",
     "guides/build-htmx-pages",
+    "guides/generate-endpoints-from-protobuf",
     "guides/upload-and-download-large-files",
     {
        type: "category",
