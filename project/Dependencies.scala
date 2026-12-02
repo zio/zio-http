@@ -17,8 +17,8 @@ object Dependencies {
   val H2Version                    = "2.5.252"
 
   val `jwt-core`                = "com.github.jwt-scala"   %% "jwt-core"                % JwtCoreVersion
-  val h2                        = "com.h2database"          % "h2"                      % H2Version
   val `jwt-zio-json`            = "com.github.jwt-scala"   %% "jwt-zio-json"            % JwtCoreVersion
+  val h2                        = "com.h2database"          % "h2"                      % H2Version
   val `scala-compat-collection` = "org.scala-lang.modules" %% "scala-collection-compat" % ScalaCompatCollectionVersion
 
   val scalafmt         = "org.scalameta" %% "scalafmt-dynamic" % "3.11.5"
