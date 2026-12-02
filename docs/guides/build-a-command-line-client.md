@@ -365,7 +365,7 @@ The path in these names also leaves out path parameters, so two endpoints that d
 
 ## Running the Examples
 
-All runnable code from this guide is in [`zio-http-example/src/main/scala/example/cliclient/`](https://github.com/zio/zio-http/tree/main/zio-http-example/src/main/scala/example/cliclient). Start the server from that folder with `scala-cli run TodoServer.scala`, or from the repository root with `sbt "zioHttpExample/runMain example.cliclient.TodoServer"`. Then run a command-line example with its arguments after `--`, for example `scala-cli run Step4GenerateCliExample.scala -- get-todos --id 1`, or from the repository root with `sbt "zioHttpExample/runMain example.cliclient.Step4GenerateCliExample get-todos --id 1"`.
+All runnable code from this guide is in [`zio-http-example/src/main/scala/example/cliclient/`](https://github.com/zio/zio-http/tree/main/zio-http-example/src/main/scala/example/cliclient). Start the server from that folder with `scala-cli run TodoServer.scala`, or from the repository root with `sbt "zioHttpExample/runMain example.cliclient.TodoServer"`. Then run a command-line example with its arguments after `--`, for example `scala-cli run Step4GenerateCliExample.scala -- get-todos --id 1`, or from the repository root with `sbt "zioHttpExample/runMain example.cliclient.Step4GenerateCliExample get-todos --id 1"`. `Step7SameCommandNameExample.scala` and `Step8HttpStyleNamesExample.scala` hold the apps from the last two sections.
 
 ## Going Further
 
