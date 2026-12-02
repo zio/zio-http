@@ -908,6 +908,8 @@ These helpers make it easier to build links (e.g. in HTML responses or hypermedi
 
 The ZIO CLI is a ZIO library that provides a way to build command-line applications using ZIO facilities. With ZIO HTTP, we can generate a ZIO CLI client from the `Endpoint` API.
 
+For a walkthrough from endpoints to a working client against a running server, including how the commands are named, see [How to Build a Command-Line Client from Your Endpoints](../guides/build-a-command-line-client.md).
+
 To do this, first, we need to add the following line to the `build.sbt` file:
 
 ```scala
