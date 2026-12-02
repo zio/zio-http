@@ -11,7 +11,7 @@ keywords:
   - "Routes"
 ---
 
-So far, we checked every change by starting the server and typing `curl` commands. That works, but it is slow and easy to forget. In this last part, we write tests with [ZIO Test](https://zio.dev/reference/test/) that check the same behaviour automatically.
+So far, we checked every change by starting the server and typing `curl` commands. That works, but it is slow and easy to forget. In this part, we write tests with [ZIO Test](https://zio.dev/reference/test/) that check the same behaviour automatically.
 
 Remember the idea from the [overview](./index.md): routes are a function from a request to a response. So a test does not need a server, a port or a network connection. It builds a `Request`, hands it to the routes, and checks the `Response` that comes back.
 
@@ -272,6 +272,7 @@ You now have a solid foundation in ZIO HTTP. The next step is to apply it to the
 
 ## Where to Go Next
 
+- **Want the books to survive a restart?** Continue with [Part 7: Store the Books in a Database](./store-books-in-a-database.md), which keeps them in an embedded H2 database and runs these same tests against it.
 - **Want to know more about routing?** Read the [`Routes`](../../reference/routing/routes.md), [`RoutePattern`](../../reference/routing/route_pattern.md) and [`PathCodec`](../../reference/routing/path_codec.md) reference pages, which cover more path segment types, such as `string` and `uuid`.
 - **Want to know more about requests and responses?** The [`Request`](../../reference/request.md), [`Response`](../../reference/response/response.md) and [`Body`](../../reference/body/body.md) reference pages list the other ways to read input and build answers.
 - **Ready to test more?** The how-to guide [Testing HTTP Applications](../testing-http-apps.md) shows `TestClient`, `TestServer` and more testing patterns.
