@@ -256,6 +256,10 @@ val routes: Routes[BookRepo, Response] =
       } yield jsonResponse(Status.Created, book)
     },
   )
+
+// The tests in section 8 call the routes through `BooksApp`, as in part 6.
+val appRoutes = routes
+object BooksApp { val routes: Routes[BookRepo, Response] = appRoutes }
 ```
 
 ## 6. Provide the New Layers
@@ -326,7 +330,7 @@ Add a test layer for `DbConfig` to `BooksAppSpec`, and swap the layers in `Spec#
 
 ```scala mdoc:compile-only
 import java.util.UUID
-import zio.test.{ZIOSpecDefault, suite}
+import zio.test.{ZIOSpecDefault, assertTrue, suite, test}
 
 object BooksAppSpec extends ZIOSpecDefault {
 
@@ -337,7 +341,16 @@ object BooksAppSpec extends ZIOSpecDefault {
 
   def spec =
     suite("BooksApp with H2")(
-      // the four tests from part 6, unchanged
+      test("GET /books/1 returns Dune") {
+        for {
+          response <- BooksApp.routes.runZIO(Request.get("/books/1"))
+          book     <- response.body.asJson[Book]
+        } yield assertTrue(
+          response.status == Status.Ok,
+          book.title == "Dune",
+        )
+      },
+      // ...and the other three tests from part 6, unchanged
     ).provide(JdbcBookRepo.layer, ConnectionPool.layer, testDbConfig, Scope.default)
 }
 ```
