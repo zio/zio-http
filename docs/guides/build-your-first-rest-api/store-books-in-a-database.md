@@ -176,16 +176,16 @@ Let's start with the helper, because every other method uses it:
 
 - `dataSource.getConnection()` borrows a connection from the pool, and `connection.prepareStatement(sql, ...)` prepares one SQL statement on it.
 - `Using.resource(...)`, from the Scala standard library, closes what it opened when the code inside finishes, even when that code throws. Closing a pooled connection hands it back to the pool.
-- `Statement.RETURN_GENERATED_KEYS` asks JDBC to keep the ids the database creates for new rows, which `add` reads.
+- `Statement.RETURN_GENERATED_KEYS` asks JDBC to keep the ids the database creates for new rows, which `JdbcBookRepo#add` reads.
 - `ZIO.attemptBlocking` runs the whole JDBC call on the blocking thread pool, as in section 3, because JDBC blocks the thread while it waits for the database.
 - `ZIO#orDie` turns a database failure into a **defect**, ZIO's name for an unexpected error. Our trait's methods have no room for database errors, and a client cannot fix them by changing its request, so ZIO HTTP answers a defect with `500 Internal Server Error` and logs the exception.
 
 And the methods:
 
-- `all` runs a `SELECT` and turns the rows into books with `readBooks`, which walks the `ResultSet` row by row with `rows.next()`.
-- `get` puts the id into the `?` placeholder with `statement.setInt(1, id)`. A placeholder sends the value separately from the SQL text, so a value can never change the meaning of the query. `ZIO#someOrFail` turns "no row" (`None`) into our `BookNotFound` failure from part 5.
-- `add` fills the three placeholders, runs the `INSERT`, and reads the new id with `statement.getGeneratedKeys()`. The database picks the id (`AUTO_INCREMENT`), so two requests that add a book at the same moment get different ids, just as `Ref#modify` guaranteed in part 4.
-- `createTable` creates the `books` table if it does not exist yet. The column for the year is called `published_year`, because `YEAR` is a keyword in H2's SQL and cannot name a column.
+- `JdbcBookRepo#all` runs a `SELECT` and turns the rows into books with `readBooks`, which walks the `ResultSet` row by row with `rows.next()`.
+- `JdbcBookRepo#get` puts the id into the `?` placeholder with `statement.setInt(1, id)`. A placeholder sends the value separately from the SQL text, so a value can never change the meaning of the query. `ZIO#someOrFail` turns "no row" (`None`) into our `BookNotFound` failure from part 5.
+- `JdbcBookRepo#add` fills the three placeholders, runs the `INSERT`, and reads the new id with `statement.getGeneratedKeys()`. The database picks the id (`AUTO_INCREMENT`), so two requests that add a book at the same moment get different ids, just as `Ref#modify` guaranteed in part 4.
+- `JdbcBookRepo#createTable` creates the `books` table if it does not exist yet. The column for the year is called `published_year`, because `YEAR` is a keyword in H2's SQL and cannot name a column.
 
 ## 5. Create the Table and the First Books
 
@@ -214,7 +214,7 @@ object JdbcBookRepo {
 }
 ```
 
-The layer takes the `DataSource` from the pool layer, creates the table, and adds the three books only when the table is empty, which is the case the first time the app runs. Because `add` lets the database pick the ids, the three books get the ids `1`, `2` and `3`, as before. The type `URLayer[DataSource, BookRepo]` says the layer needs a `DataSource`, cannot fail, and produces a `BookRepo`.
+The layer takes the `DataSource` from the pool layer, creates the table, and adds the three books only when the table is empty, which is the case the first time the app runs. Because `JdbcBookRepo#add` lets the database pick the ids, the three books get the ids `1`, `2` and `3`, as before. The type `URLayer[DataSource, BookRepo]` says the layer needs a `DataSource`, cannot fail, and produces a `BookRepo`.
 
 `InMemoryBookRepo` is no longer used, so you can delete it.
 
@@ -278,7 +278,7 @@ DbConfig.layer ──► ConnectionPool.layer ──► JdbcBookRepo.layer ─�
   (DbConfig)           (DataSource)              (BookRepo)
 ```
 
-When the program stops, `provide` closes the layers in the reverse order, which runs the release step of `ConnectionPool.layer` and closes the pool.
+When the program stops, `ZIO#provide` closes the layers in the reverse order, which runs the release step of `ConnectionPool.layer` and closes the pool.
 
 ## 7. Run It
 
@@ -400,7 +400,7 @@ The code of this part is in the `example.restapi.part7` package of [`zio-http-ex
 
 ## Recap
 
-In this part, we stored the books in an embedded H2 database. `DbConfig` describes the database settings with ZIO's `Config`, so they can come from environment variables. `ConnectionPool.layer` opens a connection pool with `ZIO.acquireRelease` inside `ZLayer.scoped`, so ZIO closes it when the program stops. `JdbcBookRepo` runs SQL on the blocking thread pool with `ZIO.attemptBlocking` and turns database errors into defects with `ZIO#orDie`. Because the handlers depend only on the `BookRepo` trait, switching from memory to a database meant changing the layers in `provide`, in the app and in the tests, and nothing else.
+In this part, we stored the books in an embedded H2 database. `DbConfig` describes the database settings with ZIO's `Config`, so they can come from environment variables. `ConnectionPool.layer` opens a connection pool with `ZIO.acquireRelease` inside `ZLayer.scoped`, so ZIO closes it when the program stops. `JdbcBookRepo` runs SQL on the blocking thread pool with `ZIO.attemptBlocking` and turns database errors into defects with `ZIO#orDie`. Because the handlers depend only on the `BookRepo` trait, switching from memory to a database meant changing the layers in `ZIO#provide` and `Spec#provide`, in the app and in the tests, and nothing else.
 
 ## Where to Go Next
 
