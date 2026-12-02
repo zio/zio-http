@@ -461,6 +461,8 @@ Routes(
 )
 ```
 
+To add `Cache-Control` to file responses and answer conditional requests with `304 Not Modified`, see [How to Serve Static Files with Caching Headers](../guides/serve-static-files-with-caching-headers.md).
+
 ### Parameter Extractor
 
 The `Handler.param` is a builder that takes a type parameter `A` and returns a `ParamExtractorBuilder[A]` which is used to extract a parameter from the input. It is useful when we have set of small handlers that are working with only part of the request, so we can extract the part that is required and pass it to the corresponding handler. All these handlers have unified input but may have different output types; this is where we can easily combine them using monadic composition.
