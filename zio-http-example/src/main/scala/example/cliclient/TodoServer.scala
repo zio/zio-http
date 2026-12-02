@@ -34,8 +34,7 @@ object TodoServer extends ZIOAppDefault {
     )
 
   val run =
-    for {
-      store <- Ref.make(Map(1 -> Todo(1, "Write the guide", done = false), 2 -> Todo(2, "Run the examples", done = true)))
-      _     <- Server.serve(routes(store)).provide(Server.default)
-    } yield ()
+    Ref
+      .make(Map(1 -> Todo(1, "Write the guide", done = false), 2 -> Todo(2, "Run the examples", done = true)))
+      .flatMap(store => Server.serve(routes(store)).provide(Server.default))
 }

@@ -668,7 +668,7 @@ lazy val docs = project
       "JWT_CORE_VERSION"   -> JwtCoreVersion,
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk, zioHttpHtmx, zioHttpMetrics, zioHttpStomp)
+  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpCli, zioHttpDatastarSdk, zioHttpHtmx, zioHttpMetrics, zioHttpStomp)
   .enablePlugins(WebsitePlugin)
   .dependsOn(zioHttpTestkit)
 
