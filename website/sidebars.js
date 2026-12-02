@@ -271,6 +271,7 @@ const sidebars = {
     "guides/package-and-deploy-a-server",
     "guides/talk-stomp-over-websocket",
     "guides/generate-code-from-openapi",
+    "guides/call-other-services-reliably",
     "guides/upload-and-download-large-files",
     {
        type: "category",
