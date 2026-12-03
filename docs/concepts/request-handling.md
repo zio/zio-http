@@ -1,3 +1,5 @@
+import ThemedImage from '@theme/ThemedImage';
+
 # Request Handling
 
 Understanding how requests flow through a ZIO HTTP application helps you structure your code and debug issues. This page explains the request lifecycle from arrival to response.
@@ -13,9 +15,15 @@ When an HTTP request arrives at your server:
 5. If no route matches, a 404 response is generated
 6. The response is serialized and sent back to the client
 
-```
-Client → Network → Server → Route Matching → Handler → Response → Network → Client
-```
+<ThemedImage
+  alt="Six boxes. Top row, left to right: Server reads a Request; Route lookup picks a route, or notFound (404); Middleware incoming steps; then the Handler, which returns a Response. Bottom row, right to left: Middleware outgoing steps; Server writes the Response. Notes: route lookup runs first, so middleware that rewrites the path cannot change which route matches; middleware wraps every route's handler and notFound, so a 404 passes through it too; middleware can answer on its own, and then the handler does not run."
+  sources={{
+    light: '/img/request-lifecycle-light.svg',
+    dark: '/img/request-lifecycle-dark.svg',
+  }}
+/>
+
+A request is matched to a route first; middleware then runs around the chosen handler, on the way in and on the way out.
 
 ## Handlers
 
