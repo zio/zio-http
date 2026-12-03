@@ -13,7 +13,7 @@
 <text x="220" y="65" text-anchor="middle" font-weight="600">Call returns Response</text>
 <text x="220" y="84" text-anchor="middle" font-size="13" fill="#c6ccda">headers now; body still open</text>
 <text x="450" y="65" text-anchor="middle" font-weight="600">Your code reads</text>
-<text x="450" y="84" text-anchor="middle" font-size="13" fill="#c6ccda">the body; Scope stays open (a)</text>
+<text x="450" y="84" text-anchor="middle" font-size="13" fill="#c6ccda">the body; Scope open (a)</text>
 <text x="666" y="65" text-anchor="middle" font-weight="600">Body ends</text>
 <text x="666" y="84" text-anchor="middle" font-size="13" fill="#c6ccda">connection to pool (b)</text>
 
