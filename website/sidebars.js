@@ -278,6 +278,7 @@ const sidebars = {
     "guides/call-an-api-from-scala-js",
     "guides/upload-and-download-large-files",
     "guides/serve-static-files-with-caching-headers",
+    "guides/build-a-command-line-client",
     {
        type: "category",
        collapsed: false,
