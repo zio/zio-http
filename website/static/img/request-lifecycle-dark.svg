@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="352" viewBox="0 0 760 352" role="img" aria-labelledby="title desc">
+<title id="title">Where route lookup, middleware and the handler run in one request</title>
+<desc id="desc">The server reads a Request. Route lookup picks a route by method and path, or notFound, which answers 404. Then the middleware's incoming steps run, then the handler, which returns a Response. Then the middleware's outgoing steps run, and the server writes the Response. Route lookup runs first, so middleware that rewrites the path cannot change which route matches. Middleware wraps every route's handler and notFound, so a 404 passes through it too. Middleware can answer on its own, for example after a failed auth check; then the handler does not run.</desc>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" fill="#e8eaf0">
+<line x1="168" y1="60" x2="198" y2="60" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M207 60 L197 55 L197 65 Z" fill="#8a93a8"/>
+<line x1="360" y1="60" x2="390" y2="60" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M399 60 L389 55 L389 65 Z" fill="#8a93a8"/>
+<line x1="552" y1="60" x2="582" y2="60" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M591 60 L581 55 L581 65 Z" fill="#8a93a8"/>
+<line x1="592" y1="196" x2="562" y2="196" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M553 196 L563 191 L563 201 Z" fill="#8a93a8"/>
+<line x1="400" y1="196" x2="178" y2="196" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M169 196 L179 191 L179 201 Z" fill="#8a93a8"/>
+<rect x="16.5" y="16.5" width="151" height="87" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1"/>
+<text x="92" y="55" text-anchor="middle" font-weight="700" fill="#e8eaf0">Server</text>
+<text x="92" y="75" text-anchor="middle" font-size="14" fill="#c6ccda">reads a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">Request</tspan></text>
+<rect x="208.5" y="16.5" width="151" height="87" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1"/>
+<text x="284" y="45" text-anchor="middle" font-weight="700" fill="#e8eaf0">Route lookup</text>
+<text x="284" y="65" text-anchor="middle" font-size="14" fill="#c6ccda">a route, or</text>
+<text x="284" y="85" text-anchor="middle" font-size="14" fill="#c6ccda"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">notFound</tspan> (404)</text>
+<rect x="400.5" y="16.5" width="151" height="87" rx="10" fill="#0c2119" stroke="#1e4a38" stroke-width="1"/>
+<text x="476" y="55" text-anchor="middle" font-weight="700" fill="#e8eaf0">Middleware</text>
+<text x="476" y="75" text-anchor="middle" font-size="14" fill="#c6ccda">incoming steps</text>
+<rect x="592.5" y="16.5" width="151" height="223" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1"/>
+<text x="668" y="113" text-anchor="middle" font-weight="700" fill="#e8eaf0">Handler</text>
+<text x="668" y="133" text-anchor="middle" font-size="14" fill="#c6ccda">returns a</text>
+<text x="668" y="153" text-anchor="middle" font-size="14" fill="#c6ccda"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">Response</tspan></text>
+<rect x="400.5" y="152.5" width="151" height="87" rx="10" fill="#0c2119" stroke="#1e4a38" stroke-width="1"/>
+<text x="476" y="191" text-anchor="middle" font-weight="700" fill="#e8eaf0">Middleware</text>
+<text x="476" y="211" text-anchor="middle" font-size="14" fill="#c6ccda">outgoing steps</text>
+<rect x="16.5" y="152.5" width="151" height="87" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1"/>
+<text x="92" y="181" text-anchor="middle" font-weight="700" fill="#e8eaf0">Server</text>
+<text x="92" y="201" text-anchor="middle" font-size="14" fill="#c6ccda">writes the</text>
+<text x="92" y="221" text-anchor="middle" font-size="14" fill="#c6ccda"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">Response</tspan></text>
+<g font-size="14" fill="#8a93a8">
+<text x="16" y="284">Route lookup runs first, so middleware that rewrites the path cannot change which route matches.</text>
+<text x="16" y="308">Middleware wraps every route’s handler and <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">notFound</tspan>, so a 404 passes through it too.</text>
+<text x="16" y="332">Middleware can answer on its own (for example, a failed auth check); then the handler does not run.</text>
+</g>
+</g>
+</svg>
