@@ -3,6 +3,8 @@ id: middleware
 title: Middleware
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 A middleware helps in addressing common crosscutting concerns without duplicating boilerplate code.
 
 ## Definition
@@ -52,6 +54,16 @@ val resultApp = routes @@ f1 @@ f2 @@ f3
 
 In the above code, when a new request comes in, it will first go through the `f3`'s incoming handler, then `f2`, then `f1`, and finally the `routes`, when the response is going out, it will go through the `f1`'s outgoing handler, then `f2`, then `f3`, and finally will be sent out. So **the order of the middlewares matters** and if we change the order of the middlewares, the application's behavior may change.
 
+<ThemedImage
+  alt="Three nested layers around the route handler: f3, attached last, is the outermost layer, f2 is inside it, and f1, attached first, is the innermost. The request goes in through f3, f2 and f1 to the route handler, and the response comes back out through f1, f2 and f3."
+  sources={{
+    light: '/img/middleware-order-light.svg',
+    dark: '/img/middleware-order-dark.svg',
+  }}
+/>
+
+In `routes @@ f1 @@ f2 @@ f3` the last middleware attached is the outermost layer: it runs first on the request and last on the response.
+
 ## Composing Middlewares
 
 Middleware can be combined using the `++` operator:
@@ -60,11 +72,13 @@ Middleware can be combined using the `++` operator:
 routes @@ (f1 ++ f2 ++ f3)
 ```
 
-The `f1 ++ f2 ++ f3` applies from left to right with `f1` first followed by others, like this:
+The `++` operator puts its left operand outside its right one, so `f1` is the outermost layer: it runs first on the request and last on the response. The composed middleware applies to the routes like this:
 
 ```scala
-f3(f2(f1(routes)))
+f1(f2(f3(routes)))
 ```
+
+This is the reverse of `routes @@ f1 @@ f2 @@ f3`, which is `f3(f2(f1(routes)))`.
 
 ## Motivation
 

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="416" viewBox="0 0 800 416" role="img" aria-labelledby="title desc">
+<title id="title">Middleware order for routes @@ f1 @@ f2 @@ f3</title>
+<desc id="desc">Three nested layers around the route handler: f3, attached last, is the outermost layer; f2 is inside it; f1, attached first, is the innermost middleware. The request goes in through f3, then f2, then f1, to the route handler; the response comes back out through f1, then f2, then f3. Each @@ wraps everything to its left, so the last one attached is the outermost layer. routes @@ (f1 ++ f2 ++ f3) nests the other way: f1 is outermost and runs first. The same order holds for one handler: in handler @@ a @@ b, b runs first.</desc>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<rect x="176.5" y="32.5" width="559" height="263" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<rect x="224.5" y="72.5" width="463" height="207" rx="10" fill="#eef1f5" stroke="#c9ced8" stroke-width="1"/>
+<rect x="272.5" y="112.5" width="367" height="151" rx="10" fill="#e6eaf0" stroke="#c9ced8" stroke-width="1"/>
+<rect x="320.5" y="152.5" width="271" height="95" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="192" y="56"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" font-weight="500">f3</tspan> <tspan fill="#5a6376">(attached last)</tspan></text>
+<text x="240" y="96"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" font-weight="500">f2</tspan></text>
+<text x="288" y="136"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" font-weight="500">f1</tspan> <tspan fill="#4d5568">(attached first)</tspan></text>
+<text x="456" y="205" text-anchor="middle" font-weight="600">route handler</text>
+<line x1="64" y1="184" x2="310" y2="184" stroke="#0b7a50" stroke-width="2" stroke-linecap="round"/>
+<path d="M319 184 L309 179 L309 189 Z" fill="#0b7a50"/>
+<line x1="319" y1="216" x2="73" y2="216" stroke="#0b7a50" stroke-width="2" stroke-linecap="round"/>
+<path d="M64 216 L74 211 L74 221 Z" fill="#0b7a50"/>
+<text x="116" y="168" text-anchor="middle" font-size="13" fill="#3a4254">request</text>
+<text x="116" y="240" text-anchor="middle" font-size="13" fill="#3a4254">response</text>
+<g fill="#5a6376">
+<text x="64" y="346">Each <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" fill="#0b1020">@@</tspan> wraps everything to its left, so the last one attached is the outermost layer.</text>
+<text x="64" y="368"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" fill="#0b1020">routes @@ (f1 ++ f2 ++ f3)</tspan> nests the other way: <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" fill="#0b1020">f1</tspan> is outermost and runs first.</text>
+<text x="64" y="390">The same order holds for one handler: in <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" fill="#0b1020">handler @@ a @@ b</tspan>, <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" fill="#0b1020">b</tspan> runs first.</text>
+</g>
+</g>
+</svg>
