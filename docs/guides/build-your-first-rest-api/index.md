@@ -21,12 +21,12 @@ By the end of this tutorial, you will understand:
 - How a ZIO HTTP server turns a request into a response with [`Routes`](../../reference/routing/routes.md) and handlers
 - How to read path parameters and query parameters from a request
 - How to send and receive JSON with ZIO Schema
-- How to share state between requests with a service provided by a `ZLayer`
+- How to share state between requests with a service provided by a `ZLayer`, and how to back that service with a database
 - How to turn failures into clear error responses, and how to test your routes without starting a server
 
 ## What We Build
 
-Over six short parts, we build a small REST API for a collection of books. When it is finished, it answers these requests:
+Over seven short parts, we build a small REST API for a collection of books. When it is finished, it answers these requests:
 
 | Request                   | Response                                               |
 |---------------------------|--------------------------------------------------------|
@@ -45,6 +45,7 @@ Each part adds one idea to the same file, `BooksApp.scala`, and ends with a serv
 4. [A Books Service](./books-service.md): keep the books in a service, provided with a `ZLayer`, so new books are saved.
 5. [Error Responses](./error-responses.md): answer bad input and unknown books with clear JSON errors.
 6. [Your First Test](./first-test.md): test the routes with ZIO Test, without starting a server.
+7. [Store the Books in a Database](./store-books-in-a-database.md): keep the books in an embedded H2 database, with a connection pool and settings read from the environment.
 
 We recommend reading from top to bottom, because each part builds on the previous one.
 

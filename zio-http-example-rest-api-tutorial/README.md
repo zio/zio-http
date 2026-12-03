@@ -12,13 +12,17 @@ Each part of the tutorial grows the same `BooksApp.scala`. The state of the file
 | 4. A Books Service             | `src/main/scala/example/restapi/part4/BooksApp.scala`    |
 | 5. Error Responses (final app) | `src/main/scala/example/restapi/BooksApp.scala`          |
 | 6. Your First Test             | `src/test/scala/example/restapi/BooksAppSpec.scala`      |
+| 7. Store the Books in a Database | `src/main/scala/example/restapi/part7/BooksApp.scala` and `src/test/scala/example/restapi/part7/BooksAppSpec.scala` |
 
 Run a part (the server listens on port 8080; stop it with Ctrl+C):
 
 ```bash
 sbt "runMain example.restapi.part1.BooksApp"
 sbt "runMain example.restapi.BooksApp"
+sbt "runMain example.restapi.part7.BooksApp"
 ```
+
+Part 7 stores the books in the file `books.mv.db` in this folder; delete the file to start again from the three initial books.
 
 Run the tests:
 

@@ -257,6 +257,7 @@ const sidebars = {
             "guides/build-your-first-rest-api/books-service",
             "guides/build-your-first-rest-api/error-responses",
             "guides/build-your-first-rest-api/first-test",
+            "guides/build-your-first-rest-api/store-books-in-a-database",
           ],
         },
         "guides/from-routes-to-declarative-endpoints",
