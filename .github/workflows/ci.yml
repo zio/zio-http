@@ -101,6 +101,10 @@ jobs:
           PUBLISH_SHADED: true
         run: sbt '++ ${{ matrix.scala }}; zioHttpShadedTests/test'
 
+      - name: Build the OpenAPI codegen example
+        if: matrix.scala == '2.13.18'
+        run: cd zio-http-example-openapi-codegen && sbt compile
+
   publish:
     name: Publish Artifacts
     needs: [build]

@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package shop;
+
+service Inventory {
+  rpc GetStock (StockRequest) returns (StockReply);
+  rpc Restock (RestockRequest) returns (StockReply);
+}
+
+message StockRequest {
+  string sku = 1;
+}
+
+message RestockRequest {
+  string sku      = 1;
+  int32  quantity = 2;
+}
+
+message StockReply {
+  string sku      = 1;
+  int32  quantity = 2;
+}

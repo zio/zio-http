@@ -21,7 +21,7 @@ object FileStreaming extends ZIOAppDefault {
     // Uses the blocking version of ZStream.fromFile
     Method.GET / "blocking" -> Handler.fromStreamChunked(ZStream.fromPath(Paths.get("README.md"))),
 
-    // Uses netty's capability to write file content to the Channel
+    // Reads the file in chunks while the response is written
     // Content-type response headers are automatically identified and added
     // Adds content-length header and does not use Chunked transfer encoding
     Method.GET / "video" -> Handler.fromFile(new File("src/main/resources/TestVideoFile.mp4")),

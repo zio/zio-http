@@ -140,7 +140,12 @@ ThisBuild / githubWorkflowBuildPostamble :=
           env = Map(Shading.env.PUBLISH_SHADED -> "true"),
         ),
       ),
-    ).steps
+    ).steps :+
+    WorkflowStep.Run(
+      name = Some("Build the OpenAPI codegen example"),
+      commands = List("cd zio-http-example-openapi-codegen && sbt compile"),
+      cond = Some(s"matrix.scala == '$Scala213'"),
+    )
 
 inThisBuild(
   List(
@@ -165,7 +170,7 @@ lazy val exampleProjects: Seq[ProjectReference] =
       zioHttpExampleOauthBearerTokenAuth,
       zioHttpExampleWebauthn,
       zioHttpExampleRestApiTutorial,
-      zioHttpExampleOpenApiCodegen,
+      zioHttpExampleProtobufEndpoints,
     )
 
 lazy val aggregatedProjects: Seq[ProjectReference] =
@@ -411,7 +416,7 @@ lazy val zioHttpExample = (project in file("zio-http-example"))
       "dev.zio" %% "zio-metrics-connectors-prometheus" % "2.6.0",
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpCli, zioHttpGen, zioHttpDatastarSdk, zioHttpMetrics, zioHttpStomp)
+  .dependsOn(zioHttpJVM, zioHttpCli, zioHttpGen, zioHttpDatastarSdk, zioHttpHtmx, zioHttpMetrics, zioHttpStomp)
 
 lazy val zioHttpExampleDatastarChat = (project in file("zio-http-example-datastar-chat"))
   .disablePlugins(ScalafixPlugin)
@@ -663,7 +668,7 @@ lazy val docs = project
       "JWT_CORE_VERSION"   -> JwtCoreVersion,
     ),
   )
-  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk, zioHttpMetrics, zioHttpStomp)
+  .dependsOn(zioHttpJVM, zioHttpGen, zioHttpDatastarSdk, zioHttpHtmx, zioHttpMetrics, zioHttpStomp)
   .enablePlugins(WebsitePlugin)
   .dependsOn(zioHttpTestkit)
 
@@ -699,5 +704,10 @@ lazy val zioHttpExampleWebauthn =
 lazy val zioHttpExampleRestApiTutorial =
   RootProject(file("zio-http-example-rest-api-tutorial"))
 
-lazy val zioHttpExampleOpenApiCodegen =
-  RootProject(file("zio-http-example-openapi-codegen"))
+lazy val zioHttpExampleProtobufEndpoints =
+  RootProject(file("zio-http-example-protobuf-endpoints"))
+
+// zio-http-example-openapi-codegen is not a RootProject of this build. Its
+// project/plugins.sbt puts zio-http-gen on the sbt classpath, and inside this
+// build zio-sbt-website's older zio-json would shadow the one zio-http-gen
+// needs. CI builds it on its own (see githubWorkflowBuildPostamble).

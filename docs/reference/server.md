@@ -624,6 +624,8 @@ object FormFieldStreamingClientExample extends ZIOAppDefault {
 
 The server will log the received form fields as they arrive, and the client will receive the response with the number of bytes received.
 
+For a server that writes uploaded files to disk as they arrive, limits their size, and sends them back as downloads, see [How to Upload and Download Large Files with Streaming](../guides/upload-and-download-large-files.md).
+
 ## Logging on Fatal Errors
 
 When we are writing an API, it is essential to handle expected errors with proper error-handling mechanisms. However, there may be unexpected or fatal errors that can occur during the execution of the server. In such cases, if the `Server.Config#logWarningOnFatalError` is enabled, the server will log the errors at the warning log lever.

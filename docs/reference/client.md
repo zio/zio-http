@@ -755,6 +755,8 @@ import utils._
 printSource("zio-http-example/src/main/scala/example/ClientWithConnectionPooling.scala")
 ```
 
+For a step-by-step walkthrough that combines request logging, per-request timeouts, retries with a `Schedule` and a sized connection pool in one client, see [How to Call Other Services Reliably with the Client](../guides/call-other-services-reliably.md).
+
 ### Enabling Response Decompression
 
 When making HTTP requests using a client, such as a web browser or a custom HTTP client, it's essential to optimize data transfer for efficiency and performance.
