@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="340" viewBox="0 0 760 340" role="img" aria-labelledby="title desc">
+<title id="title">Streaming and batched requests: when the call returns and when the connection goes back to the pool</title>
+<desc id="desc">Two rows of three boxes. Streaming: the call returns the Response as soon as the headers arrive, with the body still open; your code reads the body inside the Scope; when the body ends, the connection goes back to the pool. Batched: the client reads the whole body; the Scope closes and the connection goes back to the pool; then the call returns the full body. Footnotes: a Scope closed before the last chunk interrupts the connection and removes it from the pool; only keep-alive responses go back to the pool, and a response without keep-alive or any WebSocket connection is removed; batched closes the Scope itself.</desc>
+<defs>
+<marker id="arrL" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0b7a50"/></marker>
+<marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a6376"/></marker>
+</defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<text x="8" y="66" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" font-weight="500">streaming</text>
+<rect x="120" y="40" width="200" height="60" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<rect x="350" y="40" width="200" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<rect x="580" y="40" width="172" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="220" y="65" text-anchor="middle" font-weight="600">Call returns Response</text>
+<text x="220" y="84" text-anchor="middle" font-size="13" fill="#3a4254">headers now; body still open</text>
+<text x="450" y="65" text-anchor="middle" font-weight="600">Your code reads</text>
+<text x="450" y="84" text-anchor="middle" font-size="13" fill="#3a4254">the body; Scope stays open (a)</text>
+<text x="666" y="65" text-anchor="middle" font-weight="600">Body ends</text>
+<text x="666" y="84" text-anchor="middle" font-size="13" fill="#3a4254">connection to pool (b)</text>
+
+<text x="8" y="186" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3" font-weight="500">batched</text>
+<rect x="120" y="160" width="200" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<rect x="350" y="160" width="200" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<rect x="580" y="160" width="172" height="60" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="220" y="185" text-anchor="middle" font-weight="600">Client reads</text>
+<text x="220" y="204" text-anchor="middle" font-size="13" fill="#3a4254">the whole body</text>
+<text x="450" y="185" text-anchor="middle" font-weight="600">Scope closes (c)</text>
+<text x="450" y="204" text-anchor="middle" font-size="13" fill="#3a4254">connection to pool</text>
+<text x="666" y="185" text-anchor="middle" font-weight="600">Call returns</text>
+<text x="666" y="204" text-anchor="middle" font-size="13" fill="#3a4254">full body in memory</text>
+
+<line x1="325" y1="70" x2="343" y2="70" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<line x1="555" y1="70" x2="573" y2="70" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<line x1="325" y1="190" x2="343" y2="190" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="555" y1="190" x2="573" y2="190" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+
+<text x="8" y="282" font-size="12.5" fill="#3a4254">(a) If the Scope closes before the last chunk, the connection is interrupted and removed from the pool.</text>
+<text x="8" y="302" font-size="12.5" fill="#3a4254">(b) Only keep-alive responses return to the pool; WebSockets and non-keep-alive are removed.</text>
+<text x="8" y="322" font-size="12.5" fill="#3a4254">(c) batched closes the Scope itself; the whole body is in memory when the call returns.</text>
+</g>
+</svg>
