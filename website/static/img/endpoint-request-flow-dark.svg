@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="912" height="692" viewBox="0 0 912 692" role="img" aria-labelledby="title desc">
+<title id="title">What happens to a request when an Endpoint is implemented as a Route</title>
+<desc id="desc">A top-down flowchart. A request arrives and matches the endpoint's RoutePattern. The route decodes the input: path, query, headers and body. If decoding fails, the client gets 400 Bad Request with a body that names the decode error. Otherwise the decoded Input goes to your handler, Input =&gt; ZIO[Env, Err, Output]. If the handler fails with Err, the error codec encodes an error response with the status from outError. If it succeeds with Output, the output codec encodes a success response with the status from out. Notes: every response picks its media type from Accept; if none matches, the codec's first media type is used. A missing Authorization header, or one with another scheme, gives unauthorizedStatus (404 by default), not 400. Inputs joined with | are tried in order; the next one is tried only when decoding fails.</desc>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" fill="#e8eaf0">
+<line x1="224" y1="104" x2="224" y2="142" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M224 151 L219 141 L229 141 Z" fill="#8a93a8"/>
+<line x1="416" y1="188" x2="534" y2="188" stroke="#f87171" stroke-width="2" stroke-linecap="round"/>
+<path d="M543 188 L533 183 L533 193 Z" fill="#f87171"/>
+<line x1="224" y1="224" x2="224" y2="310" stroke="#8a93a8" stroke-width="2" stroke-linecap="round"/>
+<path d="M224 319 L219 309 L229 309 Z" fill="#8a93a8"/>
+<line x1="416" y1="356" x2="534" y2="356" stroke="#f87171" stroke-width="2" stroke-linecap="round"/>
+<path d="M543 356 L533 351 L533 361 Z" fill="#f87171"/>
+<line x1="224" y1="392" x2="224" y2="478" stroke="#3ddc97" stroke-width="2" stroke-linecap="round"/>
+<path d="M224 487 L219 477 L229 477 Z" fill="#3ddc97"/>
+<rect x="32.5" y="32.5" width="383" height="71" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1"/>
+<rect x="32.5" y="152.5" width="383" height="71" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1"/>
+<rect x="544.5" y="152.5" width="335" height="71" rx="10" fill="#f87171" fill-opacity="0.12" stroke="#f87171" stroke-opacity="0.45" stroke-width="1"/>
+<rect x="32.5" y="320.5" width="383" height="71" rx="10" fill="#3ddc97" fill-opacity="0.12" stroke="#1e4a38" stroke-width="1"/>
+<rect x="544.5" y="320.5" width="335" height="71" rx="10" fill="#f87171" fill-opacity="0.12" stroke="#f87171" stroke-opacity="0.45" stroke-width="1"/>
+<rect x="32.5" y="488.5" width="383" height="71" rx="10" fill="#0b1020" stroke="#3ddc97" stroke-width="1"/>
+<text x="224" y="63" text-anchor="middle" font-weight="600">Request arrives</text>
+<text x="224" y="85" text-anchor="middle">it matches the endpoint's <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">RoutePattern</tspan></text>
+<text x="224" y="183" text-anchor="middle" font-weight="600">Decode the input</text>
+<text x="224" y="205" text-anchor="middle">path, query, headers and body</text>
+<text x="712" y="183" text-anchor="middle" font-weight="600">400 Bad Request</text>
+<text x="712" y="205" text-anchor="middle">body names the decode error</text>
+<text x="224" y="351" text-anchor="middle" font-weight="600">Your handler runs</text>
+<text x="224" y="373" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">Input =&gt; ZIO[Env, Err, Output]</tspan></text>
+<text x="712" y="351" text-anchor="middle" font-weight="600">Error response</text>
+<text x="712" y="373" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">error</tspan> codec, status from <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">outError</tspan></text>
+<text x="224" y="519" text-anchor="middle" font-weight="600">Success response</text>
+<text x="224" y="541" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">output</tspan> codec, status from <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">out</tspan></text>
+<text x="480" y="172" text-anchor="middle" font-size="13" fill="#f87171">decode fails</text>
+<text x="236" y="276" text-anchor="start" font-size="13" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#c6ccda">Input</text>
+<text x="480" y="340" text-anchor="middle" font-size="13" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#f87171">Err</text>
+<text x="236" y="444" text-anchor="start" font-size="13" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#3ddc97">Output</text>
+<g font-size="14" fill="#c6ccda">
+<text x="32" y="622">Every response picks its media type from <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">Accept</tspan>; if none matches, the codec's first media type is used.</text>
+<text x="32" y="646">A missing <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">Authorization</tspan> header, or one with another scheme, gives <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">unauthorizedStatus</tspan> (404 by default), not 400.</text>
+<text x="32" y="670">Inputs joined with <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">|</tspan> are tried in order; the next one is tried only when decoding fails.</text>
+</g>
+</g>
+</svg>

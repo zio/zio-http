@@ -3,6 +3,8 @@ id: endpoint
 title: Endpoint
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 The `Endpoint` API in ZIO HTTP, is an alternative way to describe the endpoints but in a declarative way. It is a high-level API that allows us to describe the endpoints and their inputs, outputs, and how they should look. So we can think of it as a DSL for just describing the endpoints, and then we can implement them separately.
 
 Using `Endpoint` API enables us to generate OpenAPI documentation, and also to generate clients for the endpoints.
@@ -36,6 +38,16 @@ After defining the endpoint, we are ready to implement it. We can implement it u
 ```scala
 val booksRoute = endpoint.implement(query => BookRepo.find(query))
 ```
+
+<ThemedImage
+  alt="A top-down flowchart. A request arrives and matches the endpoint's RoutePattern. The route decodes the input: path, query, headers and body. If decoding fails, the client gets 400 Bad Request with a body that names the decode error. Otherwise the decoded Input goes to your handler, Input => ZIO[Env, Err, Output]. If the handler fails with Err, the error codec encodes an error response with the status from outError. If it succeeds with Output, the output codec encodes a success response with the status from out. Notes: every response picks its media type from Accept, and if none matches, the codec's first media type is used. A missing Authorization header, or one with another scheme, gives unauthorizedStatus (404 by default), not 400. Inputs joined with | are tried in order, and the next one is tried only when decoding fails."
+  sources={{
+    light: '/img/endpoint-request-flow-light.svg',
+    dark: '/img/endpoint-request-flow-dark.svg',
+  }}
+/>
+
+`implement` turns the endpoint into a route that decodes the request, runs your handler, and encodes its `Output` or `Err`; a request that fails to decode gets a 400 Bad Request without reaching the handler.
 
 We can also generate OpenAPI documentation for our endpoint using the `OpenAPIGen.fromEndpoints` constructor:
 
