@@ -858,6 +858,8 @@ printSource("zio-http-example/src/main/scala/example/endpoint/GenerateEndpointFr
 
 To run the generator from sbt on every compile, and then implement the generated endpoints as a server and call them as a client, see [How to Generate Server and Client Code from an OpenAPI Spec](../guides/generate-code-from-openapi.md).
 
+To generate endpoints from the services of a Protocol Buffers `.proto` file instead, see [How to Generate Endpoints from Protobuf Files](../guides/generate-endpoints-from-protobuf.md).
+
 ## Generating URLs from Endpoints
 
 Endpoints can generate URLs for their path parameters without manually concatenating strings. Three helpers are available:

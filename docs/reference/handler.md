@@ -442,10 +442,10 @@ The `Handler.fromFunction` has some variants that are useful in different scenar
 
 The `Handler.fromFile` and `Handler.fromFileZIO` constructors are used to create handlers that return a file from the server:
 
-| Constructor           | Input Function            | Output                                 |
-|-----------------------|---------------------------|----------------------------------------|
-| `Handler.fromFile`    | `File`                    | `Handler[R, Throwable, Any, Response]` |
-| `Handler.fromFileZIO` | `ZIO[R, Throwable, File]` | `Handler[R, Throwable, Any, Response]` |
+| Constructor           | Input Function            | Output                                     |
+|-----------------------|---------------------------|--------------------------------------------|
+| `Handler.fromFile`    | `File`                    | `Handler[R, Throwable, Request, Response]` |
+| `Handler.fromFileZIO` | `ZIO[R, Throwable, File]` | `Handler[R, Throwable, Request, Response]` |
 
 Let's see an example:
 
@@ -460,6 +460,8 @@ Routes(
     Handler.fromFile(new File("src/main/resources/TestFile.txt")),
 )
 ```
+
+To add `Cache-Control` to file responses and answer conditional requests with `304 Not Modified`, see [How to Serve Static Files with Caching Headers](../guides/serve-static-files-with-caching-headers.md).
 
 ### Parameter Extractor
 
