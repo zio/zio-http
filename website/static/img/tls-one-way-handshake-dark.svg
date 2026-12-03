@@ -6,8 +6,8 @@
 <text x="120" y="41" text-anchor="middle" font-weight="600">Client</text>
 <rect x="560" y="16" width="160" height="40" rx="10" fill="#0f2a21" stroke="#3ddc97"/>
 <text x="640" y="41" text-anchor="middle" font-weight="600">Server</text>
-<line x1="120" y1="56" x2="120" y2="440" stroke="#3a4254" stroke-dasharray="4 4"/>
-<line x1="640" y1="56" x2="640" y2="440" stroke="#3a4254" stroke-dasharray="4 4"/>
+<line x1="120" y1="56" x2="120" y2="392" stroke="#3a4254" stroke-dasharray="4 4"/>
+<line x1="640" y1="56" x2="640" y2="392" stroke="#3a4254" stroke-dasharray="4 4"/>
 <line x1="124" y1="110" x2="630" y2="110" stroke="#3ddc97" stroke-width="2"/>
 <path d="M636 110 L626 105 L626 115 Z" fill="#3ddc97"/>
 <text x="380" y="102" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" font-weight="500">ClientHello + key_share</text>
