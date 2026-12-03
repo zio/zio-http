@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="620" viewBox="0 0 760 620" role="img" aria-labelledby="title desc">
+<title id="title">How the error type of a handler decides whether Server.serve compiles</title>
+<desc id="desc">A Handler[R, Err, Request, Response] leads to a question: is Err a Response? Yes, handled: the routes are Routes[Env, Response]. No, unhandled: handleError, handleErrorCause or sandbox turn them into Routes[Env, Nothing]. Both go to Server.serve(routes), which compiles. A defect (ZIO.die) is not part of Err: if nothing handles it, the route answers 500 and logs it. sandbox picks the status by exception class: IllegalArgumentException gives 400, most others 500. A Response in the error channel is sent as it is, and it is not logged.</desc>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<polyline points="380,64 380,87" fill="none" stroke="#5a6376" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M380 96 L375 86 L385 86 Z" fill="#5a6376"/>
+<polyline points="252,144 160,144 160,231" fill="none" stroke="#5a6376" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M160 240 L155 230 L165 230 Z" fill="#5a6376"/>
+<polyline points="508,144 600,144 600,335" fill="none" stroke="#5a6376" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M600 344 L595 334 L605 334 Z" fill="#5a6376"/>
+<polyline points="160,304 160,335" fill="none" stroke="#5a6376" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M160 344 L155 334 L165 334 Z" fill="#5a6376"/>
+<polyline points="160,392 160,464 251,464" fill="none" stroke="#5a6376" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M260 464 L250 459 L250 469 Z" fill="#5a6376"/>
+<polyline points="600,392 600,464 509,464" fill="none" stroke="#5a6376" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M500 464 L510 459 L510 469 Z" fill="#5a6376"/>
+<rect x="200.5" y="16.5" width="359" height="47" rx="10" fill="#f5f7fa" stroke="#e3e6ec" stroke-width="1"/>
+<text x="380" y="45" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Handler[R, Err, Request, Response]</tspan></text>
+<path d="M380 96 L508 144 L380 192 L252 144 Z" fill="#e9ecf1"/>
+<text x="380" y="149" text-anchor="middle">Is <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Err</tspan> a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Response</tspan>?</text>
+<rect x="32.5" y="240.5" width="255" height="63" rx="10" fill="#f5f7fa" stroke="#e3e6ec" stroke-width="1"/>
+<text x="160" y="267" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">handleError</tspan>, <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">handleErrorCause</tspan></text>
+<text x="160" y="288" text-anchor="middle">or <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">sandbox</tspan></text>
+<rect x="48.5" y="344.5" width="223" height="47" rx="10" fill="#e3f3ea" stroke="#a7dcc2" stroke-width="1"/>
+<text x="160" y="373" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Routes[Env, Nothing]</tspan></text>
+<rect x="488.5" y="344.5" width="223" height="47" rx="10" fill="#e3f3ea" stroke="#a7dcc2" stroke-width="1"/>
+<text x="600" y="373" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Routes[Env, Response]</tspan></text>
+<rect x="260.5" y="432.5" width="239" height="63" rx="10" fill="#e3f3ea" stroke="#a7dcc2" stroke-width="1"/>
+<text x="380" y="459" text-anchor="middle"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Server.serve(routes)</tspan></text>
+<text x="380" y="480" text-anchor="middle">compiles</text>
+<text x="148" y="200" text-anchor="end" fill="#5a6376">no: unhandled</text>
+<text x="612" y="200" text-anchor="start" fill="#0b7a50" font-weight="600">yes: handled</text>
+<g fill="#5a6376">
+<text x="32" y="548" text-anchor="start">A defect (<tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">ZIO.die</tspan>) is not part of <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Err</tspan>: if nothing handles it, the route answers 500 and logs it.</text>
+<text x="32" y="572" text-anchor="start"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">sandbox</tspan> picks the status by exception class: <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">IllegalArgumentException</tspan> gives 400, most others 500.</text>
+<text x="32" y="596" text-anchor="start">A <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Response</tspan> in the error channel is sent as it is, and it is not logged.</text>
+</g>
+</g>
+</svg>
