@@ -4,6 +4,8 @@ sidebar_label: Datastar SDK
 title: Integration of Datastar with ZIO HTTP
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 [Datastar](https://data-star.dev/) is a hypermedia-driven framework for building reactive web applications with minimal JavaScript. The `zio-http-datastar-sdk` integrates Datastar with ZIO HTTP, bringing these capabilities to the ZIO ecosystem and allowing developers to create server-driven UIs with minimal frontend complexity.
 
 In Datastar, the server sends HTML elements that are integrated into the web page. Instead of building a data based API (JSON, XML, etc.) and rendering HTML on the client, the rendering happens on the server, and the HTML elements—including hypermedia controls—are sent to the browser.
@@ -17,6 +19,16 @@ Datastar uses declarative `data-*` HTML attributes to define the application sta
 Datastar uses signals to represent reactive state variables that can be updated both on the client and server sides. Signals are prefixed with `$` (like `$username`, `$count`). These signals are automatically sent to the backend with each request, and the server can patch them by sending signal patches back to the client.
 
 For example, when a user types into an input field bound with `data-bind:email`, the `$email` signal updates locally and gets transmitted to the server with subsequent requests. The server can then push signal updates back using JSON Merge Patch (RFC 7396), or send HTML fragments that morph into the DOM. This flow can happen over SSE connections or regular HTTP transactions.
+
+<ThemedImage
+  alt="A sequence with two participants, the Browser with Datastar on the left and Your handler, which sits in a route, on the right; time runs downward. The Browser sends a GET with its signals to Your handler; footnote a says the signals travel in the datastar query param on a GET and in the JSON body on other methods. Your handler reads the signals with readSignals[T]. Then it answers in one of two ways, and the answer goes back to the Browser: event, one Response (footnote b: text/html for elements, application/json for signals, text/javascript for a script), or events, an SSE stream (footnote c: it runs until your handler completes, then the stream ends). The Browser morphs the DOM and merges the signals."
+  sources={{
+    light: '/img/datastar-round-trip-light.svg',
+    dark: '/img/datastar-round-trip-dark.svg',
+  }}
+/>
+
+The browser sends its signals up with each request, your handler reads them with `readSignals`, and answers with either one response (`event`) or a stream of events (`events`) that Datastar morphs into the page and merges into the signals.
 
 Datastar shines in scenarios where you want to build dynamic, real-time web applications without the overhead of heavy frontend frameworks. Here are some common use cases:
 
