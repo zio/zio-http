@@ -103,11 +103,7 @@ sealed trait HttpContentCodec[A] { self =>
   private def mediaTypeFromContentTypeHeader(header: HeaderOps[_]) = {
     if (header.headers.contains(Header.ContentType.name)) {
       val contentType = header.headers.getUnsafe(Header.ContentType.name)
-      if (MediaType.contentTypeMap.contains(contentType)) {
-        MediaType.contentTypeMap(contentType)
-      } else {
-        MediaType.unsafeParseCustomMediaType(contentType)
-      }
+      MediaType.predefined(contentType).getOrElse(MediaType.unsafeParseCustomMediaType(contentType))
     } else {
       MediaType.application.`json`
     }
