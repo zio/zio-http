@@ -423,19 +423,34 @@ private[http] object RouteBindingMacros {
       case AppliedType(_, List(ctxArg, varsArg)) =>
         tryDecomposePathVarTuple(varsArg) match {
           case Some(reqEntries) =>
-            var consumed             = Set.empty[Int]
-            // Matching cares only about (name, type) equality, never about `isIgnored` - a
-            // `.unused` pattern segment (D-Ignored's whole point) remains perfectly bindable if a
-            // handler parameter actually references it; `isIgnored` only affects which WARNING (if
-            // any) is emitted below, never whether a match succeeds.
-            val positions: List[Int] = reqEntries.map { case (name, tpe) =>
+            var consumed                       = Set.empty[Int]
+            // zio-blocks' `.unused` decodes to `Unit`, and `Tuples` treats `Unit` as the neutral
+            // element when it joins path values. An ignored registry entry therefore does NOT
+            // occupy a slot in the pattern's runtime value tuple: runtime positions count only the
+            // non-ignored entries, in pattern order.
+            val runtimePosition: Map[Int, Int] =
+              pvEntries.zipWithIndex.iterator.filterNot { case ((_, _, isIgnored), _) => isIgnored }.zipWithIndex.map {
+                case (((_, _, _), pvIdx), runtimeIdx) => pvIdx -> runtimeIdx
+              }.toMap
+            // An `.unused` entry that the handler references is reported as an ERROR (its value is
+            // not in the runtime tuple), but only AFTER the independent unused-var warnings below
+            // have been emitted, so both diagnostics surface in one compile.
+            val ignoredReferences              = scala.collection.mutable.ListBuffer.empty[(String, TypeRepr)]
+            // Matching cares about (name, type) equality, including matching an ignored entry so
+            // the diagnostics can explain why it is not bindable. A plain match records the
+            // entry's RUNTIME position (ignored entries are absent from the runtime tuple).
+            val positions: List[Int]           = reqEntries.map { case (name, tpe) =>
               pvEntries.zipWithIndex.find { case ((pvName, pvType, _), idx) =>
                 pvName == name && pvType =:= tpe && !consumed.contains(idx)
               } match {
-                case Some((_, idx)) =>
+                case Some((_, idx)) if pvEntries(idx)._3 =>
                   consumed += idx
-                  idx
-                case None           =>
+                  ignoredReferences += ((name, tpe))
+                  0
+                case Some((_, idx))                      =>
+                  consumed += idx
+                  runtimePosition(idx)
+                case None                                =>
                   report.errorAndAbort(
                     s"PathVar `$name: ${tpe.show}` is required by this handler but is not provided by the " +
                       s"route pattern (which declares: ${pvEntries.map { case (n, t, _) => s"$n: ${t.show}" }.mkString(", ")}).",
@@ -461,23 +476,33 @@ private[http] object RouteBindingMacros {
             //   - plain, unconsumed  -> existing "defined in the path but is never used" warning.
             //   - plain, consumed    -> no warning (unchanged existing behavior).
             //   - ignored, unconsumed-> no warning (the whole point of `.unused`: suppress it).
-            //   - ignored, consumed  -> NEW "marked .unused but is referenced" warning (a lint, not
-            //                           an error - the segment still binds correctly either way).
-            val macroPos = Position.ofMacroExpansion
+            //   - ignored, consumed  -> compile error at the match site above (its value is not in
+            //                           the runtime tuple, so it cannot be bound).
+            val macroPos            = Position.ofMacroExpansion
+            val hasIgnoredReference = ignoredReferences.nonEmpty
             pvEntries.zipWithIndex.foreach { case ((name, tpe, isIgnored), idx) =>
               val offset      = math.min(macroPos.start + idx, macroPos.end)
               val distinctPos = Position(macroPos.sourceFile, offset, offset)
               val displayType = tpe.show.split('.').last
-              if (!isIgnored && !consumed.contains(idx))
-                report.warning(s"Variable $name:$displayType was defined in the path but is never used", distinctPos)
-              else if (isIgnored && consumed.contains(idx))
-                report.warning(
-                  s"Variable $name:$displayType was marked .unused but is referenced by the handler",
-                  distinctPos,
-                )
+              if (!isIgnored && !consumed.contains(idx)) {
+                // When the same expansion already reports an ignored-reference error, dotc
+                // suppresses warnings from that expansion; emit this independent diagnostic as an
+                // error too so it is still visible (the build is failing either way).
+                val message = s"Variable $name:$displayType was defined in the path but is never used"
+                if (hasIgnoredReference) report.error(message, distinctPos) else report.warning(message, distinctPos)
+              }
             }
 
-            val n = pvEntries.length
+            ignoredReferences.zipWithIndex.foreach { case ((name, tpe), referenceIndex) =>
+              val offset = math.min(macroPos.start + pvEntries.length + referenceIndex, macroPos.end)
+              report.error(
+                s"PathVar `$name: ${tpe.show.split('.').last}` is marked .unused in the route pattern and its value " +
+                  s"is not available to the handler; remove the parameter or remove `.unused`.",
+                Position(macroPos.sourceFile, offset, offset),
+              )
+            }
+
+            val n = pvEntries.count { case (_, _, isIgnored) => !isIgnored }
 
             // Todo 8 (D8 allocation-neutrality) finding: when `positions` is the IDENTITY
             // permutation over ALL `n` pattern vars (handler consumes every var, in the pattern's

@@ -187,21 +187,31 @@ pattern -> handler((wrongName: Int) => Response.text("x"))
     },
     test("17. an .unused segment sandwiched between two normal vars is silently skipped, positions stay correct") {
       // Proves the positional runtime-access logic (`arrowImpl`'s `positions`/`buildTuple`) is
-      // unaffected by an `Ignored` entry sitting in the MIDDLE of the pattern's real value tuple:
-      // `b` still occupies a real slot at runtime, so `c`'s position must be 2 (not 1), and `a`'s
-      // decoded value must not be corrupted by `b`'s presence between them.
+      // unaffected by an `Ignored` entry sitting in the MIDDLE of the pattern's declared vars:
+      // `.unused` decodes to Unit and `Tuples` drops it, so `b` has NO runtime slot; `c`'s runtime
+      // position must be 1 (not 2), and `a`'s decoded value must not be corrupted.
       val route  = Method.GET / int("a") / SegmentCodec.string("b").unused / int("c") ->
         handler((a: Int, c: Int) => Response.text(s"a=$a c=$c"))
       val result = run(route, Context.empty, Method.GET, urlPath("1", "ignored-b", "3").path)
       assertTrue(result == Response.text("a=1 c=3"))
     },
     test(
-      "18. a handler referencing an .unused segment still binds its real decoded value (a lint, not a functional change)",
+      "18. a handler referencing an .unused segment fails to compile (its value is not in the runtime tuple)",
     ) {
-      val route  = Method.GET / int("a") / SegmentCodec.string("b").unused / int("c") ->
-        handler((a: Int, b: String, c: Int) => Response.text(s"a=$a b=$b c=$c"))
-      val result = run(route, Context.empty, Method.GET, urlPath("1", "hello", "3").path)
-      assertTrue(result == Response.text("a=1 b=hello c=3"))
+      val code               =
+        """package zio.http.scratch18
+          |import zio.blocks.endpoint.PathCodec._
+          |import zio.blocks.endpoint.RoutePattern.{MethodSyntax, RoutePatternOps}
+          |import zio.blocks.endpoint.SegmentCodec
+          |import zio.http.RouteBinding._
+          |import zio.http.{Response, Method}
+          |object Scratch18 {
+          |  val route = Method.GET / int("a") / SegmentCodec.string("b").unused / int("c") ->
+          |    handler((a: Int, b: String, c: Int) => Response.text(s"a=$a b=$b c=$c"))
+          |}
+          |""".stripMargin
+      val (exitCode, output) = FatalWarningsProof.compileScala3(code)
+      assertTrue(exitCode != 0, output.contains("marked .unused"))
     },
     test(
       "19 (-Werror build-level proof). an .unused segment never referenced by the handler compiles cleanly (zero warnings) - the whole point of .unused",
@@ -222,7 +232,7 @@ pattern -> handler((wrongName: Int) => Response.text("x"))
       assertTrue(exitCode == 0, !output.contains("was defined in the path"), !output.contains("was marked .unused"))
     },
     test(
-      "20 (-Werror build-level proof). an .unused segment referenced by the handler emits the new 'marked .unused but referenced' warning (a lint, not a compile failure of its own accord - it only fails here because -Werror escalates EVERY warning to an error, exactly like test 14's plain-unused case)",
+      "20 (-Werror build-level proof). an .unused segment referenced by the handler is a compile error, because its value is not in the runtime tuple",
     ) {
       val code               =
         """package zio.http.scratch20
@@ -237,12 +247,12 @@ pattern -> handler((wrongName: Int) => Response.text("x"))
           |}
           |""".stripMargin
       val (exitCode, output) = FatalWarningsProof.compileScala3(code)
-      val postIdWarnings     =
-        "Variable postId:String was marked .unused but is referenced by the handler".r.findAllIn(output).length
-      assertTrue(exitCode != 0, postIdWarnings == 1, !output.contains("was defined in the path"))
+      val postIdErrors       =
+        "PathVar `postId: String` is marked .unused in the route pattern".r.findAllIn(output).length
+      assertTrue(exitCode != 0, postIdErrors == 1, !output.contains("was defined in the path"))
     },
     test(
-      "21 (-Werror build-level proof). a plain unconsumed var and a referenced .unused var in the same pattern fire BOTH warnings independently, with correct distinct text each",
+      "21 (-Werror build-level proof). a plain unconsumed var still warns independently when a referenced .unused var is also reported",
     ) {
       val code               =
         """package zio.http.scratch21
@@ -257,10 +267,10 @@ pattern -> handler((wrongName: Int) => Response.text("x"))
           |}
           |""".stripMargin
       val (exitCode, output) = FatalWarningsProof.compileScala3(code)
-      val postIdWarnings     =
-        "Variable postId:String was marked .unused but is referenced by the handler".r.findAllIn(output).length
+      val postIdErrors       =
+        "PathVar `postId: String` is marked .unused in the route pattern".r.findAllIn(output).length
       val tagWarnings = "Variable tag:String was defined in the path but is never used".r.findAllIn(output).length
-      assertTrue(exitCode != 0, postIdWarnings == 1, tagWarnings == 1)
+      assertTrue(exitCode != 0, postIdErrors == 1, tagWarnings == 1)
     },
   )
 }

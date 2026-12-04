@@ -17,6 +17,7 @@ package zio.http
 
 import scala.collection.mutable
 import zio.blocks.context.Context
+import zio.blocks.maybe.Maybe
 import zio.blocks.endpoint.RoutePattern.MethodSyntax
 import zio.blocks.scope.Scope
 import zio.http.RouteBinding._
@@ -58,11 +59,11 @@ object RotateCookieSpec extends ZIOSpecDefault {
     ResponseCookie(
       name,
       value,
-      path = Some(Path.root),
-      maxAge = maxAge,
+      path = Maybe.present(Path.root),
+      maxAge = Maybe.fromOption(maxAge),
       isSecure = true,
       isHttpOnly = true,
-      sameSite = Some(SameSite.Strict),
+      sameSite = Maybe.present(SameSite.Strict),
     )
 
   private def asResponse(result: Response | Halt): Response =
@@ -90,11 +91,11 @@ object RotateCookieSpec extends ZIOSpecDefault {
       assertTrue(
         response == Response.text("hello alice").addCookie(secureAttrs(CookieName, "new-1", Some(300L))),
         cookie.map(_.value).contains("new-1"),
-        cookie.flatMap(_.maxAge).contains(300L),
-        cookie.flatMap(_.path).contains(Path.root),
+        cookie.flatMap(_.maxAge.toOption).contains(300L),
+        cookie.flatMap(_.path.toOption).contains(Path.root),
         cookie.exists(_.isSecure),
         cookie.exists(_.isHttpOnly),
-        cookie.flatMap(_.sameSite).contains(SameSite.Strict),
+        cookie.flatMap(_.sameSite.toOption).contains(SameSite.Strict),
         invalidated.contains("old-1"),
         store.get("old-1").isEmpty,
       )

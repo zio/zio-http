@@ -117,7 +117,7 @@ object Middleware {
     realm: String = "Access to the resource",
   )(implicit ev: IsNominalType[S]): Middleware[Any, S] =
     customAuth { request =>
-      request.header(Header.Authorization) match {
+      request.header(Header.Authorization).toOption match {
         case Some(basic: Header.Authorization.Basic) =>
           validate(basic) match {
             case Right(session) => valueAsOutcome(session)
@@ -137,7 +137,7 @@ object Middleware {
     realm: String = "Access to the resource",
   )(implicit ev: IsNominalType[S]): Middleware[Any, S] =
     customAuth { request =>
-      request.header(Header.Authorization) match {
+      request.header(Header.Authorization).toOption match {
         case Some(bearer: Header.Authorization.Bearer) =>
           validate(bearer) match {
             case Right(session) => valueAsOutcome(session)
@@ -1017,7 +1017,7 @@ object Middleware {
               maxAge = Maybe.present(0L),
               isSecure = secure,
               isHttpOnly = httpOnly,
-                        sameSite = Maybe.present(sameSite),
+              sameSite = Maybe.present(sameSite),
             ),
           )
           request.cookies.find(_.name == name) match {
@@ -1044,7 +1044,7 @@ object Middleware {
                         maxAge = Maybe.fromOption(maxAge),
                         isSecure = secure,
                         isHttpOnly = httpOnly,
-              sameSite = Maybe.present(sameSite),
+                        sameSite = Maybe.present(sameSite),
                       )
                       val result: Any =
                         route.handler.handle(request, context.add[Session](session), vars, scope)
