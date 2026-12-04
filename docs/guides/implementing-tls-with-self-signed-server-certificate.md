@@ -4,6 +4,8 @@ title: "TLS with a Self-signed Certificate"
 description: "Secure a ZIO HTTP server with TLS using a self-signed certificate, and configure a client to trust it."
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 ## Introduction
 
 Self-signed certificates are TLS/SSL certificates that are signed by the same entity that creates them, rather than by a trusted Certificate Authority (CA). While not suitable for production public-facing applications, they are invaluable for development, testing, and internal services.
@@ -208,34 +210,22 @@ Note that without the truststore configuration, the client would reject the self
 The TLS handshake process with self-signed certificates follows these steps:
 
 1. **Client Hello**: Client initiates connection and sends supported cipher suites
-2. **Server Hello**: Server responds with chosen cipher suite and sends certificate
+2. **Server Hello**: Server responds with its key share, then sends its certificate in the encrypted part of the handshake
 3. **Certificate Verification**: Client validates certificate against truststore
 4. **Key Exchange**: Client and server establish shared encryption keys
 5. **Encrypted Communication**: All subsequent communication is encrypted
 
 Unlike CA-issued certificates, self-signed certificates require explicit trust configuration. The client must have the server's certificate in its truststore to complete validation.
 
-```
-Client                                          Server
-  |                                               |
-  |-------------- ClientHello ------------------->|
-  |                                               |
-  |<------------- ServerHello --------------------|
-  |<------------- Certificate --------------------|  ← Self-signed Server Cert
-  |<------------- ServerHelloDone ----------------|
-  |                                               |
-  | [Verify certificate against truststore]       |
-  | ✓ Found matching certificate in truststore    |
-  |                                               |
-  |-------------- ClientKeyExchange ------------->|
-  |-------------- ChangeCipherSpec -------------->|
-  |-------------- Finished ---------------------->|
-  |                                               |
-  |<------------- ChangeCipherSpec ---------------|
-  |<------------- Finished -----------------------|
-  |                                               |
-  |========== Encrypted Application Data -========|
-```
+<ThemedImage
+  alt="One-way TLS 1.3 handshake: the client sends ClientHello and the server replies with ServerHello. The server then sends its Certificate, CertificateVerify and Finished, encrypted. The client checks the certificate chain against its truststore, sends its Finished, and both sides exchange encrypted application data."
+  sources={{
+    light: '/img/tls-one-way-handshake-light.svg',
+    dark: '/img/tls-one-way-handshake-dark.svg',
+  }}
+/>
+
+The server sends its certificate in the encrypted part of the handshake, and the client checks it against its truststore before it sends its own `Finished` message.
 
 ## Running the Example
 
