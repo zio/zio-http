@@ -115,7 +115,8 @@ object MediaType extends MediaTypes {
    * parameters, and reads it with `forContentType`. An unknown string is
    * rejected with `Invalid media type: ` followed by the string.
    */
-  implicit val schema: zio.schema.Schema[MediaType] = Schema[String].transformOrFail(
+  // lazy: building a schema initializes zio-schema, which looking up a media type doesn't need
+  implicit lazy val schema: zio.schema.Schema[MediaType] = Schema[String].transformOrFail(
     str => MediaType.forContentType(str).toRight(s"Invalid media type: $str"),
     mediaType => Right(mediaType.fullType),
   )

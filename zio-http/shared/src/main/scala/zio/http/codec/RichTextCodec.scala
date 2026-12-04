@@ -133,7 +133,10 @@ sealed abstract class RichTextCodec[A] { self =>
    * returns `Right("ab")`.
    */
   final def decode(value: CharSequence): Either[String, A] =
-    RichTextCodec.parse(value, self, new RichTextCodec.ParserIndex)
+    RichTextCodec.parse(value, self, new RichTextCodec.ParserIndex) match {
+      case Right(a)    => Right(a)
+      case Left(error) => Left(error.message)
+    }
 
   /**
    * Constructs documentation for this rich text codec.
@@ -264,6 +267,8 @@ object RichTextCodec {
     // Rendering the description is expensive, and only a failed parse needs it
     lazy val errorMessage: Left[String, Nothing] =
       Left(s"Expected, but did not find: ${this.describe}")
+
+    private[codec] val notFound: Left[ParseError, Nothing] = Left(new ParseError.CharNotFound(this))
   }
   private[codec] final case class Repeated[A](codec: RichTextCodec[A])                extends RichTextCodec[Chunk[A]]
   private[codec] final case class TransformOrFail[A, B](
@@ -714,19 +719,44 @@ object RichTextCodec {
     }
   }
 
-  private def parse[A](value: CharSequence, self: RichTextCodec[A], parserIdx: ParserIndex): Either[String, A] = {
+  // A failure to parse, which is only rendered as a message when `decode` returns it: most failures, such as the one
+  // that ends a repetition or the left side of an alternative that the right side parses, are discarded
+  private[codec] sealed trait ParseError {
+    def message: String
+  }
+
+  private[codec] object ParseError {
+    final class CharNotFound(codec: CharIn) extends ParseError {
+      def message: String = codec.errorMessage.value
+    }
+
+    final case class Failed(message: String) extends ParseError
+
+    final class BothFailed(left: ParseError, right: ParseError) extends ParseError {
+      def message: String = s"(${left.message}, ${right.message})"
+    }
+  }
+
+  private def parse[A](value: CharSequence, self: RichTextCodec[A], parserIdx: ParserIndex): Either[ParseError, A] = {
     self match {
       case self @ CharIn(bitset) =>
         val idx = parserIdx.getAndIncr()
         if (value.length <= idx || !bitset.contains(value.charAt(idx).toInt)) {
           parserIdx.decr()
-          self.errorMessage
+          self.notFound
         } else {
           Right(value.charAt(idx))
         }
 
       case TransformOrFail(codec, to, _) =>
-        parse(value, codec, parserIdx).flatMap(to(_))
+        parse(value, codec, parserIdx) match {
+          case Right(a)       =>
+            to(a) match {
+              case Right(b)      => Right(b)
+              case Left(message) => Left(ParseError.Failed(message))
+            }
+          case left @ Left(_) => left.asInstanceOf[Either[ParseError, A]]
+        }
 
       case RichTextCodec.Zip(left, right, combiner) =>
         for {
@@ -744,7 +774,7 @@ object RichTextCodec {
               case Right(b)         => Right(Right(b))
               case Left(errorRight) =>
                 parserIdx.set(startIdx)
-                Left(s"($errorLeft, $errorRight)")
+                Left(new ParseError.BothFailed(errorLeft, errorRight))
             }
         }
 
@@ -778,7 +808,7 @@ object RichTextCodec {
     }
 
   // A repetition of single chars, without parsing each one: the char that ends it would build an error message
-  private def parseChars[A](value: CharSequence, bitset: BitSet, parserIdx: ParserIndex): Either[String, A] = {
+  private def parseChars[A](value: CharSequence, bitset: BitSet, parserIdx: ParserIndex): Either[ParseError, A] = {
     val start = parserIdx.get()
     var end   = start
     while (end < value.length && bitset.contains(value.charAt(end).toInt)) end += 1
