@@ -478,13 +478,13 @@ object OpenAPIGenSpec extends ZIOSpecDefault {
                              |  },
                              |  "paths" : {
                              |    "/static/{id}/{uuid}/{name}" : {
-                             |      "description" : "some extra doc\n\n- simple\n- endpoint\n",
+                             |      "description" : "some extra doc\n\n",
                              |      "get" : {
                              |        "tags" : [
                              |          "simple",
                              |          "endpoint"
                              |        ],
-                             |        "description" : "some extra doc\n\nget path\n\n- simple\n- endpoint\n",
+                             |        "description" : "some extra doc\n\nget path\n\n",
                              |        "parameters" : [
                              |          {
                              |            "name" : "id",
@@ -602,6 +602,21 @@ object OpenAPIGenSpec extends ZIOSpecDefault {
                              |  }
                              |}""".stripMargin
         assertTrue(json == toJsonAst(expectedJson))
+      },
+      test("tags are not appended to OpenAPI description") {
+        // Regression for https://github.com/zio/zio-http/issues/4380
+        val endpoint  =
+          Endpoint(GET / "somepath").out[Int].tag("foo", "bar") ?? Doc.p("My Endpoint")
+        val generated = OpenAPIGen.fromEndpoints(endpoint)
+        val json      = toJsonAst(generated)
+        assertTrue(
+          jsonField(json, "paths", "/somepath", "get", "tags")
+            .contains(Json.Arr(Chunk(Json.Str("foo"), Json.Str("bar")))),
+          jsonField(json, "paths", "/somepath", "get", "description")
+            .contains(Json.Str("My Endpoint\n\n")),
+          jsonField(json, "paths", "/somepath", "description")
+            .contains(Json.Str("My Endpoint\n\n")),
+        )
       },
       test("with query parameter") {
         val generated    = OpenAPIGen.fromEndpoints("Simple Endpoint", "1.0", queryParamEndpoint)
