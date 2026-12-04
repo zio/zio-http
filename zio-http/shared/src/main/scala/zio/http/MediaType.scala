@@ -77,6 +77,8 @@ final case class MediaType(
  * parse a media type.
  */
 object MediaType extends MediaTypes {
+  // Initializes every media type while this object is initialized, before another thread can see them. The generated
+  // media types rely on it: they are `@threadUnsafe` lazy vals.
   private val extensionMap: Map[String, MediaType] =
     // Some extensions are mapped to multiple media types.
     // We prefer the text media types, since this is the correct default for the most common extensions

@@ -96,7 +96,7 @@ case class MediaTypeInfo(
       else s", ${extensions.map { string => s""""$string"""" }.mkString("List(", ", ", ")")}"
 
     s"""
-lazy val `${subType}`: MediaType =
+@threadUnsafe lazy val `${subType}`: MediaType =
   new MediaType("$mainType", "$subType", compressible = $compressible, binary = $binary$extensionsString)
     """
   }
@@ -160,6 +160,8 @@ case class MediaTypeFile(
 // be overwritten the next time someone runs `sbt generateMediaTypes`
 
 package zio.http
+
+import zio.http.internal.threadUnsafe
 
 private[zio] trait MediaTypes {
   private[zio] lazy val allMediaTypes: List[MediaType] =

@@ -261,7 +261,8 @@ sealed abstract class RichTextCodec[A] { self =>
 object RichTextCodec {
   private[codec] case object Empty                                                    extends RichTextCodec[Unit]
   private[codec] final case class CharIn(set: BitSet)                                 extends RichTextCodec[Char] {
-    val errorMessage: Left[String, Nothing] =
+    // Rendering the description is expensive, and only a failed parse needs it
+    lazy val errorMessage: Left[String, Nothing] =
       Left(s"Expected, but did not find: ${this.describe}")
   }
   private[codec] final case class Repeated[A](codec: RichTextCodec[A])                extends RichTextCodec[Chunk[A]]
@@ -315,8 +316,12 @@ object RichTextCodec {
     CharIn(BitSet(cs.map(_.toInt): _*))
 
   /** A codec that describes a single character that is not one of `cs`. */
-  def charsNot(cs: Char*): RichTextCodec[Char] =
-    filter(c => !cs.contains(c))
+  def charsNot(cs: Char*): RichTextCodec[Char] = {
+    // every char, then without `cs`: testing each of the 65,536 chars against `cs` is slow
+    val words = Array.fill(CharWords)(-1L)
+    cs.foreach(c => words(c >> 6) &= ~(1L << c.toInt))
+    CharIn(BitSet.fromBitMaskNoCopy(words))
+  }
 
   /**
    * A codec that describes a digit character.
@@ -340,8 +345,20 @@ object RichTextCodec {
    * Defines a new codec for a single character based on the specified
    * predicate.
    */
-  def filter(pred: Char => Boolean): RichTextCodec[Char] =
-    CharIn(BitSet((Char.MinValue to Char.MaxValue).filter(pred).map(_.toInt): _*))
+  def filter(pred: Char => Boolean): RichTextCodec[Char] = {
+    // a plain loop: going through a `Char` range boxes each of its 65,536 chars
+    val words = new Array[Long](CharWords)
+    var c     = 0
+    while (c <= Char.MaxValue) {
+      if (pred(c.toChar)) words(c >> 6) |= 1L << c
+      c += 1
+    }
+    CharIn(BitSet.fromBitMaskNoCopy(words))
+  }
+
+  // the number of 64-bit words in a bit mask with one bit for each of the 65,536 chars. A literal, so it's a constant
+  // even for `digit` and `letter`, which are initialized before it
+  private final val CharWords = 1024
 
   /**
    * A codec for a single character that satisfies `pred`. When the character
@@ -738,15 +755,35 @@ object RichTextCodec {
       case Empty => Right(())
 
       case RichTextCodec.Repeated(codec) =>
-        val builder            = Chunk.newBuilder[Any]
-        @tailrec
-        def loop(): Chunk[Any] =
-          parse(value, codec, parserIdx) match {
-            case Right(v) => builder += v; loop()
-            case _        => builder.result()
-          }
-        Right(loop().asInstanceOf[A])
+        singleChars(codec) match {
+          case Some(bitset) => parseChars(value, bitset, parserIdx)
+          case None         =>
+            val builder            = Chunk.newBuilder[Any]
+            @tailrec
+            def loop(): Chunk[Any] =
+              parse(value, codec, parserIdx) match {
+                case Right(v) => builder += v; loop()
+                case _        => builder.result()
+              }
+            Right(loop().asInstanceOf[A])
+        }
     }
+  }
+
+  private def singleChars(codec: RichTextCodec[_]): Option[BitSet] =
+    codec match {
+      case CharIn(bitset)               => Some(bitset)
+      case Tagged(_, CharIn(bitset), _) => Some(bitset)
+      case _                            => None
+    }
+
+  // A repetition of single chars, without parsing each one: the char that ends it would build an error message
+  private def parseChars[A](value: CharSequence, bitset: BitSet, parserIdx: ParserIndex): Either[String, A] = {
+    val start = parserIdx.get()
+    var end   = start
+    while (end < value.length && bitset.contains(value.charAt(end).toInt)) end += 1
+    parserIdx.set(end)
+    Right(Chunk.fromArray(value.subSequence(start, end).toString.toCharArray).asInstanceOf[A])
   }
 
   private class ParserIndex {
