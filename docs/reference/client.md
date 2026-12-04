@@ -3,6 +3,8 @@ id: client
 title: Client
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 `ZClient` is an HTTP client that enables us to make HTTP requests and handle responses in a purely functional manner. ZClient leverages the ZIO library's capabilities to provide a high-performance, asynchronous, and type-safe HTTP client solution.
 
 ## Key Features
@@ -25,8 +27,18 @@ title: Client
 
 We can think of a `ZClient` as a function that takes a `Request` and returns a `ZIO` effect that calls the server with the given request and returns the response that the server sends back.
 Requests can be executed in 2 modes:
-- `batched`: The entire body of the request is materialized in memory, and the connection lifecycle is managed automatically by the client.
-- `streaming`: The body of the request _might be_ streaming, and the connection lifecycle is managed through the `Scope` in the effect's environment.
+- `batched`: The entire body of the response is materialized in memory, and the connection lifecycle is managed automatically by the client.
+- `streaming`: The body of the response _might be_ streaming, and the connection lifecycle is managed through the `Scope` in the effect's environment.
+
+<ThemedImage
+  alt="Two rows of three boxes. Streaming row: the call returns the Response as soon as the headers arrive, with the body still open; your code reads the body inside the Scope; when the body ends, the connection goes back to the pool. Batched row: the client reads the whole body; the Scope closes and the connection goes back to the pool; then the call returns the full body. Footnotes: a Scope closed before the last chunk interrupts the connection and removes it from the pool; only keep-alive responses go back to the pool, while WebSockets and non-keep-alive responses are removed; batched closes the Scope itself."
+  sources={{
+    light: '/img/client-streaming-batched-light.svg',
+    dark: '/img/client-streaming-batched-dark.svg',
+  }}
+/>
+
+Streaming returns the Response as soon as its headers arrive and keeps the connection until the body ends; batched reads the whole body first, so the connection is back in the pool before the call returns.
 
 The `Client`'s companion object contains methods that reflect the 2 modes of request execution:
 
@@ -107,8 +119,8 @@ val good =
 ```
 
 ::: warning
-The `batched` methods will materialize the entire body of the request to memory.
-Use this only when you don't need to stream the request body!
+The `batched` methods will materialize the entire body of the response to memory.
+Use this only when you don't need to stream the response body!
 :::
 
 We can similarly use the `batched` method on an instance of `Client` to return a new instance where all the methods will be executed in the `batched` mode. Below is a realistic example showcasing the usage of the `batched` client:
