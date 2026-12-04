@@ -175,7 +175,7 @@ object H1TransportSpec extends ZIOSpecDefault {
               Status.Ok,
               Headers("content-type" -> "text/plain"),
               Body.fromStream(
-                Stream.fromReader[Nothing, Byte](new GatedChunkReader(first, second, releaseSecond)),
+                Stream.fromReader[Nothing, Byte](new GatedChunkReader(first, second, releaseSecond): Reader[Byte]),
               ),
             ),
           )
@@ -190,7 +190,7 @@ object H1TransportSpec extends ZIOSpecDefault {
    * one chunk per pull.
    */
   private final class GatedChunkReader(first: Array[Byte], second: Array[Byte], releaseSecond: CountDownLatch)
-      extends Reader[Byte] {
+      extends Reader.SyncReader[Byte] {
     private var stage  = 0
     private var offset = 0
     private var closed = false

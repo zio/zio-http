@@ -57,7 +57,7 @@ private[endpoint] object EndpointCodec {
     decodeRequestValue(codec, request)
 
   def decodeHeader[A](header: HttpCodec.Header[CodecKind.Request, A], request: Request): Either[String, A] =
-    parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name))
+    parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption)
 
   /**
    * Encodes a response-side value into an HTTP [[Response]] with a 200 status.
@@ -124,9 +124,9 @@ private[endpoint] object EndpointCodec {
         case body: HttpCodec.Body[CodecKind.Request, A] @unchecked               =>
           decodeBody(body.schema, body.mediaTypes, request.body)
         case header: HttpCodec.Header[CodecKind.Request, A] @unchecked           =>
-          parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name))
+          parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption)
         case query: HttpCodec.Query[A] @unchecked                                =>
-          parseLeaf("query", query.name, query.schema, request.url.queryParams.getFirst(query.name))
+          parseLeaf("query", query.name, query.schema, request.url.queryParams.getFirst(query.name).toOption)
         case combine: HttpCodec.Combine[CodecKind.Request, a, b, c] @unchecked   =>
           decodeRequestCombine(combine.left, combine.right, combine.combiner, request)
         case fallback: HttpCodec.Fallback[CodecKind.Request, a, b, c] @unchecked =>
@@ -171,7 +171,7 @@ private[endpoint] object EndpointCodec {
         case body: HttpCodec.Body[CodecKind.Response, A] @unchecked               =>
           decodeBody(body.schema, body.mediaTypes, response.body)
         case header: HttpCodec.Header[CodecKind.Response, A] @unchecked           =>
-          parseLeaf("header", header.name, header.schema, response.headers.rawGet(header.name))
+          parseLeaf("header", header.name, header.schema, response.headers.rawGet(header.name).toOption)
         case _: HttpCodec.StatusCodec                                             =>
           Right(().asInstanceOf[A])
         case combine: HttpCodec.Combine[CodecKind.Response, a, b, c] @unchecked   =>
@@ -436,5 +436,5 @@ private[endpoint] object EndpointCodec {
    */
   private def contentTypeFor(mediaTypes: Chunk[MediaType]): ContentType =
     if (mediaTypes.isEmpty) jsonContentType
-    else ContentType(mediaTypes.head, None, None)
+    else ContentType(mediaTypes.head)
 }

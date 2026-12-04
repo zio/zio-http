@@ -266,7 +266,7 @@ final class H1Transport[Ctx](
         writeError(output, 501, "Not Implemented")
         false
       } else {
-        Method.fromString(methodName) match {
+        Method.fromString(methodName).toOption match {
           case None         =>
             writeError(output, 501, "Not Implemented")
             false
@@ -353,13 +353,13 @@ final class H1Transport[Ctx](
   private def applyHostAuthority(url: URL, hostHeader: String): URL = {
     val withScheme = url.scheme(Scheme.HTTP)
     Header.Host.parse(hostHeader) match {
-      case Right(host) =>
+      case host: Header.Host =>
         val withHost = withScheme.host(host.host)
-        host.port match {
+        host.port.toOption match {
           case Some(port) => withHost.port(port)
           case None       => withHost
         }
-      case Left(_)     => withScheme.host(hostHeader)
+      case _                 => withScheme.host(hostHeader)
     }
   }
 
@@ -396,7 +396,7 @@ final class H1Transport[Ctx](
         isHead && !(status == 204 || status == 304 || (status >= 100 && status <= 199))
       val withLen                =
         if (headMayAdvertiseLength) {
-          response.body.length match {
+          response.body.length.toOption match {
             case Some(length) => base :+ ("content-length" -> length.toString)
             case None         => base
           }

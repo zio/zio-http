@@ -18,6 +18,7 @@ package zio.http.endpoint
 import zio.blocks.chunk.Chunk
 import zio.blocks.combinators.Tuples
 import zio.blocks.endpoint.{Alternator, AuthType, CodecKind, Endpoint, HttpCodec, RoutePattern}
+import zio.blocks.maybe.Maybe
 import zio.blocks.mediatype.MediaType
 import zio.blocks.schema.{DynamicValue, PrimitiveValue, Schema}
 import zio.http.{Body, ContentType, Path}
@@ -229,5 +230,5 @@ object EndpointCodecWalker {
 
   private def contentTypeFor(mediaTypes: Chunk[MediaType]): ContentType =
     if (mediaTypes.isEmpty) jsonContentType
-    else ContentType(mediaTypes.head, None, None)
+    else ContentType(mediaTypes.head)
 }

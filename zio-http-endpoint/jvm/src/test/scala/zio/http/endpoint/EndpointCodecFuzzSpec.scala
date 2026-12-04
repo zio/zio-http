@@ -184,14 +184,14 @@ object EndpointCodecFuzzSpec extends ZIOSpecDefault {
       decoded == Right(input),
       request.url.path != Path.root,
       pathOk,
-      request.headers.rawGet("Authorization") == Some(c.auth),
+      request.headers.rawGet("Authorization").toOption == Some(c.auth),
       request.headers.toList.count(_._1.equalsIgnoreCase("Authorization")) == 1,
-      request.headers.rawGet("X-Trace") == Some(c.trace),
+      request.headers.rawGet("X-Trace").toOption == Some(c.trace),
       request.headers.toList.count(_._1.equalsIgnoreCase("X-Trace")) == 1,
-      request.url.queryParams.getFirst("q") == Some(c.q),
-      request.url.queryParams.getFirst("n") == Some(c.n.toString),
-      reparsed.getFirst("q") == Some(c.q),
-      reparsed.getFirst("n") == Some(c.n.toString),
+      request.url.queryParams.getFirst("q").toOption == Some(c.q),
+      request.url.queryParams.getFirst("n").toOption == Some(c.n.toString),
+      reparsed.getFirst("q").toOption == Some(c.q),
+      reparsed.getFirst("n").toOption == Some(c.n.toString),
       Schema[String].jsonCodec.decode(request.body.toArray) == Right(c.body),
     )
   }
@@ -209,7 +209,7 @@ object EndpointCodecFuzzSpec extends ZIOSpecDefault {
         assertTrue(
           !encoded.contains("hello world"),
           encoded.contains("hello%20world"),
-          QueryParams.fromEncoded(encoded).getFirst("q") == Some("hello world"),
+          QueryParams.fromEncoded(encoded).getFirst("q").toOption == Some("hello world"),
         )
       },
       test("DUPLICATE-header risk: auth-shaped Bearer header appears exactly once with the exact value") {
@@ -217,7 +217,7 @@ object EndpointCodecFuzzSpec extends ZIOSpecDefault {
         val request   = EndpointBridge.buildRequestPublic(fuzzEndpoint, c.slug, inputOf(c))
         val authCount = request.headers.toList.count(_._1.equalsIgnoreCase("Authorization"))
         assertTrue(
-          request.headers.rawGet("Authorization") == Some(c.auth),
+          request.headers.rawGet("Authorization").toOption == Some(c.auth),
           authCount == 1,
           EndpointCodec.decodeRequest(fuzzEndpoint.input, request) == Right(inputOf(c)),
         )
@@ -228,7 +228,7 @@ object EndpointCodecFuzzSpec extends ZIOSpecDefault {
         val encoded = request.url.queryParams.encode
         assertTrue(
           !encoded.contains(" "),
-          QueryParams.fromEncoded(encoded).getFirst("q") == Some(c.q),
+          QueryParams.fromEncoded(encoded).getFirst("q").toOption == Some(c.q),
           request.url.path != Path.root,
           EndpointCodec.decodeRequest(fuzzEndpoint.input, request) == Right(inputOf(c)),
         )
@@ -238,7 +238,7 @@ object EndpointCodecFuzzSpec extends ZIOSpecDefault {
         val base  = EndpointBridge.buildRequestPublic(fuzzEndpoint, c.slug, inputOf(c))
         val duped = base.copy(url = base.url.copy(queryParams = base.url.queryParams.add("q", "shadow")))
         assertTrue(
-          duped.url.queryParams.getFirst("q") == Some("first"),
+          duped.url.queryParams.getFirst("q").toOption == Some("first"),
           EndpointCodec.decodeRequest(fuzzEndpoint.input, duped) == Right(inputOf(c)),
         )
       },

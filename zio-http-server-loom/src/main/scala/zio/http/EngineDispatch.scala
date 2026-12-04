@@ -4,6 +4,7 @@ import scala.collection.immutable.ListMap
 
 import zio.blocks.context.Context
 import zio.blocks.endpoint.{RouteTree, SegmentSubtree}
+import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider, SpanKind, metric, trace}
 
@@ -43,7 +44,7 @@ private[http] final class EngineDispatch[Ctx](
    * defect mapping. Identical dispatch semantics for every protocol.
    */
   def handleRequest(request: Request): Response = {
-    routeTree.get(request.method, request.path) match {
+    routeTree.get(request.method, request.path).toOption match {
       case Some(route) =>
         route.pattern.decode(request.method, request.path) match {
           case Right(vars) =>
@@ -138,13 +139,13 @@ private[http] final class EngineDispatch[Ctx](
     proxy.host match {
       case Some(host) =>
         Header.Host.parse(host) match {
-          case Right(parsed) =>
+          case parsed: Header.Host =>
             val withHost = withScheme.host(parsed.host)
-            parsed.port match {
+            parsed.port.toOption match {
               case Some(port) => withHost.port(port)
               case None       => withHost
             }
-          case Left(_)       => withScheme.host(host)
+          case _                   => withScheme.host(host)
         }
       case None       => withScheme
     }
@@ -190,7 +191,7 @@ private[http] object EngineDispatch {
     }
 
   private[http] def rootRouteTree[Ctx](route: Route[Ctx]): RouteTree[Route[Ctx]] = {
-    val rootSubtree = SegmentSubtree[Route[Ctx]](Map.empty, ListMap.empty, Some(route))
+    val rootSubtree = SegmentSubtree[Route[Ctx]](Map.empty, ListMap.empty, Maybe.present(route))
     RouteTree(Map(route.pattern.method -> rootSubtree))
   }
 
@@ -222,16 +223,17 @@ private[http] object EngineDispatch {
    * neither header family is present.
    */
   private[http] def parseForwarded(headers: Headers): Option[ForwardedValues] = {
-    val xff = headers.rawGet("x-forwarded-for").map(firstListValue).filter(_.nonEmpty)
+    val xff = headers.rawGet("x-forwarded-for").toOption.map(firstListValue).filter(_.nonEmpty)
     if (xff.isDefined)
       Some(
         ForwardedValues(
           clientIp = xff.map(normalizeForwardedIp),
-          proto = headers.rawGet("x-forwarded-proto").map(firstListValue).filter(_.nonEmpty).map(_.toLowerCase),
-          host = headers.rawGet("x-forwarded-host").map(firstListValue).filter(_.nonEmpty),
+          proto =
+            headers.rawGet("x-forwarded-proto").toOption.map(firstListValue).filter(_.nonEmpty).map(_.toLowerCase),
+          host = headers.rawGet("x-forwarded-host").toOption.map(firstListValue).filter(_.nonEmpty),
         ),
       )
-    else headers.rawGet("forwarded").map(parseRfc7239Forwarded)
+    else headers.rawGet("forwarded").toOption.map(parseRfc7239Forwarded)
   }
 
   private[http] def firstListValue(value: String): String = {

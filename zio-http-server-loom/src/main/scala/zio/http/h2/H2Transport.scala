@@ -6,7 +6,7 @@ import scala.util.control.NonFatal
 
 import zio.blocks.chunk.Chunk
 import zio.blocks.context.Context
-import zio.blocks.mux.{MuxError, MuxStream}
+import zio.blocks.mux.{MuxEmpty, MuxError, MuxStream}
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider, metric}
 
 import zio.http.h2.H2Frame.{Data, Headers, WindowUpdate}
@@ -333,7 +333,7 @@ final class H2Transport[Ctx](
     // A zero known length with no known chunk closes on HEADERS like an empty body.
     val bodyIsEmpty     = knownLength.contains(0L)
     val responseHeaders =
-      buildResponseHeaders(response, knownLength.filterNot(_ => bodyIsEmpty), bodyIsEmpty = bodyIsEmpty)
+      buildResponseHeaders(response, knownLength.toOption.filterNot(_ => bodyIsEmpty), bodyIsEmpty = bodyIsEmpty)
     writeResponseHeaders(stream, hpackCodec, connection, responseHeaders, endStream = bodyIsEmpty)
     if (bodyIsEmpty) return
 
@@ -788,13 +788,13 @@ final class H2Transport[Ctx](
       case null  => withScheme
       case value =>
         Header.Host.parse(value) match {
-          case Right(host) =>
+          case host: Header.Host =>
             val withHost = withScheme.host(host.host)
-            host.port match {
+            host.port.toOption match {
               case Some(port) => withHost.port(port)
               case None       => withHost
             }
-          case Left(_)     => withScheme.host(value)
+          case _                 => withScheme.host(value)
         }
     }
   }
@@ -890,11 +890,12 @@ final class H2Transport[Ctx](
 
   private def toReceivedFrame(result: Any): Either[MuxError, H2Frame] =
     result match {
+      case error: MuxError             => Left(error)
+      case frame: H2Frame              => Right(frame)
+      case MuxEmpty                    => Right(null)
       case Left(error: MuxError)       => Left(error)
       case Right(Some(frame: H2Frame)) => Right(frame)
       case Right(None)                 => Right(null)
-      case Some(frame: H2Frame)        => Right(frame)
-      case None                        => Right(null)
       case other                       => Left(MuxError.ProtocolError("Unexpected mux receive result: " + other))
     }
 
