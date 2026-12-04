@@ -9,6 +9,16 @@ The `Endpoint` API in ZIO HTTP, is an alternative way to describe the endpoints 
 
 Using `Endpoint` API enables us to generate OpenAPI documentation, and also to generate clients for the endpoints.
 
+<ThemedImage
+  alt="A left-to-right diagram. An OpenAPI spec file goes into an Endpoint description through EndpointGen.fromOpenAPI. From the Endpoint, four arrows lead to: a Server Route (Endpoint#implement); an OpenAPI doc with Swagger UI (OpenAPIGen.fromEndpoints, and SwaggerUI.routes for the page); a Typed client (EndpointExecutor); and a CLI app (HttpCliApp.fromEndpoints). Footnotes: url, urlRelative and urlFromRequest build links from the same description; SwaggerUI.routes serves the OpenAPI document and a Swagger UI page; the modules are zio-http, zio-http-cli and zio-http-gen."
+  sources={{
+    light: '/img/endpoint-hub-light.svg',
+    dark: '/img/endpoint-hub-dark.svg',
+  }}
+/>
+
+One `Endpoint` description can be read as a server route, an OpenAPI document with Swagger UI, a typed client, or a CLI app, and `EndpointGen.fromOpenAPI` runs the other way by generating Endpoint code from an OpenAPI spec.
+
 ## Overview
 
 Before delving into the detailed description of the `Endpoint` API, let's begin with a simple example to demonstrate how we can define an endpoint using the `Endpoint` API:
