@@ -17,10 +17,11 @@
 package zio.http.internal
 
 /**
- * Scala 3's `@threadUnsafe`, for lazy vals that are always initialized while
- * their object is, so that no other thread can see them before that. A
- * thread-safe Scala 3 lazy val looks up a `VarHandle` when its class is
- * initialized and compares-and-sets on its first access, which is slow for the
- * thousands of generated media types. On Scala 2 this annotation does nothing.
+ * Scala 3's `@threadUnsafe`, for lazy vals that are all initialized while
+ * their object is, so that no other thread can see them before that: the
+ * generated media types, which each main type's object initializes in its
+ * `all`. A thread-safe Scala 3 lazy val looks up a `VarHandle` when its class
+ * is initialized and compares-and-sets on its first access, which is slow for
+ * thousands of media types. On Scala 2 this annotation does nothing.
  */
 private[http] type threadUnsafe = scala.annotation.threadUnsafe

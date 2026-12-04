@@ -5904,7 +5904,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `yin+xml`: MediaType =
       new MediaType("application", "yin+xml", compressible = true, binary = true, List("yin"))
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `x-bdoc`,
       `vnd.3gpp.mcptt-location-info+xml`,
       `vnd.ctct.ws+xml`,
@@ -7646,7 +7646,7 @@ private[zio] trait MediaTypes {
       `vnd.dtg.local.html`,
       `yin+xml`,
     )
-    lazy val any: MediaType       = new MediaType("application", "*")
+    lazy val any: MediaType  = new MediaType("application", "*")
   }
 
   object x_shader {
@@ -7657,8 +7657,8 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `x-fragment`: MediaType =
       new MediaType("x-shader", "x-fragment", compressible = true, binary = false)
 
-    lazy val all: List[MediaType] = List(`x-vertex`, `x-fragment`)
-    lazy val any: MediaType       = new MediaType("x-shader", "*")
+    val all: List[MediaType] = List(`x-vertex`, `x-fragment`)
+    lazy val any: MediaType  = new MediaType("x-shader", "*")
   }
 
   object model {
@@ -7789,7 +7789,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `vnd.usda`: MediaType =
       new MediaType("model", "vnd.usda", compressible = false, binary = true, List("usda"))
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `vnd.gtw`,
       `vnd.parasolid.transmit.text`,
       `vnd.usdz+zip`,
@@ -7833,7 +7833,7 @@ private[zio] trait MediaTypes {
       `vnd.cld`,
       `vnd.usda`,
     )
-    lazy val any: MediaType       = new MediaType("model", "*")
+    lazy val any: MediaType  = new MediaType("model", "*")
   }
 
   object image {
@@ -8147,7 +8147,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `vnd.ms-modi`: MediaType =
       new MediaType("image", "vnd.ms-modi", compressible = false, binary = true, List("mdi"))
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `g3fax`,
       `vnd.radiance`,
       `x-ms-bmp`,
@@ -8250,7 +8250,7 @@ private[zio] trait MediaTypes {
       `jxr`,
       `vnd.ms-modi`,
     )
-    lazy val any: MediaType       = new MediaType("image", "*")
+    lazy val any: MediaType  = new MediaType("image", "*")
   }
 
   object text {
@@ -8657,7 +8657,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `raptorfec`: MediaType =
       new MediaType("text", "raptorfec", compressible = false, binary = false)
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `vnd.wap.wmlscript`,
       `ulpfec`,
       `vnd.radisys.msml-basic-layout`,
@@ -8789,7 +8789,7 @@ private[zio] trait MediaTypes {
       `calendar`,
       `raptorfec`,
     )
-    lazy val any: MediaType       = new MediaType("text", "*")
+    lazy val any: MediaType  = new MediaType("text", "*")
   }
 
   object font {
@@ -8812,8 +8812,8 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `sfnt`: MediaType =
       new MediaType("font", "sfnt", compressible = false, binary = true)
 
-    lazy val all: List[MediaType] = List(`woff`, `ttf`, `otf`, `woff2`, `collection`, `sfnt`)
-    lazy val any: MediaType       = new MediaType("font", "*")
+    val all: List[MediaType] = List(`woff`, `ttf`, `otf`, `woff2`, `collection`, `sfnt`)
+    lazy val any: MediaType  = new MediaType("font", "*")
   }
 
   object video {
@@ -9133,7 +9133,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `mp4`: MediaType =
       new MediaType("video", "mp4", compressible = false, binary = true, List("mp4", "mp4v", "mpg4"))
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `vnd.dlna.mpeg-tts`,
       `vnd.dece.video`,
       `1d-interleaved-parityfec`,
@@ -9240,7 +9240,7 @@ private[zio] trait MediaTypes {
       `x-flv`,
       `mp4`,
     )
-    lazy val any: MediaType       = new MediaType("video", "*")
+    lazy val any: MediaType  = new MediaType("video", "*")
   }
 
   object message {
@@ -9314,7 +9314,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `news`: MediaType =
       new MediaType("message", "news", compressible = false, binary = true)
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `rfc822`,
       `http`,
       `disposition-notification`,
@@ -9337,7 +9337,7 @@ private[zio] trait MediaTypes {
       `cpim`,
       `news`,
     )
-    lazy val any: MediaType       = new MediaType("message", "*")
+    lazy val any: MediaType  = new MediaType("message", "*")
   }
 
   object audio {
@@ -9900,7 +9900,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `aptx`: MediaType =
       new MediaType("audio", "aptx", compressible = false, binary = true)
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `vnd.4sb`,
       `evrc1`,
       `dsr-es201108`,
@@ -10086,7 +10086,7 @@ private[zio] trait MediaTypes {
       `vnd.3gpp.iufp`,
       `aptx`,
     )
-    lazy val any: MediaType       = new MediaType("audio", "*")
+    lazy val any: MediaType  = new MediaType("audio", "*")
   }
 
   object multipart {
@@ -10139,7 +10139,7 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `digest`: MediaType =
       new MediaType("multipart", "digest", compressible = false, binary = true)
 
-    lazy val all: List[MediaType] = List(
+    val all: List[MediaType] = List(
       `form-data`,
       `byteranges`,
       `vnd.bint.med-plus`,
@@ -10157,7 +10157,7 @@ private[zio] trait MediaTypes {
       `parallel`,
       `digest`,
     )
-    lazy val any: MediaType       = new MediaType("multipart", "*")
+    lazy val any: MediaType  = new MediaType("multipart", "*")
   }
 
   object chemical {
@@ -10183,8 +10183,8 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `x-csml`: MediaType =
       new MediaType("chemical", "x-csml", compressible = false, binary = true, List("csml"))
 
-    lazy val all: List[MediaType] = List(`x-cif`, `x-cdx`, `x-pdb`, `x-xyz`, `x-cml`, `x-cmdf`, `x-csml`)
-    lazy val any: MediaType       = new MediaType("chemical", "*")
+    val all: List[MediaType] = List(`x-cif`, `x-cdx`, `x-pdb`, `x-xyz`, `x-cml`, `x-cmdf`, `x-csml`)
+    lazy val any: MediaType  = new MediaType("chemical", "*")
   }
 
   object x_conference {
@@ -10192,8 +10192,43 @@ private[zio] trait MediaTypes {
     @threadUnsafe lazy val `x-cooltalk`: MediaType =
       new MediaType("x-conference", "x-cooltalk", compressible = false, binary = true, List("ice"))
 
-    lazy val all: List[MediaType] = List(`x-cooltalk`)
-    lazy val any: MediaType       = new MediaType("x-conference", "*")
+    val all: List[MediaType] = List(`x-cooltalk`)
+    lazy val any: MediaType  = new MediaType("x-conference", "*")
   }
 
+}
+
+// The predefined media types of each main type, so that looking one up initializes only those of its main type
+private[http] object MediaTypeGroups {
+  val mainTypes: Set[String] = Set(
+    "application",
+    "x-shader",
+    "model",
+    "image",
+    "text",
+    "font",
+    "video",
+    "message",
+    "audio",
+    "multipart",
+    "chemical",
+    "x-conference",
+  )
+
+  def of(mainType: String): List[MediaType] =
+    mainType match {
+      case "application"  => MediaType.application.all
+      case "x-shader"     => MediaType.x_shader.all
+      case "model"        => MediaType.model.all
+      case "image"        => MediaType.image.all
+      case "text"         => MediaType.text.all
+      case "font"         => MediaType.font.all
+      case "video"        => MediaType.video.all
+      case "message"      => MediaType.message.all
+      case "audio"        => MediaType.audio.all
+      case "multipart"    => MediaType.multipart.all
+      case "chemical"     => MediaType.chemical.all
+      case "x-conference" => MediaType.x_conference.all
+      case _              => Nil
+    }
 }

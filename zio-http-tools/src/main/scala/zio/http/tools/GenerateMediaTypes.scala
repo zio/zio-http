@@ -121,7 +121,7 @@ case class MediaTypeGroup(
     s"""
 object ${RenderUtils.snakeCase(mainType)} {
   ${subTypes.map(_.render).mkString("\n")}
-  lazy val all: List[MediaType] = List(${subTypes.map(t => RenderUtils.renderEscaped(t.subType)).mkString(", ")})
+  val all: List[MediaType] = List(${subTypes.map(t => RenderUtils.renderEscaped(t.subType)).mkString(", ")})
   lazy val any: MediaType       = new MediaType("$mainType", "*")
 }
     """
@@ -169,6 +169,18 @@ private[zio] trait MediaTypes {
   lazy val any: MediaType = new MediaType("*", "*")
 
 ${groups.map(_.render).mkString("\n\n")}
+}
+
+// The predefined media types of each main type, so that looking one up initializes only those of its main type
+private[http] object MediaTypeGroups {
+  val mainTypes: Set[String] = Set(${groups.map(g => "\"" + g.mainType + "\"").mkString(", ")})
+
+  def of(mainType: String): List[MediaType] =
+    mainType match {
+${groups.map(g => "      case \"" + g.mainType + "\" => MediaType." + RenderUtils.snakeCase(g.mainType) + ".all")
+        .mkString("\n")}
+      case _ => Nil
+    }
 }
     """
   }

@@ -77,20 +77,38 @@ final case class MediaType(
  * parse a media type.
  */
 object MediaType extends MediaTypes {
-  // Initializes every media type while this object is initialized, before another thread can see them. The generated
-  // media types rely on it: they are `@threadUnsafe` lazy vals.
-  private val extensionMap: Map[String, MediaType] =
+  // These maps hold every predefined media type, so they are built on first use. Looking up a content type only
+  // initializes the media types of its main type (see `predefined`).
+  private lazy val extensionMap: Map[String, MediaType] =
     // Some extensions are mapped to multiple media types.
     // We prefer the text media types, since this is the correct default for the most common extensions
     // like html, xml, javascript, etc.
     allMediaTypes.flatMap(m => m.fileExtensions.map(_ -> m)).toMap ++
       text.all.flatMap(m => m.fileExtensions.map(_ -> m)).toMap
-  private[http] val contentTypeMap: Map[String, MediaType] = allMediaTypes.map(m => m.fullType -> m).toMap
+  private[http] lazy val contentTypeMap: Map[String, MediaType] = allMediaTypes.map(m => m.fullType -> m).toMap
 
   /**
    * A map from each main type to one of the predefined media types that has it.
    */
-  val mainTypeMap = allMediaTypes.map(m => m.mainType -> m).toMap
+  lazy val mainTypeMap = allMediaTypes.map(m => m.mainType -> m).toMap
+
+  // The predefined media types of each main type, by full type. Built for a main type when one of its media types is
+  // first looked up.
+  private val groupMaps = new java.util.concurrent.ConcurrentHashMap[String, Map[String, MediaType]]()
+
+  /**
+   * The predefined media type whose full type is `fullType`, matched exactly
+   * (the predefined full types are in lowercase).
+   */
+  private[http] def predefined(fullType: String): Option[MediaType] = {
+    val slash    = fullType.indexOf('/')
+    val mainType = if (slash == -1) fullType else fullType.substring(0, slash)
+    if (!MediaTypeGroups.mainTypes.contains(mainType)) None
+    else
+      groupMaps
+        .computeIfAbsent(mainType, mainType => MediaTypeGroups.of(mainType).map(m => m.fullType -> m).toMap)
+        .get(fullType)
+  }
 
   /**
    * A schema that writes a media type as its `fullType` string, without
@@ -116,12 +134,11 @@ object MediaType extends MediaTypes {
     val index = contentType.indexOf(';')
     if (index == -1) {
       val contentTypeLC = contentType.toLowerCase
-      contentTypeMap.get(contentTypeLC).orElse(parseCustomMediaType(contentTypeLC))
+      predefined(contentTypeLC).orElse(parseCustomMediaType(contentTypeLC))
     } else {
       val (contentType1, parameter) = contentType.splitAt(index)
       val contentTypeLC             = contentType1.toLowerCase
-      contentTypeMap
-        .get(contentTypeLC)
+      predefined(contentTypeLC)
         .orElse(parseCustomMediaType(contentTypeLC))
         .map(_.copy(parameters = parseOptionalParameters(parameter.split(';'))))
     }
