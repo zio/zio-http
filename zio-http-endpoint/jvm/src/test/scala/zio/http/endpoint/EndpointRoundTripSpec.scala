@@ -168,8 +168,8 @@ object EndpointRoundTripSpec extends ZIOSpecDefault {
       assertTrue(
         request.url.path == Path.root / "users" / "42",
         request.url.path != Path.root,
-        request.url.queryParams.getFirst("active") == Some("true"),
-        request.headers.rawGet("X-Trace") == Some("trace-1"),
+        request.url.queryParams.getFirst("active").toOption == Some("true"),
+        request.headers.rawGet("X-Trace").toOption == Some("trace-1"),
         decoded == Right(input),
         decoded != Right((false, "", "")),
       )
@@ -178,7 +178,7 @@ object EndpointRoundTripSpec extends ZIOSpecDefault {
       val present = EndpointBridge.buildRequestPublic(optEndpoint, (), Left(true))
       val absent  = EndpointBridge.buildRequestPublic(optEndpoint, (), Right(()))
       assertTrue(
-        present.url.queryParams.getFirst("active") == Some("true"),
+        present.url.queryParams.getFirst("active").toOption == Some("true"),
         absent.url.queryParams.getFirst("active").isEmpty,
         EndpointCodec.decodeRequest(optEndpoint.input, present) == Right(Left(true)),
         EndpointCodec.decodeRequest(optEndpoint.input, absent) == Right(Right(())),
@@ -188,8 +188,8 @@ object EndpointRoundTripSpec extends ZIOSpecDefault {
       val left  = EndpointBridge.buildRequestPublic(fbEndpoint, (), Left(1))
       val right = EndpointBridge.buildRequestPublic(fbEndpoint, (), Right("x"))
       assertTrue(
-        left.url.queryParams.getFirst("a") == Some("1"),
-        right.url.queryParams.getFirst("b") == Some("x"),
+        left.url.queryParams.getFirst("a").toOption == Some("1"),
+        right.url.queryParams.getFirst("b").toOption == Some("x"),
         EndpointCodec.decodeRequest(fbEndpoint.input, left) == Right(Left(1)),
         EndpointCodec.decodeRequest(fbEndpoint.input, right) == Right(Right("x")),
       )
@@ -218,7 +218,7 @@ object EndpointRoundTripSpec extends ZIOSpecDefault {
     test("endpoint Output headers encode onto the real Response headers, not dropped") {
       val response = EndpointCodec.encodeResponse(headedOutputCodec, ("req-1", "ok"))
       assertTrue(
-        response.headers.rawGet("X-Req-Id") == Some("req-1"),
+        response.headers.rawGet("X-Req-Id").toOption == Some("req-1"),
         Schema[String].jsonCodec.decode(response.body.toArray) == Right("ok"),
         EndpointCodec.decodeResponse(headedOutputCodec, response) == Right(("req-1", "ok")),
       )

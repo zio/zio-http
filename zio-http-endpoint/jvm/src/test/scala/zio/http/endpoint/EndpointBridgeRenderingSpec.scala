@@ -96,8 +96,8 @@ object EndpointBridgeRenderingSpec extends ZIOSpecDefault {
         request.method == Method.GET,
         request.url.path == Path.root / "users" / "42",
         request.url.path != Path.root,
-        request.url.queryParams.getFirst("active") == Some("true"),
-        request.headers.rawGet("X-Trace") == Some("trace-1"),
+        request.url.queryParams.getFirst("active").toOption == Some("true"),
+        request.headers.rawGet("X-Trace").toOption == Some("trace-1"),
         request.headers.rawGet("Content-Type").exists(_.contains("application/json")),
         request.body.contentType.mediaType.fullType == "application/json",
         Schema[String].jsonCodec.decode(request.body.toArray) == Right("payload"),
@@ -146,7 +146,7 @@ object EndpointBridgeRenderingSpec extends ZIOSpecDefault {
       val present = EndpointBridge.buildRequestPublic(opt, (), Left(true))
       val absent  = EndpointBridge.buildRequestPublic(opt, (), Right(()))
       assertTrue(
-        present.url.queryParams.getFirst("active") == Some("true"),
+        present.url.queryParams.getFirst("active").toOption == Some("true"),
         absent.url.queryParams.getFirst("active").isEmpty,
       )
     },
