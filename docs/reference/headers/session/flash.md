@@ -4,6 +4,8 @@ title: Flash Messages
 sidebar_label: Flash
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 Flash messages are temporary short-lived messages that are displayed to users on web applications to inform users about the outcome of certain actions, such as form submissions. These messages are typically stored in session data but are automatically removed after being displayed to the user.
 
 Flash messages are particularly useful in scenarios involving HTTP redirections, where there may not be a dedicated view to display messages directly. They help maintain a smooth user experience by providing timely feedback without cluttering the interface.
@@ -172,7 +174,22 @@ So it is better to redirect the user to a different endpoint after the form subm
 
 The flash messages are designed to solve this problem. In such a scenario, the form endpoint (`/users/save`) will not be responsible for displaying the messages. Instead, it will be responsible for adding the new user to the database, storing the outcome of the form submission in the session data, and finally redirecting the user to the `/users` endpoint.
 
-The `/users` endpoint will then read the message from the session data and display it to the user. The message will be removed from the session data after being displayed to the user.
+The `/users` endpoint will then read the message from the session data and display it to the user. With a flash backend such as the in-memory one used below, the message is removed from the session data after the first successful read; with the cookie-based flash-scope, the message stays in the cookie until the application expires it (see [Flash Backends](#flash-backends)).
+
+<ThemedImage
+  alt="A sequence with three participants, the Browser, the route POST /users/save and the route GET /users, and time running downward. The Browser sends a form POST to the save route. The save route answers with a 303 redirect to /users and a Set-Cookie header. The Browser sends GET /users with the cookie. The /users route reads the flash and renders the page, and sends back the page with the message. In a band labelled refresh, the Browser sends the same GET with the same cookie again, and the answer is: in-memory backend, no message; cookie scope, the same message. Footnotes: a, the in-memory backend keeps the message on the server and the cookie holds only an id; b, in-memory, the first successful read removes the message and a read that fails leaves it; c, with the cookie scope the message is in the cookie, Request#flash never removes it, so a refresh shows it again."
+  sources={{
+    light: '/img/flash-lifecycle-light.svg',
+    dark: '/img/flash-lifecycle-dark.svg',
+  }}
+/>
+
+The flash message travels across two requests:
+
+1. The browser sends the form to `POST /users/save`. This endpoint saves the user and stores the outcome as a flash message.
+2. It answers with a `303 See Other` redirect to `/users`, and a `Set-Cookie` header with the `zio-http-flash` cookie. Because the browser follows the redirect with a `GET`, refreshing the page later does not submit the form again.
+3. The browser requests `GET /users` and sends the cookie back. This endpoint reads the flash message and renders it in the page.
+4. If the user refreshes the page, the browser sends the same `GET /users` with the same cookie. Whether the message appears again depends on where it is stored. With the in-memory backend, the cookie holds only an identifier and the server keeps the message, so the first successful read removes it, and a read that fails leaves it in place. With the cookie-based flash-scope, the message is stored in the cookie itself and reading it never removes it, so a refresh shows the message again until the application expires the cookie.
 
 ```scala mdoc:invisible:nest
 object ui {
@@ -358,7 +375,7 @@ val getUsersRoute: Route[Ref[List[User]] with Flash.Backend, Nothing] =
 
 If we run the server and open the browser to `http://localhost:8080`, we will see a form to submit user details. After submitting the form, we will see the outcome of the form submission on the `/users` endpoint. The `/users` endpoint is responsible for getting the stored flash messages and displaying them to the user.
 
-If we refresh the page, the form won't be resubmitted, and the notification won't be displayed again. Flash messages are one-time messages that disappear after the first read.
+If we refresh the page, the form won't be resubmitted, and the notification won't be displayed again. With the in-memory backend used here, the flash message disappears after the first successful read.
 
 </details>
 

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="610" viewBox="0 0 760 610" role="img" aria-labelledby="title desc">
+<title id="title">Flash message lifecycle: two requests and a refresh</title>
+<desc id="desc">A sequence with three participants, the Browser, the route POST /users/save and the route GET /users, and time running downward. The Browser sends a form POST to the save route. The save route answers with a 303 redirect to /users and a Set-Cookie header. The Browser sends GET /users with the cookie. The /users route reads the flash and renders the page, and sends back the page with the message. In a band labelled refresh, the Browser sends the same GET with the same cookie again, and the answer is: in-memory backend, no message; cookie scope, the same message. Footnotes: a, the in-memory backend keeps the message on the server and the cookie holds only an id; b, in-memory, the first successful read removes the message and a read that fails leaves it; c, with the cookie scope the message is in the cookie, Request#flash never removes it, so a refresh shows it again.</desc>
+<defs><marker id="arrL" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ddc97"/></marker><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8a93a8"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#e8eaf0">
+<rect x="0.5" y="396.5" width="759" height="119" rx="10" fill="#0b1020" stroke="#2a3348" stroke-width="1" stroke-dasharray="4 4"/>
+<line x1="100" y1="48" x2="100" y2="492" stroke="#2a3348" stroke-width="2" stroke-dasharray="6 6"/>
+<line x1="380" y1="48" x2="380" y2="492" stroke="#2a3348" stroke-width="2" stroke-dasharray="6 6"/>
+<line x1="660" y1="48" x2="660" y2="492" stroke="#2a3348" stroke-width="2" stroke-dasharray="6 6"/>
+<rect x="0" y="0" width="200" height="48" rx="10" fill="#3ddc97" fill-opacity="0.12" stroke="#3ddc97" stroke-width="1"/>
+<text x="100.0" y="29.0" text-anchor="middle" font-weight="600">Browser</text>
+<rect x="280" y="0" width="200" height="48" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="380.0" y="29.0" text-anchor="middle" font-weight="600"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">POST /users/save</tspan></text>
+<rect x="560" y="0" width="200" height="48" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="660.0" y="29.0" text-anchor="middle" font-weight="600"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">GET /users</tspan></text>
+<rect x="560" y="268" width="200" height="52" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="660.0" y="289.0" text-anchor="middle" font-weight="600">reads the flash,</text>
+<text x="660.0" y="309.0" text-anchor="middle" font-size="13" fill="#c6ccda">renders the page</text>
+<line x1="100" y1="88" x2="373" y2="88" stroke="#3ddc97" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="240" y="72" text-anchor="middle" font-size="13">form POST</text>
+<line x1="380" y1="160" x2="107" y2="160" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="240" y="128" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">303</tspan> to <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">/users</tspan></text>
+<text x="240" y="184" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">Set-Cookie</tspan> (a)</text>
+<line x1="100" y1="236" x2="653" y2="236" stroke="#3ddc97" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="380" y="220" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">GET /users</tspan> + <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">Cookie</tspan></text>
+<line x1="660" y1="356" x2="107" y2="356" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="380" y="340" text-anchor="middle" font-size="13">page with the message</text>
+<text x="12" y="416" font-size="13" fill="#c6ccda">refresh</text>
+<line x1="100" y1="448" x2="653" y2="448" stroke="#3ddc97" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="380" y="432" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">GET /users</tspan> + the same <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">Cookie</tspan></text>
+<line x1="660" y1="496" x2="107" y2="496" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="380" y="480" text-anchor="middle" font-size="13">in-memory: no message (b), cookie scope: same (c)</text>
+<text x="8" y="552" font-size="12.5" fill="#a3abbf">(a) The in-memory backend keeps the message on the server; the cookie holds only an id.</text>
+<text x="8" y="572" font-size="12.5" fill="#a3abbf">(b) In-memory: the first successful read removes the message; a read that fails leaves it.</text>
+<text x="8" y="592" font-size="12.5" fill="#a3abbf">(c) Cookie scope: the message is in the cookie, <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">req.flash</tspan> never removes it, so a refresh shows it again.</text>
+</g>
+</svg>
