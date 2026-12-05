@@ -314,7 +314,7 @@ private[netty] object NettyConnectionPool {
    *   true if the handler was successfully refreshed prior to the channel being
    *   closed, false otherwise
    */
-  private def refreshIdleTimeoutHandler(
+  private[netty] def refreshIdleTimeoutHandler(
     channel: JChannel,
     timeout: Duration,
   ): Boolean = {
@@ -417,87 +417,34 @@ private[netty] object NettyConnectionPool {
     decompression: Decompression,
     idleTimeout: Option[Duration],
     connectionTimeout: Option[Duration],
+    localAddress: Option[InetSocketAddress],
   )
-
-  private final class ZioNettyConnectionPool(
-    pool: ZKeyedPool[Throwable, PoolKey, JChannel],
-    maxItems: PoolKey => Int,
-  ) extends NettyConnectionPool {
-    override def get(
-      location: Location.Absolute,
-      proxy: Option[Proxy],
-      sslOptions: ClientSSLConfig,
-      maxInitialLineLength: Int,
-      maxHeaderSize: Int,
-      decompression: Decompression,
-      idleTimeout: Option[Duration],
-      connectionTimeout: Option[Duration],
-      localAddress: Option[InetSocketAddress] = None,
-    )(implicit trace: Trace): ZIO[Scope, Throwable, JChannel] = ZIO.uninterruptibleMask { restore =>
-      val key = PoolKey(
-        location,
-        proxy,
-        sslOptions,
-        maxInitialLineLength,
-        maxHeaderSize,
-        decompression,
-        idleTimeout,
-        connectionTimeout,
-      )
-
-      restore(pool.get(key)).withEarlyRelease.flatMap { case (release, channel) =>
-        // Channel might have closed while in the pool, either because of a timeout or because of a connection error
-        // We retry a few times hoping to obtain an open channel
-        // NOTE: We need to release the channel before retrying, so that it can be closed and removed from the pool
-        // We do that in a forked fiber so that we don't "block" the current fiber while the new resource is obtained
-        if (channel.isOpen && idleTimeout.fold(true)(refreshIdleTimeoutHandler(channel, _)))
-          ZIO.succeed(channel)
-        else
-          invalidate(channel) *> release.forkDaemon *> ZIO.fail(None)
-      }
-        .retry(retrySchedule(key))
-        .catchAll {
-          case None         => pool.get(key) // We did all we could, let the caller handle it
-          case e: Throwable => ZIO.fail(e)
-        }
-        .withFinalizer(c => ZIO.unless(c.isOpen)(invalidate(c)))
-    }
-
-    override def invalidate(channel: JChannel)(implicit trace: Trace): ZIO[Any, Nothing, Unit] =
-      pool.invalidate(channel)
-
-    override def enableKeepAlive: Boolean = true
-
-    private def retrySchedule[E](key: PoolKey)(implicit trace: Trace) =
-      Schedule.recurWhile[E] {
-        case None => true
-        case _    => false
-      } && Schedule.recurs(maxItems(key))
-  }
 
   def fromConfig(
     config: ConnectionPoolConfig,
   )(implicit
     trace: Trace,
   ): ZIO[Scope with NettyClientDriver with DnsResolver, Nothing, NettyConnectionPool] =
-    for {
-      pool <- config match {
-        case ConnectionPoolConfig.Disabled                         =>
-          createDisabled
-        case ConnectionPoolConfig.Fixed(size)                      =>
-          createFixed(size)
-        case ConnectionPoolConfig.FixedPerHost(sizes, default)     =>
-          createFixedPerHost(location => sizes.getOrElse(location, default).size)
-        case ConnectionPoolConfig.Dynamic(minimum, maximum, ttl)   =>
-          createDynamic(minimum, maximum, ttl)
-        case ConnectionPoolConfig.DynamicPerHost(configs, default) =>
-          createDynamicPerHost(
-            location => configs.getOrElse(location, default).minimum,
-            location => configs.getOrElse(location, default).maximum,
-            location => configs.getOrElse(location, default).ttl,
-          )
-      }
-    } yield pool
+    config match {
+      case ConnectionPoolConfig.Disabled                         =>
+        createDisabled
+      case ConnectionPoolConfig.Fixed(size)                      =>
+        createCustom(_ => size, _ => size, _ => Duration.Infinity)
+      case ConnectionPoolConfig.FixedPerHost(sizes, default)     =>
+        createCustom(
+          location => sizes.getOrElse(location, default).size,
+          location => sizes.getOrElse(location, default).size,
+          _ => Duration.Infinity,
+        )
+      case ConnectionPoolConfig.Dynamic(minimum, maximum, ttl)   =>
+        createCustom(_ => minimum, _ => maximum, _ => ttl)
+      case ConnectionPoolConfig.DynamicPerHost(configs, default) =>
+        createCustom(
+          location => configs.getOrElse(location, default).minimum,
+          location => configs.getOrElse(location, default).maximum,
+          location => configs.getOrElse(location, default).ttl,
+        )
+    }
 
   private def createDisabled(implicit
     trace: Trace,
@@ -507,74 +454,55 @@ private[netty] object NettyConnectionPool {
       dnsResolver <- ZIO.service[DnsResolver]
     } yield new NoNettyConnectionPool(driver.channelFactory, driver.eventLoopGroup, driver.nettyRuntime, dnsResolver)
 
-  private def createFixed(size: Int)(implicit
-    trace: Trace,
-  ): ZIO[Scope with NettyClientDriver with DnsResolver, Nothing, NettyConnectionPool] =
-    createFixedPerHost(_ => size)
-
-  private def createFixedPerHost(
-    size: URL.Location.Absolute => Int,
-  )(implicit trace: Trace): ZIO[Scope with NettyClientDriver with DnsResolver, Nothing, NettyConnectionPool] =
-    for {
-      driver      <- ZIO.service[NettyClientDriver]
-      dnsResolver <- ZIO.service[DnsResolver]
-      poolFn = (key: PoolKey) =>
-        createChannel(
-          driver.channelFactory,
-          driver.eventLoopGroup,
-          driver.nettyRuntime,
-          key.location,
-          key.proxy,
-          key.sslOptions,
-          key.maxInitialLineLength,
-          key.maxHeaderSize,
-          key.decompression,
-          key.idleTimeout,
-          key.connectionTimeout,
-          None,
-          dnsResolver,
-        ).uninterruptible
-      _size  = (key: PoolKey) => size(key.location)
-      keyedPool <- ZKeyedPool.make(poolFn, _size)
-    } yield new ZioNettyConnectionPool(keyedPool, _size)
-
-  private def createDynamic(
-    min: Int,
-    max: Int,
-    ttl: Duration,
-  )(implicit trace: Trace): ZIO[Scope with NettyClientDriver with DnsResolver, Nothing, NettyConnectionPool] =
-    createDynamicPerHost(_ => min, _ => max, _ => ttl)
-
-  private def createDynamicPerHost(
-    min: URL.Location.Absolute => Int,
-    max: URL.Location.Absolute => Int,
+  private def createCustom(
+    minItems: URL.Location.Absolute => Int,
+    maxItems: URL.Location.Absolute => Int,
     ttl: URL.Location.Absolute => Duration,
   )(implicit trace: Trace): ZIO[Scope with NettyClientDriver with DnsResolver, Nothing, NettyConnectionPool] =
     for {
       driver      <- ZIO.service[NettyClientDriver]
       dnsResolver <- ZIO.service[DnsResolver]
-      poolFn = (key: PoolKey) =>
-        createChannel(
-          driver.channelFactory,
-          driver.eventLoopGroup,
-          driver.nettyRuntime,
-          key.location,
-          key.proxy,
-          key.sslOptions,
-          key.maxInitialLineLength,
-          key.maxHeaderSize,
-          key.decompression,
-          key.idleTimeout,
-          key.connectionTimeout,
-          None,
-          dnsResolver,
-        ).uninterruptible
-      keyedPool <- ZKeyedPool.make(
-        poolFn,
-        (key: PoolKey) => min(key.location) to max(key.location),
-        (key: PoolKey) => ttl(key.location),
-      )
-    } yield new ZioNettyConnectionPool(keyedPool, key => max(key.location))
+      poolScope   <- ZIO.scope
+      pools       <- Ref.make(Map.empty[PoolKey, Promise[Nothing, CustomNettyConnectionPool.PerKeyPool]])
+      invalidated <- Ref.make(Set.empty[JChannel])
+    } yield new CustomNettyConnectionPool(
+      pools,
+      invalidated,
+      poolScope,
+      key => maxItems(key.location),
+      key => minItems(key.location),
+      key => ttl(key.location),
+      key => createPooledConnection(driver, dnsResolver, poolScope, key),
+    )
+
+  private def createPooledConnection(
+    driver: NettyClientDriver,
+    dnsResolver: DnsResolver,
+    poolScope: Scope,
+    key: PoolKey,
+  )(implicit trace: Trace): ZIO[Any, Throwable, CustomNettyConnectionPool.PooledConnection] =
+    poolScope.fork.flatMap { connectionScope =>
+      connectionScope
+        .extend(
+          createChannel(
+            driver.channelFactory,
+            driver.eventLoopGroup,
+            driver.nettyRuntime,
+            key.location,
+            key.proxy,
+            key.sslOptions,
+            key.maxInitialLineLength,
+            key.maxHeaderSize,
+            key.decompression,
+            key.idleTimeout,
+            key.connectionTimeout,
+            key.localAddress,
+            dnsResolver,
+          ),
+        )
+        .map(channel => CustomNettyConnectionPool.PooledConnection(channel, connectionScope))
+        .onError(cause => connectionScope.close(Exit.failCause(cause)).ignore)
+    }.uninterruptible
 
   implicit final class BootstrapSyntax(val bootstrap: Bootstrap) extends AnyVal {
     def withOption[T](option: ChannelOption[T], value: Option[T]): Bootstrap =
