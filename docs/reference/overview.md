@@ -3,16 +3,28 @@ id: overview
 title: Overview
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 ZIO HTTP offers an expressive API for creating HTTP applications. It uses a domain-specific language (DSL) to define routes and handlers. Both server and client are designed in terms of **HTTP as a function**, so they are functions from `Request` to `Response`.
 
 ## Core Concepts
 
 ZIO HTTP has powerful functional domains that help in creating, modifying, and composing apps easily. Let's take a look at the core domain:
 
-- `Routes` - A collection of `Route`s. If the error type of the routes is `Response`, then they can be served.
+- `Routes` - A collection of `Route`s. If the error type of the routes is `Response` or `Nothing`, then they can be served.
 - `Route` - A single route that can be matched against an HTTP `Request` and produce a `Response`. It comprises a `RoutePattern` and a `Handler`:
   1. `RoutePattern` - A pattern that can be matched against an HTTP `Request`. It is a combination of `Method` and `PathCodec` which can be used to match the `Method` and `Path` of the `Request`.
   2. `Handler` - A function that can convert a `Request` into a `Response`.
+
+<ThemedImage
+  alt="A tree of five types. Routes[Env, Err], a collection, has many Route. Each Route has a RoutePattern, which says what to match, and a Handler, which says what to run. The RoutePattern has a Method, such as GET or POST, and a PathCodec for the path. Footnotes: a, Routes can be served only when Err is Response or Nothing; b, Method.GET / greet is a RoutePattern: a Method and a PathCodec for the path; c, in a route, the Handler turns a Request into a Response."
+  sources={{
+    light: '/img/routes-core-domain-light.svg',
+    dark: '/img/routes-core-domain-dark.svg',
+  }}
+/>
+
+Each arrow reads "has a": a `Routes` has many `Route`s, and each `Route` has a `RoutePattern` that decides which requests it accepts and a `Handler` that produces the `Response`. The `RoutePattern` in turn is made of a `Method` and a `PathCodec`.
 
 Let's see each of these concepts inside a simple example:
 
