@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="346" viewBox="0 0 760 346" role="img" aria-labelledby="title desc">
+<title id="title">What runs when the inner aspect incoming step fails with a Response</title>
+<desc id="desc">Two rows of boxes for two composed HandlerAspects, the outer one on the left. Top row, every step passes: the outer aspect incoming step, the inner aspect incoming step, the handler, the inner aspect outgoing step, then the outer aspect outgoing step. Bottom row, the inner aspect incoming step fails with a Response: the outer aspect incoming step runs, the inner aspect incoming step fails, the handler and the inner outgoing step do not run, and the outer aspect outgoing step runs on that Response. Footnotes: a, a HandlerAspect also runs outgoing steps on an error response from the handler, then fails with it again; b, a bare ProtocolStack applied to a handler runs no outgoing step when that handler fails; c, outgoing steps cannot fail and always produce a Response.</desc>
+<defs><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8a93a8"/></marker><marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#ff8a80"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#e8eaf0">
+<text x="0" y="24" font-size="13" font-weight="600">Every step passes</text>
+<rect x="0" y="34" width="120" height="76" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="60.0" y="67.0" text-anchor="middle" font-weight="600">Outer aspect</text>
+<text x="60.0" y="87.0" text-anchor="middle" font-size="13" fill="#c6ccda">incoming step</text>
+<rect x="160" y="34" width="120" height="76" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="220.0" y="67.0" text-anchor="middle" font-weight="600">Inner aspect</text>
+<text x="220.0" y="87.0" text-anchor="middle" font-size="13" fill="#c6ccda">incoming step</text>
+<rect x="320" y="34" width="120" height="76" rx="10" fill="#3ddc97" fill-opacity="0.12" stroke="#3ddc97" stroke-width="1"/>
+<text x="380.0" y="67.0" text-anchor="middle" font-weight="600">Handler</text>
+<text x="380.0" y="87.0" text-anchor="middle" font-size="13" fill="#c6ccda">if both pass (a, b)</text>
+<rect x="480" y="34" width="120" height="76" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="540.0" y="67.0" text-anchor="middle" font-weight="600">Inner aspect</text>
+<text x="540.0" y="87.0" text-anchor="middle" font-size="13" fill="#c6ccda">outgoing step (c)</text>
+<rect x="640" y="34" width="120" height="76" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="700.0" y="67.0" text-anchor="middle" font-weight="600">Outer aspect</text>
+<text x="700.0" y="87.0" text-anchor="middle" font-size="13" fill="#c6ccda">outgoing step (c)</text>
+<line x1="120" y1="72" x2="153" y2="72" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="280" y1="72" x2="313" y2="72" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="440" y1="72" x2="473" y2="72" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="600" y1="72" x2="633" y2="72" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="0" y="164" font-size="13" font-weight="600" fill="#ff8a80">Inner aspect incoming step fails with a Response</text>
+<rect x="0" y="174" width="120" height="76" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="60.0" y="207.0" text-anchor="middle" font-weight="600">Outer aspect</text>
+<text x="60.0" y="227.0" text-anchor="middle" font-size="13" fill="#c6ccda">incoming step</text>
+<rect x="160" y="174" width="120" height="76" rx="10" fill="#11182b" stroke="#ff8a80" stroke-width="1.5"/>
+<text x="220.0" y="207.0" text-anchor="middle" font-weight="600">Inner aspect</text>
+<text x="220.0" y="227.0" text-anchor="middle" font-size="13" fill="#c6ccda">incoming step</text>
+<rect x="640" y="174" width="120" height="76" rx="10" fill="#11182b" stroke="#2a3348" stroke-width="1"/>
+<text x="700.0" y="207.0" text-anchor="middle" font-weight="600">Outer aspect</text>
+<text x="700.0" y="227.0" text-anchor="middle" font-size="13" fill="#c6ccda">outgoing step (c)</text>
+<line x1="120" y1="212" x2="153" y2="212" stroke="#8a93a8" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="280" y1="212" x2="313" y2="212" stroke="#ff8a80" stroke-width="2" marker-end="url(#arrR)"/>
+<line x1="320" y1="212" x2="593" y2="212" stroke="#2a3348" stroke-width="2"/>
+<line x1="600" y1="212" x2="633" y2="212" stroke="#ff8a80" stroke-width="2" marker-end="url(#arrR)"/>
+<text x="460" y="204" text-anchor="middle" font-size="13" fill="#c6ccda">Handler and Inner outgoing do not run</text>
+<text x="8" y="292" font-size="12.5" fill="#a3abbf">(a) A <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">HandlerAspect</tspan> also runs outgoing steps on an error response from the handler, then fails with it again.</text>
+<text x="8" y="312" font-size="12.5" fill="#a3abbf">(b) A bare <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">ProtocolStack</tspan> applied to a handler runs no outgoing step when that handler fails.</text>
+<text x="8" y="332" font-size="12.5" fill="#a3abbf">(c) Outgoing steps cannot fail: they always produce a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Response</tspan>.</text>
+</g>
+</svg>

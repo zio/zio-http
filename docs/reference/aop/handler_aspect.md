@@ -3,6 +3,8 @@ id: handler_aspect
 title: HandlerAspect
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 A `HandlerAspect` is a wrapper around `ProtocolStack` with the two following features:
 
 - It is a `ProtocolStack` that only works with `Request` and `Response` types. So it is suitable for writing middleware in the context of HTTP protocol. So it can almost be thought of (not the same) as a `ProtocolStack[Env, Request, Request, Response, Response]]`.
@@ -438,6 +440,16 @@ myHandler @@ HandlerAspect
   .fail(Response.forbidden("Access Denied!"))
   .when(req => req.method == Method.DELETE)
 ```
+
+<ThemedImage
+  alt="Two rows of boxes for two composed HandlerAspects, the outer one on the left. Top row, every step passes: the outer aspect incoming step, the inner aspect incoming step, the handler, the inner aspect outgoing step, then the outer aspect outgoing step. Bottom row, the inner aspect incoming step fails with a Response: the outer aspect incoming step runs, the inner aspect incoming step fails, the handler and the inner outgoing step do not run, and the outer aspect outgoing step runs on that Response. Footnotes: a, a HandlerAspect also runs outgoing steps on an error response from the handler, then fails with it again; b, a bare ProtocolStack applied to a handler runs no outgoing step when that handler fails; c, outgoing steps cannot fail and always produce a Response."
+  sources={{
+    light: '/img/handler-aspect-short-circuit-light.svg',
+    dark: '/img/handler-aspect-short-circuit-dark.svg',
+  }}
+/>
+
+When the incoming step of an aspect fails with a `Response`, the request is short-circuited: the handler does not run, and neither does the outgoing step of any aspect nested inside the failing one. The outgoing steps of the aspects that already ran their incoming step still run, so each of them can still change the `Response`. In the diagram, the outer aspect is the left-hand one when two aspects are composed with `++`.
 
 ## Updating Requests and Responses
 
