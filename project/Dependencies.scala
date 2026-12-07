@@ -13,7 +13,7 @@ object Dependencies {
   val ZioJsonVersion               = "1.1.3"
   val ZioSchemaVersion             = "1.9.2"
   val SttpVersion                  = "3.3.18"
-  val ZioConfigVersion             = "4.1.2"
+  val ZioConfigVersion             = "4.1.3"
   val H2Version                    = "2.5.252"
 
   val `jwt-core`                = "com.github.jwt-scala"   %% "jwt-core"                % JwtCoreVersion
