@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="346" viewBox="0 0 760 346" role="img" aria-labelledby="title desc">
+<title id="title">Chain of trust: server certificate, intermediate, root and the client trust store</title>
+<desc id="desc">A left-to-right chain of three certificates and the client trust store. The server certificate, the leaf, is signed by the intermediate CA certificate. The intermediate is signed by the root CA certificate, which is self-signed. A bracket under the server certificate and the intermediate says they are sent by the server in the handshake. Below the root, the client trust store, already on the client, points up to the root: the client trusts it. Footnotes: a, there can be more than one intermediate certificate between the server certificate and the root; b, a self-signed certificate is a chain of one, both the server certificate and the root; c, the client checks the signatures from the server certificate upwards, until it reaches a certificate it trusts.</desc>
+<defs><marker id="arrL" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0b7a50"/></marker><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a6376"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<rect x="0" y="24" width="200" height="76" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="100.0" y="57.0" text-anchor="middle" font-weight="600">Server certificate</text>
+<text x="100.0" y="77.0" text-anchor="middle" font-size="13" fill="#3a4254">the leaf</text>
+<rect x="280" y="24" width="200" height="76" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="380.0" y="57.0" text-anchor="middle" font-weight="600">Intermediate CA</text>
+<text x="380.0" y="77.0" text-anchor="middle" font-size="13" fill="#3a4254">certificate (a)</text>
+<rect x="560" y="24" width="200" height="76" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="660.0" y="57.0" text-anchor="middle" font-weight="600">Root CA certificate</text>
+<text x="660.0" y="77.0" text-anchor="middle" font-size="13" fill="#3a4254">self-signed (b)</text>
+<rect x="560" y="164" width="200" height="76" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="660.0" y="197.0" text-anchor="middle" font-weight="600">Client trust store</text>
+<text x="660.0" y="217.0" text-anchor="middle" font-size="13" fill="#3a4254">already on the client</text>
+<line x1="200" y1="62" x2="273" y2="62" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="240" y="46" text-anchor="middle" font-size="13">signed by</text>
+<line x1="480" y1="62" x2="553" y2="62" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="520" y="46" text-anchor="middle" font-size="13">signed by</text>
+<line x1="0" y1="128" x2="480" y2="128" stroke="#c9ced8" stroke-width="2"/>
+<text x="240" y="150" text-anchor="middle" font-size="13" fill="#3a4254">sent by the server in the handshake</text>
+<line x1="660" y1="164" x2="660" y2="108" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="672" y="140" text-anchor="start" font-size="13">trusts (c)</text>
+<text x="8" y="288" font-size="12.5" fill="#3a4254">(a) There can be more than one intermediate certificate between the server certificate and the root.</text>
+<text x="8" y="308" font-size="12.5" fill="#3a4254">(b) A self-signed certificate is a chain of one: it is both the server certificate and the root.</text>
+<text x="8" y="328" font-size="12.5" fill="#3a4254">(c) The client checks the signatures from the server certificate upwards, until it reaches a certificate it trusts.</text>
+</g>
+</svg>
