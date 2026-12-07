@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="450" viewBox="0 0 760 450" role="img" aria-labelledby="title desc">
+<title id="title">The core domain: Routes, Route, RoutePattern and Handler</title>
+<desc id="desc">A tree of five types. Routes[Env, Err], a collection, has many Route. Each Route has a RoutePattern, which says what to match, and a Handler, which says what to run. The RoutePattern has a Method, such as GET or POST, and a PathCodec for the path. Footnotes: a, Routes can be served only when Err is Response or Nothing; b, Method.GET / greet is a RoutePattern: a Method and a PathCodec for the path; c, in a route, the Handler turns a Request into a Response.</desc>
+<defs><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a6376"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<rect x="280" y="10" width="200" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="380.0" y="37" text-anchor="middle" font-weight="600">Routes[Env, Err]</text>
+<text x="380.0" y="56" text-anchor="middle" font-size="13" fill="#3a4254">a collection (a)</text>
+<rect x="280" y="110" width="200" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="380.0" y="137" text-anchor="middle" font-weight="600">Route</text>
+<text x="380.0" y="156" text-anchor="middle" font-size="13" fill="#3a4254">one per pattern</text>
+<rect x="100" y="210" width="200" height="60" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="200.0" y="237" text-anchor="middle" font-weight="600">RoutePattern</text>
+<text x="200.0" y="256" text-anchor="middle" font-size="13" fill="#3a4254">what to match (b)</text>
+<rect x="460" y="210" width="200" height="60" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="560.0" y="237" text-anchor="middle" font-weight="600">Handler</text>
+<text x="560.0" y="256" text-anchor="middle" font-size="13" fill="#3a4254">what to run (c)</text>
+<rect x="20" y="310" width="160" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="100.0" y="337" text-anchor="middle" font-weight="600">Method</text>
+<text x="100.0" y="356" text-anchor="middle" font-size="13" fill="#3a4254">GET, POST ...</text>
+<rect x="220" y="310" width="160" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="300.0" y="337" text-anchor="middle" font-weight="600">PathCodec</text>
+<text x="300.0" y="356" text-anchor="middle" font-size="13" fill="#3a4254">the path</text>
+<line x1="380" y1="70" x2="380" y2="103" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="392" y="95" font-size="13">has many</text>
+<line x1="380" y1="170" x2="380" y2="182" stroke="#5a6376" stroke-width="2"/>
+<line x1="200" y1="182" x2="560" y2="182" stroke="#5a6376" stroke-width="2"/>
+<line x1="200" y1="182" x2="200" y2="203" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="560" y1="182" x2="560" y2="203" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="212" y="200" font-size="13">has a</text>
+<text x="572" y="200" font-size="13">has a</text>
+<line x1="200" y1="270" x2="200" y2="282" stroke="#5a6376" stroke-width="2"/>
+<line x1="100" y1="282" x2="300" y2="282" stroke="#5a6376" stroke-width="2"/>
+<line x1="100" y1="282" x2="100" y2="303" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<line x1="300" y1="282" x2="300" y2="303" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="112" y="300" font-size="13">has a</text>
+<text x="312" y="300" font-size="13">has a</text>
+<text x="8" y="402" font-size="12.5" fill="#3a4254">(a) Routes can be served only when <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Err</tspan> is <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Response</tspan> or <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Nothing</tspan>.</text>
+<text x="8" y="422" font-size="12.5" fill="#3a4254">(b) <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Method.GET / "greet"</tspan> is a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">RoutePattern</tspan>: a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Method</tspan> and a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">PathCodec</tspan> for the path.</text>
+<text x="8" y="442" font-size="12.5" fill="#3a4254">(c) In a route, the <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Handler</tspan> turns a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Request</tspan> into a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Response</tspan>.</text>
+</g>
+</svg>
