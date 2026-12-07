@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="496" viewBox="0 0 760 496" role="img" aria-labelledby="title desc">
+<title id="title">Datastar round trip: signals up, events down</title>
+<desc id="desc">A sequence with two participants, Browser with Datastar and Your handler in a route, and time running downward. The Browser sends a GET with its signals to Your handler. Your handler reads the signals with readSignals. Then it answers in one of two ways: event replies with one Response, or events streams a text/event-stream response. The Browser morphs the DOM and merges the signals. Footnotes: signals travel in the datastar query param on a GET and in the JSON body on other methods; event replies text/html for elements, application/json for signals, text/javascript for a script; events streams until your handler completes, then the stream ends.</desc>
+<defs><marker id="arrL" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0b7a50"/></marker><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a6376"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<rect x="0.5" y="216.5" width="759" height="123" rx="10" fill="#fafbfc" stroke="#c9ced8" stroke-width="1" stroke-dasharray="4 4"/>
+<line x1="100" y1="56" x2="100" y2="356" stroke="#c9ced8" stroke-width="2" stroke-dasharray="6 6"/>
+<line x1="660" y1="56" x2="660" y2="356" stroke="#c9ced8" stroke-width="2" stroke-dasharray="6 6"/>
+<rect x="0" y="0" width="200" height="56" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="100.0" y="23.0" text-anchor="middle" font-weight="600">Browser</text>
+<text x="100.0" y="43.0" text-anchor="middle" font-size="13" fill="#3a4254">with Datastar</text>
+<rect x="560" y="0" width="200" height="56" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="660.0" y="23.0" text-anchor="middle" font-weight="600">Your handler</text>
+<text x="660.0" y="43.0" text-anchor="middle" font-size="13" fill="#3a4254">in a route</text>
+<rect x="560" y="132" width="200" height="52" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="660.0" y="153.0" text-anchor="middle" font-weight="600">reads the signals</text>
+<text x="660.0" y="173.0" text-anchor="middle" font-size="13" fill="#3a4254"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">readSignals[T]</tspan></text>
+<rect x="0" y="356" width="200" height="52" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="100.0" y="377.0" text-anchor="middle" font-weight="600">morphs the DOM,</text>
+<text x="100.0" y="397.0" text-anchor="middle" font-size="13" fill="#3a4254">merges the signals</text>
+<line x1="100" y1="104" x2="653" y2="104" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="380" y="88" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">@get</tspan> + signals (a)</text>
+<text x="12" y="236" font-size="13" fill="#3a4254">then either</text>
+<line x1="660" y1="266" x2="107" y2="266" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="380" y="250" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">event</tspan>: one Response (b)</text>
+<line x1="660" y1="318" x2="107" y2="318" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="380" y="302" text-anchor="middle" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">events</tspan>: SSE stream (c)</text>
+<text x="8" y="448" font-size="12.5" fill="#3a4254">(a) Signals travel in the <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">datastar</tspan> query param on a GET and in the JSON body on other methods.</text>
+<text x="8" y="468" font-size="12.5" fill="#3a4254">(b) <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">event</tspan> replies <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">text/html</tspan> for elements, <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">application/json</tspan> for signals, <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">text/javascript</tspan> for a script.</text>
+<text x="8" y="488" font-size="12.5" fill="#3a4254">(c) <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">events</tspan> streams until your handler completes, then the stream ends.</text>
+</g>
+</svg>
