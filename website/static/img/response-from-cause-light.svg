@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="470" viewBox="0 0 760 470" role="img" aria-labelledby="title desc">
+<title id="title">How a failure becomes a Response with Response.fromCause</title>
+<desc id="desc">A decision flow for Response.fromCause, which receives a Cause. First question: is the typed failure a Response? Yes: it is returned as is. No: next question, is the typed failure a Throwable? Yes: Response.fromThrowable gives 403, 400, 404, 503 or 504, else 500. No: next question, is there only interruption, or nothing at all? Yes: 408 Request Timeout. No: 500 Internal Server Error, for a defect or any other failure. Footnotes: a, a failure that is itself a Cause is unwrapped and checked again; b, a body is added only with ErrorResponseConfig.withErrorBody, and by default the body is empty; c, a defect never goes through fromThrowable, so a thrown IllegalArgumentException gives 500, not 400.</desc>
+<defs><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a6376"/></marker><marker id="arrL" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0b7a50"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<text x="0" y="14" font-size="13"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">Response.fromCause(cause)</tspan> (a)</text>
+<rect x="0" y="24" width="260" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="130.0" y="51" text-anchor="middle" font-weight="600">Typed failure</text>
+<text x="130.0" y="70" text-anchor="middle" font-size="13" fill="#3a4254">is a Response?</text>
+<line x1="260" y1="54" x2="333" y2="54" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="272" y="46" font-size="13">yes</text>
+<rect x="340" y="24" width="380" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="530.0" y="51" text-anchor="middle" font-weight="600">Returned as is</text>
+<text x="530.0" y="70" text-anchor="middle" font-size="13" fill="#3a4254">the Response itself</text>
+<line x1="130" y1="84" x2="130" y2="117" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="142" y="106" font-size="13">no</text>
+<rect x="0" y="124" width="260" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="130.0" y="151" text-anchor="middle" font-weight="600">Typed failure</text>
+<text x="130.0" y="170" text-anchor="middle" font-size="13" fill="#3a4254">is a Throwable?</text>
+<line x1="260" y1="154" x2="333" y2="154" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="272" y="146" font-size="13">yes</text>
+<rect x="340" y="124" width="380" height="60" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="530.0" y="151" text-anchor="middle" font-weight="600"><tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.3">Response.fromThrowable</tspan></text>
+<text x="530.0" y="170" text-anchor="middle" font-size="13" fill="#3a4254">403, 400, 404, 503, 504, else 500 (b)</text>
+<line x1="130" y1="184" x2="130" y2="217" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="142" y="206" font-size="13">no</text>
+<rect x="0" y="224" width="260" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="130.0" y="251" text-anchor="middle" font-weight="600">Only interruption</text>
+<text x="130.0" y="270" text-anchor="middle" font-size="13" fill="#3a4254">(or nothing at all)?</text>
+<line x1="260" y1="254" x2="333" y2="254" stroke="#0b7a50" stroke-width="2" marker-end="url(#arrL)"/>
+<text x="272" y="246" font-size="13">yes</text>
+<rect x="340" y="224" width="380" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="530.0" y="259" text-anchor="middle" font-weight="600">408 Request Timeout</text>
+<line x1="130" y1="284" x2="130" y2="317" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="142" y="306" font-size="13">no</text>
+<rect x="0" y="324" width="260" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="130.0" y="351" text-anchor="middle" font-weight="600">500 Internal Server Error</text>
+<text x="130.0" y="370" text-anchor="middle" font-size="13" fill="#3a4254">a defect, or any other failure (c)</text>
+<text x="8" y="412" font-size="12.5" fill="#3a4254">(a) A failure that is itself a <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Cause</tspan> is unwrapped and checked again.</text>
+<text x="8" y="432" font-size="12.5" fill="#3a4254">(b) A body is added only with <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">ErrorResponseConfig.withErrorBody</tspan>; by default the body is empty.</text>
+<text x="8" y="452" font-size="12.5" fill="#3a4254">(c) A defect never goes through <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">fromThrowable</tspan>: a thrown <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">IllegalArgumentException</tspan> gives 500, not 400.</text>
+</g>
+</svg>

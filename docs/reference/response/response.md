@@ -4,6 +4,8 @@ title: Response
 slug: /reference/response
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 **ZIO HTTP** `Response` is designed to encode HTTP Response.
 It supports all HTTP status codes and headers along with custom methods and headers (as defined in [RFC2616](https://datatracker.ietf.org/doc/html/rfc2616) )
 
@@ -177,6 +179,16 @@ object Response {
 ```
 
 This constructor is similar to `Response.fromThrowable`, but it also captures the interruption of the fiber. If the provided `Cause` is a failure due to interruption, the status code of the response will be `Status.RequestTimeout`.
+
+<ThemedImage
+  alt="A decision flow for Response.fromCause, which receives a Cause. First question: is the typed failure a Response? Yes: it is returned as is. No: next question, is the typed failure a Throwable? Yes: Response.fromThrowable gives 403, 400, 404, 503 or 504, else 500. No: next question, is there only interruption, or nothing at all? Yes: 408 Request Timeout. No: 500 Internal Server Error, for a defect or any other failure. Footnotes: a, a failure that is itself a Cause is unwrapped and checked again; b, a body is added only with ErrorResponseConfig.withErrorBody, and by default the body is empty; c, a defect never goes through fromThrowable, so a thrown IllegalArgumentException gives 500, not 400."
+  sources={{
+    light: '/img/response-from-cause-light.svg',
+    dark: '/img/response-from-cause-dark.svg',
+  }}
+/>
+
+The diagram shows the order of the checks: `Response.fromCause` looks at the typed failure of the `Cause` first. A `Response` is returned as is, and a `Throwable` goes through the `Response.fromThrowable` table above. Anything else gives `408 Request Timeout` when the `Cause` holds only interruptions, and `500 Internal Server Error` otherwise. A defect, for example a thrown `IllegalArgumentException`, is not a typed failure, so it does not go through the table and gives 500.
 
 We can use `Response.fromCause` in combination with the `Handler#mapErrorCause`, `Route#handleErrorCause`, and `Routes#handleErrorCause` methods. These methods take a function that maps the `Cause[Err] => Err` and return a `Handler`, `Route` or a `Routes` with the error handling logic applied:
 
