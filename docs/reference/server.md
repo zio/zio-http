@@ -3,6 +3,8 @@ id: server
 title: Server
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 Using the ZIO HTTP Server, we can serve one or more HTTP applications. It provides methods to install HTTP applications into the server. Also it offers a comprehensive `Config` class that allows fine-grained control over server behavior. We can configure settings such as SSL/TLS, address binding, request decompression and response compression, and more.
 
 This section describes, ZIO HTTP Server and different configurations you can provide while creating the Server:
@@ -653,6 +655,16 @@ printSource("zio-http-example/src/main/scala/example/ServeOnAnyOpenPort.scala")
 When a ZIO HTTP server is running, it handles incoming requests from clients, processes them, and sends back appropriate responses. In-flight requests are requests that have been received by the server but have not yet been fully processed or responded to. These requests might be in various stages of processing, such as waiting for database queries to complete or for resources to become available.
 
 When we're shutting down the server, it's important to handle these in-flight requests gracefully. ZIO HTTP has a built-in mechanism to allow in-flight requests to finalize before shutting down the server. The default behavior is to wait for 10 seconds for in-flight requests to finalize before shutting down the server. During this time, the server will not accept new requests, but it will continue to process existing requests until they're fully completed.
+
+<ThemedImage
+  alt="Five states from top to bottom. Layer built, not listening yet. After the first install, Port bound, no routes yet. After routes are added, Serving, where routes answer requests and a later install merges routes. When the scope closes, Draining: no new connections, and in-flight requests finish. When in-flight requests reach zero or the timeout passes, 10 seconds by default, Stopped, port closed. Footnotes: a, Server.serve is install and then waits forever, and Server.install returns the port and does not block; b, a route added by a later install wins over an earlier one with the same pattern; c, under sbt, Ctrl+C may skip this sequence."
+  sources={{
+    light: '/img/server-lifecycle-light.svg',
+    dark: '/img/server-lifecycle-dark.svg',
+  }}
+/>
+
+The diagram shows the whole life of a server. The port is not opened when the `Server` layer is built, but when the first `Server.install` (or `Server.serve`) runs. Each later install adds its routes to the running server. When the scope closes, the server stops accepting new connections and waits until the in-flight requests finish or the graceful shutdown timeout passes, whichever comes first.
 
 To change the default graceful shutdown timeout, we can use the `Server.Config#gracefulShutdownTimeout` method. It takes a `Duration` as an argument, and returns a new `Server.Config` with the specified graceful shutdown timeout:
 
