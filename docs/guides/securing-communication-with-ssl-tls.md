@@ -3,6 +3,8 @@ id: securing-communication-with-ssl-tls
 title: Securing Communication with SSL/TLS
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 ZIO HTTP supports securing communication between entities—typically clients and servers—using SSL/TLS. This is crucial for protecting sensitive data in transit and ensuring both the integrity and authenticity of the communication.
 
 SSL (Secure Sockets Layer) and TLS (Transport Layer Security) are cryptographic protocols designed to provide secure communication over a network. Although the terms are often used interchangeably, TLS is the modern, more secure successor to SSL. SSL, originally developed in the 1990s, had several vulnerabilities, which led to the development of TLS as an improved replacement. Despite this, the term “SSL” is still commonly used out of habit—much like how people still say “dial a number” even though phones no longer have rotary dials.
@@ -43,6 +45,16 @@ To understand how this works, we have to learn about the different types of cert
 - **Root certificates** are the foundational trust anchors of the PKI system, representing the highest authority level. These self-signed certificates contain the root CA's public key and are embedded directly into operating systems and browsers as pre-trusted entities. Root CAs keep their private keys in highly secure, offline environments and typically only sign intermediate certificates rather than end-entity certificates directly. All certificate validation ultimately traces back to these trusted roots.
 
 At the bottom of a certificate chain sits the **end-entity certificate** (leaf certificate), which contains the public key for a specific entity like a website and is signed by an intermediate CA. Above this are one or more **intermediate certificates** that bridge the gap between the end-entity and root. Each intermediate is signed by the certificate directly above it in the chain. At the top is the **root certificate**, self-signed by the root CA and pre-installed in browsers and operating systems as a trusted authority. This hierarchical structure creates a verifiable trust path from any certificate up to a universally trusted source.
+
+<ThemedImage
+  alt="A left-to-right chain of three certificates and the client trust store. The server certificate, the leaf, is signed by the intermediate CA certificate. The intermediate is signed by the root CA certificate, which is self-signed. A bracket under the server certificate and the intermediate says they are sent by the server in the handshake. Below the root, the client trust store, already on the client, points up to the root: the client trusts it. Footnotes: a, there can be more than one intermediate certificate between the server certificate and the root; b, a self-signed certificate is a chain of one, both the server certificate and the root; c, the client checks the signatures from the server certificate upwards, until it reaches a certificate it trusts."
+  sources={{
+    light: '/img/tls-chain-of-trust-light.svg',
+    dark: '/img/tls-chain-of-trust-dark.svg',
+  }}
+/>
+
+Each arrow in the diagram reads "is signed by". The server sends its own certificate and the intermediate certificate in the TLS handshake, while the root certificate is already in the client's trust store. The client checks that the server certificate is signed by the intermediate, that the intermediate is signed by the root, and that it trusts the root. A self-signed certificate, such as the one in [TLS with a Self-signed Certificate](./implementing-tls-with-self-signed-server-certificate.md), is a chain of one: the server certificate is also the root, so it must be in the client's trust store itself.
 
 Think of the trust chain like a chain of personal recommendations. You might not know someone directly, but if your trusted friend vouches for their friend, who vouches for another person, you can trace that trust back to someone you know.
 
