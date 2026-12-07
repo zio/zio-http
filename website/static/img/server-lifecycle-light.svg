@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="520" viewBox="0 0 760 520" role="img" aria-labelledby="title desc">
+<title id="title">Server lifecycle: layer built, port bound, serving, draining, stopped</title>
+<desc id="desc">Five states from top to bottom. Layer built, not listening yet. After the first install, Port bound, no routes yet. After routes are added, Serving, where routes answer requests and a later install merges routes. When the scope closes, Draining: no new connections, and in-flight requests finish. When in-flight requests reach zero or the timeout passes, 10 seconds by default, Stopped, port closed. Footnotes: a, Server.serve is install and then waits forever, and Server.install returns the port and does not block; b, a route added by a later install wins over an earlier one with the same pattern; c, under sbt, Ctrl+C may skip this sequence.</desc>
+<defs><marker id="arrG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a6376"/></marker></defs>
+<g font-family="Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#0b1020">
+<rect x="0" y="10" width="280" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="140" y="37" text-anchor="middle" font-weight="600">Layer built</text>
+<text x="140" y="56" text-anchor="middle" font-size="13" fill="#3a4254">not listening yet</text>
+<rect x="0" y="100" width="280" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="140" y="127" text-anchor="middle" font-weight="600">Port bound</text>
+<text x="140" y="146" text-anchor="middle" font-size="13" fill="#3a4254">no routes yet</text>
+<rect x="0" y="190" width="280" height="60" rx="10" fill="#e3f3ea" stroke="#0b7a50" stroke-width="1"/>
+<text x="140" y="217" text-anchor="middle" font-weight="600">Serving</text>
+<text x="140" y="236" text-anchor="middle" font-size="13" fill="#3a4254">routes answer requests</text>
+<rect x="0" y="280" width="280" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="140" y="307" text-anchor="middle" font-weight="600">Draining</text>
+<text x="140" y="326" text-anchor="middle" font-size="13" fill="#3a4254">no new connections; in-flight finish</text>
+<rect x="0" y="370" width="280" height="60" rx="10" fill="#f5f7fa" stroke="#c9ced8" stroke-width="1"/>
+<text x="140" y="397" text-anchor="middle" font-weight="600">Stopped</text>
+<text x="140" y="416" text-anchor="middle" font-size="13" fill="#3a4254">port closed</text>
+<line x1="140" y1="70" x2="140" y2="93" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="156" y="89" font-size="13">first install (a)</text>
+<line x1="140" y1="160" x2="140" y2="183" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="156" y="179" font-size="13">routes added</text>
+<line x1="140" y1="250" x2="140" y2="273" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="156" y="269" font-size="13">scope closes (c)</text>
+<line x1="140" y1="340" x2="140" y2="363" stroke="#5a6376" stroke-width="2" marker-end="url(#arrG)"/>
+<text x="156" y="359" font-size="13">in-flight is 0, or timeout passes (default 10 s)</text>
+<text x="300" y="224" font-size="13">later install merges routes (b)</text>
+<text x="8" y="466" font-size="12.5" fill="#3a4254">(a) <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Server.serve</tspan> is <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">install</tspan>, then waits forever; <tspan font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12">Server.install</tspan> returns the port and does not block.</text>
+<text x="8" y="486" font-size="12.5" fill="#3a4254">(b) A route added by a later install wins over an earlier one with the same pattern.</text>
+<text x="8" y="506" font-size="12.5" fill="#3a4254">(c) Under sbt, Ctrl+C may skip this sequence.</text>
+</g>
+</svg>
