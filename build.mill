@@ -16,7 +16,7 @@ object Versions {
   val Zio                   = "2.1.24"
   val ZioSchema             = "1.8.3"
   val ScalaCompatCollection = "2.14.0"
-  val ZioBlocks             = "0.0.57+7-9ebd4400-SNAPSHOT"
+  val ZioBlocks             = "0.0.57+30-0b389008-SNAPSHOT"
 }
 
 val scalaVersions = Seq(Versions.Scala3)
