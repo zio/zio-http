@@ -53,38 +53,39 @@ import scala.quoted._
  * a correct, independently-typed `transparent inline` macro for any OTHER
  * (non-`->`) use of its result.
  *
- * ==Why the Context-vs-PathVar decision is safe without seeing the pattern==
+ * ==Why the Context-vs-PathVar decision is made against the pattern==
  *
  * For every parameter of `fn` that is not `Request`/`Scope`-typed, the
- * classifier must decide whether it is an open path-variable requirement
- * (matched against the pattern below) or a `Context`-tier capability (resolved
- * via `Context[Ctx].get[T]`, D7 tier 2). This is decidable without the pattern
- * because zio-blocks' `SegmentCodec` can only ever capture a path variable as
- * one of exactly five primitive types: `Int`, `Long`, `String`, `Boolean`,
- * `java.util.UUID` (see `SegmentCodec.int`/`long`/`string`/`bool`/`uuid`). A
- * parameter typed as one of those five is therefore ALWAYS a path-variable
- * candidate (it can never legitimately be a `Context` capability, since
- * `PathVar`'s own `Type` parameter is restricted to that same set); a parameter
- * typed as anything else (e.g. a custom `BasketId`) can NEVER be a path
- * variable, so it is ALWAYS resolved from `Context`. A path-variable candidate
- * that the pattern does not provide is unsatisfiable (no further `Context`
- * fallback applies to it) and is reported as a compile error at the `->` call
- * site - this is the plan's required negative-test behavior.
+ * classifier must decide whether it is a path-variable requirement (matched
+ * against the pattern by NAME) or a `Context`-tier capability (resolved via
+ * `Context[Ctx].get[T]`). The type alone cannot decide this: a path segment may
+ * be decoded as any domain type through `PathCodec.param`/`transform` (for
+ * example `CustomerId`), and that same type is also a perfectly valid Context
+ * capability. The rule is therefore:
+ *
+ *   - a parameter whose NAME is declared by the pattern is a path variable; if
+ *     its type differs from the pattern variable's type, a
+ *     `PathVarAs[From, To]` instance is required (the macro reports a compile
+ *     error otherwise);
+ *   - a parameter whose name the pattern does not declare is resolved from
+ *     `Context`, even when its type is one of the primitive path-segment types.
+ *
+ * `handler(fn)` cannot see the pattern, so it keeps every non-Request/Scope
+ * parameter in `Vars`; `->` performs this name-based classification and injects
+ * Context values into the same value tuple before calling the handler.
  */
 object RouteBinding {
 
   /**
    * Reads `fn`'s parameter names and types via `quotes.reflect`, resolves
-   * `Request`/`Scope`-typed parameters (D7 tier 3) and any parameter whose type
-   * is NOT one of the five path-var-eligible primitives (D7 tier 2, via
-   * `Context[Ctx].get[T]`) EAGERLY, independent of any route pattern, and
-   * leaves every remaining (path-var-eligible-typed) parameter as an open
-   * `PathVar[Name,Type]` entry in the returned `Handler`'s `Vars` tuple type,
-   * in `fn`'s own declared parameter order. When combined immediately with `->`
-   * (as in every worked example), `->` bypasses this intermediate `Handler`
-   * entirely and re-derives the same classification directly against the
-   * pattern in one pass (see the module doc above) - this method also stands on
-   * its own for any other use of a name+type-classified `Handler`.
+   * `Request`/`Scope`-typed parameters (D7 tier 3) EAGERLY, and keeps every
+   * other parameter as an open `PathVar[Name,Type]` entry in the returned
+   * `Handler`'s `Vars` tuple type, in `fn`'s own declared parameter order. When
+   * combined immediately with `->` (as in every worked example), `->` bypasses
+   * this intermediate `Handler` entirely and classifies those parameters by
+   * NAME against the pattern in one pass (see the module doc above) - this
+   * method also stands on its own for any other use of a name-classified
+   * `Handler`.
    */
   transparent inline def handler[H](inline fn: H): Any =
     ${ RouteBindingMacros.handlerImpl[H]('fn) }
@@ -93,13 +94,15 @@ object RouteBinding {
 
     /**
      * Builds a `Route[Ctx]` from `pattern` and `h`. If `h` is a `handler(fn)`
-     * call, matches `fn`'s open path-variable requirements against `PV` by
-     * (name, type), in any order (D6), rewires each match to direct positional
-     * access into the pattern's real runtime value tuple, warns (via
-     * `quotes.reporting.warning`) on every `PV` entry no requirement consumes
-     * (D4), and raises a compile error if a requirement has no match. Otherwise
-     * `h` is treated as an already-built `Handler[Ctx, A]` value (e.g.
-     * `Handler.succeed(...)`) and passed straight through to the existing
+     * call, matches `fn`'s parameters against `PV` by NAME, in any order (D6),
+     * converting a matched path variable to the handler type via `PathVarAs`
+     * when the types differ, rewires each match to direct positional access
+     * into the pattern's real runtime value tuple, resolves unmatched names
+     * from `Context`, warns (via `quotes.reporting.warning`) on every `PV`
+     * entry no parameter consumes (D4), and raises a compile error if a matched
+     * `.unused` variable is referenced or a type conversion is missing.
+     * Otherwise `h` is treated as an already-built `Handler[Ctx, A]` value
+     * (e.g. `Handler.succeed(...)`) and passed straight through to the existing
      * `Route.apply`.
      */
     transparent inline def ->(inline h: Any): Route[Nothing] =
@@ -108,12 +111,6 @@ object RouteBinding {
 }
 
 private[http] object RouteBindingMacros {
-
-  private def isPathVarEligible(using q: Quotes)(tpe: q.reflect.TypeRepr): Boolean = {
-    import q.reflect._
-    tpe =:= TypeRepr.of[Int] || tpe =:= TypeRepr.of[Long] || tpe =:= TypeRepr.of[Boolean] ||
-    tpe =:= TypeRepr.of[String] || tpe =:= TypeRepr.of[java.util.UUID]
-  }
 
   private def unwrapTerm(using q: Quotes)(t: q.reflect.Term): q.reflect.Term = {
     import q.reflect._
@@ -267,28 +264,23 @@ private[http] object RouteBindingMacros {
     val requestTpe = TypeRepr.of[Request]
     val scopeTpe   = TypeRepr.of[Scope]
 
-    // `-1` marks Request/Scope/Context params (resolved via `contextTypeOf`); a value `>= 0` is
-    // this parameter's index among the path-var-eligible params, in declaration order.
-    val contextTypeOf: List[Option[TypeRepr]] = params.map { case (_, tpe) =>
-      if (tpe =:= requestTpe || tpe =:= scopeTpe || isPathVarEligible(tpe)) None else Some(tpe)
+    // `-1` marks Request/Scope params (resolved eagerly); a value `>= 0` is this parameter's
+    // index among the non-Request/Scope params, in declaration order.
+    //
+    // A `handler(fn)` cannot see the route pattern, so every non-Request/Scope parameter is kept
+    // in `Vars` as a potential path variable. `->` reclassifies them by NAME against the pattern:
+    // a matched name becomes a path variable (optionally converted), and an unmatched one is
+    // resolved from Context and injected into the same `vars` tuple. Keeping every parameter in
+    // `Vars` is what lets `->` perform that reclassification without re-deriving `fn`.
+    var pvCounter                 = 0
+    val pathVarIndexOf: List[Int] = params.map { case (_, tpe) =>
+      if (tpe =:= requestTpe || tpe =:= scopeTpe) -1
+      else { val i = pvCounter; pvCounter += 1; i }
     }
-    var pvCounter                             = 0
-    val pathVarIndexOf: List[Int]             = params.map { case (_, tpe) =>
-      if (isPathVarEligible(tpe)) { val i = pvCounter; pvCounter += 1; i }
-      else -1
-    }
+    val ctxType: TypeRepr         = TypeRepr.of[Any]
 
-    val ctxTypes: List[TypeRepr] = {
-      val seen = scala.collection.mutable.ListBuffer.empty[TypeRepr]
-      contextTypeOf.flatten.foreach(t => if (!seen.exists(_ =:= t)) seen += t)
-      seen.toList
-    }
-    val ctxType: TypeRepr        = ctxTypes match {
-      case Nil          => TypeRepr.of[Any]
-      case head :: tail => tail.foldLeft(head)((acc, t) => AndType(acc, t))
-    }
-
-    val pathVarEntries: List[(String, TypeRepr)] = params.filter { case (_, tpe) => isPathVarEligible(tpe) }
+    val pathVarEntries: List[(String, TypeRepr)] =
+      params.filterNot { case (_, tpe) => tpe =:= requestTpe || tpe =:= scopeTpe }
 
     def pathVarEntryType(name: String, tpe: TypeRepr): TypeRepr =
       TypeRepr.of[PathVar].appliedTo(List(ConstantType(StringConstant(name)), tpe))
@@ -337,7 +329,7 @@ private[http] object RouteBindingMacros {
                 ${
                   val argTerms = params.indices.toList.map { i =>
                     val (_, tpe) = params(i)
-                    buildArg(tpe, contextTypeOf(i), pathVarIndexOf(i), 'request, 'context, 'vars, 'scope)
+                    buildArg(tpe, None, pathVarIndexOf(i), 'request, 'context, 'vars, 'scope)
                   }
                   Apply(Select.unique(fnExpr.asTerm, "apply"), argTerms).asExprOf[Response | Halt]
                 },
@@ -395,6 +387,29 @@ private[http] object RouteBindingMacros {
     loop(tpe)
   }
 
+  private def pathVarAs(using
+    q: Quotes,
+  )(
+    from: q.reflect.TypeRepr,
+    to: q.reflect.TypeRepr,
+  ): Option[q.reflect.Term] = {
+    import q.reflect._
+    val pvaType = TypeRepr.of[PathVarAs[Any, Any]].typeSymbol.typeRef
+    Implicits.search(pvaType.appliedTo(List(from, to))) match {
+      case success: ImplicitSearchSuccess => Some(success.tree)
+      case _                              => None
+    }
+  }
+
+  private def buildTuple(using q: Quotes)(elems: List[q.reflect.Term]): q.reflect.Term = {
+    import q.reflect._
+    elems match {
+      case Nil          => '{ EmptyTuple }.asTerm
+      case head :: tail =>
+        '{ ${ head.asExprOf[Any] } *: ${ buildTuple(using q)(tail).asExprOf[Tuple] } }.asTerm
+    }
+  }
+
   /**
    * Note on why this inspects `h`'s TYPE rather than its syntax tree: an
    * earlier version tried to detect "is `h` syntactically a call to
@@ -436,26 +451,44 @@ private[http] object RouteBindingMacros {
             // not in the runtime tuple), but only AFTER the independent unused-var warnings below
             // have been emitted, so both diagnostics surface in one compile.
             val ignoredReferences              = scala.collection.mutable.ListBuffer.empty[(String, TypeRepr)]
-            // Matching cares about (name, type) equality, including matching an ignored entry so
-            // the diagnostics can explain why it is not bindable. A plain match records the
-            // entry's RUNTIME position (ignored entries are absent from the runtime tuple).
-            val positions: List[Int]           = reqEntries.map { case (name, tpe) =>
-              pvEntries.zipWithIndex.find { case ((pvName, pvType, _), idx) =>
-                pvName == name && pvType =:= tpe && !consumed.contains(idx)
+            val ctxTypes                       = scala.collection.mutable.ListBuffer.empty[TypeRepr]
+
+            sealed trait Source
+            final case class FromPath(runtimePosition: Int, conversion: Option[(TypeRepr, TypeRepr, Term)])
+                extends Source
+            final case class FromContext(tpe: TypeRepr) extends Source
+
+            // Classification is by NAME: a handler parameter whose name is declared by the pattern
+            // is a path variable (converted when its type differs), and every other parameter is
+            // resolved from Context. The value tuple passed to the handler still follows the
+            // handler's own parameter order, with Context values injected into the same slots.
+            val sources: List[Source] = reqEntries.map { case (name, tpe) =>
+              pvEntries.zipWithIndex.find { case ((pvName, _, _), idx) =>
+                pvName == name && !consumed.contains(idx)
               } match {
                 case Some((_, idx)) if pvEntries(idx)._3 =>
                   consumed += idx
                   ignoredReferences += ((name, tpe))
-                  0
+                  FromPath(0, None)
                 case Some((_, idx))                      =>
                   consumed += idx
-                  runtimePosition(idx)
+                  val pvTpe = pvEntries(idx)._2
+                  val pos   = runtimePosition(idx)
+                  if (pvTpe =:= tpe) FromPath(pos, None)
+                  else
+                    pathVarAs(using quotes)(pvTpe, tpe) match {
+                      case Some(conversion) => FromPath(pos, Some((pvTpe, tpe, conversion)))
+                      case None             =>
+                        report.errorAndAbort(
+                          s"PathVar `$name: ${pvTpe.show}` cannot be bound as `${tpe.show}`. " +
+                            s"Add `given PathVarAs[${pvTpe.show}, ${tpe.show}]`, use " +
+                            s"`PathCodec.param[${tpe.show}](\"$name\")`, or transform the codec.",
+                        )
+                        FromPath(pos, None)
+                    }
                 case None                                =>
-                  report.errorAndAbort(
-                    s"PathVar `$name: ${tpe.show}` is required by this handler but is not provided by the " +
-                      s"route pattern (which declares: ${pvEntries.map { case (n, t, _) => s"$n: ${t.show}" }.mkString(", ")}).",
-                  )
-                  -1
+                  if (!ctxTypes.exists(_ =:= tpe)) ctxTypes += tpe
+                  FromContext(tpe)
               }
             }
 
@@ -504,28 +537,23 @@ private[http] object RouteBindingMacros {
 
             val n = pvEntries.count { case (_, _, isIgnored) => !isIgnored }
 
-            // Todo 8 (D8 allocation-neutrality) finding: when `positions` is the IDENTITY
-            // permutation over ALL `n` pattern vars (handler consumes every var, in the pattern's
-            // own declared order - e.g. Worked Example 2's `GET / int("userId") / string("postId")
-            // -> handler((userId: Int, postId: String) => ...)`), `a` (the pattern's real runtime
-            // value tuple) is ALREADY the exact `Product` shape `varsT` needs - rebuilding a fresh
-            // tuple via `*:` (`buildTuple` below) is pure waste: a real `javap`+JMH-`-prof gc`
-            // regression (confirmed: 2 extra `scala.runtime.Tuples$.cons` allocations per call,
-            // +56 B/op vs. a hand-written baseline that accesses `a`'s fields directly) with zero
-            // behavioral benefit, since reusing `a` (relabeled to the phantom `varsT` via a
-            // zero-cost `asInstanceOf`) is bit-for-bit identical to what the rebuilt tuple would
-            // have contained. For any NON-identity case (partial use and/or reordered use), a real
-            // reshape is unavoidable - the pattern's positions must actually be reordered/dropped
-            // into the handler's own declared order, and rebuilding is kept exactly as before.
-            val isIdentity = n >= 2 && positions == List.range(0, n)
+            // Identity optimization: only when every handler parameter is a path variable, no
+            // conversion is needed, and the runtime positions are exactly 0..n-1. Anything else
+            // (partial/reordered use, a conversion, or Context values) needs a real reshape.
+            val pathSources = sources.collect { case path: FromPath => path }
+            val isIdentity  =
+              n >= 2 &&
+                pathSources.size == n &&
+                pathSources.size == sources.size &&
+                pathSources.forall(_.conversion.isEmpty) &&
+                pathSources.map(_.runtimePosition) == List.range(0, n)
 
-            def buildTuple(elems: List[Term]): Term = elems match {
-              case Nil          => '{ EmptyTuple }.asTerm
-              case head :: tail =>
-                '{ ${ head.asExprOf[Any] } *: ${ buildTuple(tail).asExprOf[Tuple] } }.asTerm
+            val ctxType: TypeRepr = ctxTypes.toList match {
+              case Nil          => TypeRepr.of[Any]
+              case head :: tail => tail.foldLeft(head)((acc, tpe) => AndType(acc, tpe))
             }
 
-            ctxArg.asType match {
+            ctxType.asType match {
               case '[ctxT] =>
                 varsArg.asType match {
                   case '[varsT] =>
@@ -535,14 +563,34 @@ private[http] object RouteBindingMacros {
                         $patternExpr,
                         Handler.extracted[ctxT, A]((request, context, a, scope) =>
                           ${
+                            val aE                     = 'a
+                            val contextE               = 'context
                             val varsTuple: Expr[varsT] =
-                              if (isIdentity) '{ a.asInstanceOf[varsT] }
+                              if (isIdentity) '{ $aE.asInstanceOf[varsT] }
                               else {
-                                val elemTerms: List[Term] = positions.map { pos =>
-                                  if (n <= 1) '{ a }.asTerm
-                                  else '{ a.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
+                                val elemTerms: List[Term] = sources.map {
+                                  case FromPath(pos, None)                               =>
+                                    if (n <= 1) aE.asTerm
+                                    else '{ $aE.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
+                                  case FromPath(pos, Some((fromTpe, toTpe, conversion))) =>
+                                    val base =
+                                      if (n <= 1) aE.asTerm
+                                      else '{ $aE.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
+                                    fromTpe.asType match {
+                                      case '[from] =>
+                                        toTpe.asType match {
+                                          case '[to] =>
+                                            val conversionE = conversion.asExprOf[PathVarAs[from, to]]
+                                            '{ ${ conversionE }.apply(${ base.asExprOf[from] }) }.asTerm
+                                        }
+                                    }
+                                  case FromContext(tpe)                                  =>
+                                    tpe.asType match {
+                                      case '[t] =>
+                                        '{ $contextE.asInstanceOf[Context[t]].get[t] }.asTerm
+                                    }
                                 }
-                                val varsTupleAny          = buildTuple(elemTerms).asExprOf[Any]
+                                val varsTupleAny          = buildTuple(using quotes)(elemTerms).asExprOf[Any]
                                 '{ $varsTupleAny.asInstanceOf[varsT] }
                               }
                             '{ $hE.handle(request, context, $varsTuple, scope) }
