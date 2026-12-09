@@ -88,7 +88,7 @@ val routes: Routes[Any, Response] =
     .handleError(e => Response.internalServerError(e.getMessage))
 ```
 
-A `Handler` or a `Route` can be turned into `Routes` with `Handler#toRoutes` or `Route#toRoutes`. To serve the routes, all errors should be handled by converting them into a `Response` using for example the `.handleError` method.
+A `Handler` or a `Route` can be turned into `Routes` with `Handler#toRoutes` or `Route#toRoutes`. To serve the routes, all errors should be handled by converting them into a `Response` using for example the `Routes#handleError` method.
 
 For handling routes, ZIO HTTP has a [`Routes`](routing/routes.md) value, which allows us to aggregate a collection of individual routes. Behind the scenes, ZIO HTTP builds an efficient prefix-tree whenever needed to optimize dispatch.
 
@@ -255,4 +255,4 @@ object ClientExample extends ZIOAppDefault {
 }
 ```
 
-In the above example, we obtained the `Client` service from the environment and sent a `GET` request to the server. Finally, to run the client app, we provided the default `Client` layer. `Client#batched` reads the whole response body before it returns, so no `Scope` is needed. For more information about the client, see the [Client](client.md) page.
+In the above example, we obtained the `Client` service from the environment and sent a `GET` request to the server. Finally, to run the client app, we provided the default `Client` layer. `ZClient#batched` reads the whole response body before it returns, so no `Scope` is needed. For more information about the client, see the [Client](client.md) page.

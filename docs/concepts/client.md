@@ -58,7 +58,7 @@ val streaming =
 
 The client maintains a pool of connections to hosts, reusing them across requests. This avoids the overhead of establishing new TCP connections for every request. The connection pool is configured automatically but can be tuned:
 
-- Pool size per host (the default is a fixed pool of 10 connections)
+- Pool size for each scheme, host and port (the default is a fixed pool of 10 connections)
 - A dynamic pool with a minimum, a maximum and a time-to-live for unused connections
 - The idle timeout of a connection (50 seconds by default)
 
