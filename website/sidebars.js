@@ -18,6 +18,7 @@ const sidebars = {
   faq: ["faq"],
 
   reference: [
+    "reference/index",
     "reference/overview",
     "reference/server",
     "reference/client",

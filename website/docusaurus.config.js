@@ -248,7 +248,7 @@ const config = {
           },
           {
             type: 'doc',
-            docId: "reference/overview",
+            docId: "reference/index",
             position: 'left',
             label: 'Reference',
           },
@@ -302,7 +302,7 @@ const config = {
               },
               {
                 label: 'Reference',
-                to: '/reference/overview',
+                to: '/reference/',
               },
               {
                 label: 'Guides',
