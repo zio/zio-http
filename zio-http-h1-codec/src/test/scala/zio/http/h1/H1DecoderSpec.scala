@@ -336,52 +336,62 @@ object H1DecoderSpec extends ZIOSpecDefault {
           )
         },
       ),
-      suite("Expect: 100-continue hook")(
-        test("fires the hook once for a fixed-length body") {
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
+      suite("head event and body policy")(
+        test("emits a head once for a fixed-length body with Expect") {
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
           val result  =
             decoder.feed(wire("POST /s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"))
 
           assertTrue(
             result.exists(_.length == 1) &&
-              fired.length == 1 &&
-              fired.head == H1Headers(
+              heads.length == 1 &&
+              heads.head.expectContinue &&
+              heads.head.framing == H1BodyFraming.Fixed(5L) &&
+              heads.head.target == "/s" &&
+              heads.head.headers == H1Headers(
                 List(H1Header("Host", "x"), H1Header("Expect", "100-continue"), H1Header("Content-Length", "5")),
               ),
           )
         },
-        test("fires the hook once for a chunked body") {
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
+        test("emits expectContinue for a chunked body") {
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
           val result  = decoder.feed(
             wire(
               "POST /u HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
             ),
           )
 
-          assertTrue(result.exists(_.length == 1) && fired.length == 1)
+          assertTrue(
+            result.exists(_.length == 1) &&
+              heads.length == 1 &&
+              heads.head.expectContinue &&
+              heads.head.framing == H1BodyFraming.Chunked,
+          )
         },
-        test("does not fire the hook for bodyless requests with Expect") {
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
-          val first   = decoder.feed(wire("GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n"))
-          val second  =
-            decoder.feed(wire("POST /z HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n"))
+        test("bodyless requests emit a head with expectContinue and empty framing") {
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
+          val result  = decoder.feed(wire("GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n"))
 
-          assertTrue(first.exists(_.length == 1) && second.exists(_.length == 1) && fired.isEmpty)
+          assertTrue(
+            result.exists(
+              _.length == 1,
+            ) && heads.length == 1 && heads.head.expectContinue && heads.head.framing == H1BodyFraming.Empty,
+          )
         },
-        test("does not fire the hook without an Expect header") {
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
+        test("does not set expectContinue without an Expect header") {
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
           val result  = decoder.feed(wire("POST /s HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"))
 
-          assertTrue(result.exists(_.length == 1) && fired.isEmpty)
+          assertTrue(result.exists(_.length == 1) && heads.length == 1 && !heads.head.expectContinue)
         },
-        test("fires the hook exactly once under byte-at-a-time feeding") {
+        test("emits the head exactly once under byte-at-a-time feeding") {
           val bytes   = wire("POST /s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello")
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
           var decoded = List.empty[H1Request]
           var index   = 0
           while (index < bytes.length) {
@@ -392,30 +402,130 @@ object H1DecoderSpec extends ZIOSpecDefault {
             index += 1
           }
 
-          assertTrue(decoded.length == 1 && decoded.head.body == wire("hello") && fired.length == 1)
+          assertTrue(decoded.length == 1 && decoded.head.body == wire("hello") && heads.length == 1)
         },
-        test("fires the hook before any body byte is consumed") {
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
+        test("emits the head before any body byte is consumed") {
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
           val first   =
             decoder.feed(wire("POST /s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhel"))
           val second  = decoder.feed(wire("lo"))
 
           assertTrue(
             first == Right(Nil) &&
-              fired.length == 1 &&
+              heads.length == 1 &&
               second.exists(_.length == 1) &&
               second.exists(_.head.body == wire("hello")) &&
-              fired.length == 1,
+              heads.length == 1,
           )
         },
-        test("fires the hook once per pipelined request with Expect") {
-          var fired   = List.empty[H1Headers]
-          val decoder = new H1Decoder(onHeadersComplete = headers => fired = fired :+ headers)
+        test("emits one head per pipelined request") {
+          var heads   = List.empty[H1Head]
+          val decoder = new H1Decoder(onHead = head => { heads = heads :+ head; BodyPolicy.Buffer })
           val one     = "POST /s HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"
           val result  = decoder.feed(wire(one + one))
 
-          assertTrue(result.exists(_.length == 2) && fired.length == 2)
+          assertTrue(result.exists(_.length == 2) && heads.length == 2)
+        },
+        test("Discard skips exactly a fixed body and keeps the next pipelined request in sync") {
+          val decoder = new H1Decoder(onHead = _ => BodyPolicy.Discard)
+          val first   = "POST /drop HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"
+          val second  = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+          val result  = decoder.feed(wire(first + second))
+
+          assertTrue(
+            result.exists(_.map(_.target) == List("/drop", "/next")) &&
+              result.exists(_.head.body.isEmpty) &&
+              result.exists(_.last.body.isEmpty) &&
+              decoder.bufferedBytes == 0 &&
+              !decoder.poisoned,
+          )
+        },
+        test("Discard skips exactly a chunked body with trailers and keeps sync") {
+          val decoder = new H1Decoder(onHead = _ => BodyPolicy.Discard)
+          val first   =
+            "POST /drop HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n" +
+              "5\r\nhello\r\n0\r\nX-Sum: 9\r\n\r\n"
+          val second  = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+          val result  = decoder.feed(wire(first + second))
+
+          assertTrue(
+            result.exists(_.map(_.target) == List("/drop", "/next")) &&
+              result.exists(_.head.body.isEmpty) &&
+              result.exists(_.head.trailers.contains("X-Sum")) &&
+              decoder.bufferedBytes == 0 &&
+              !decoder.poisoned,
+          )
+        },
+        test("Discard leaves a request whose body arrives in a later feed in sync") {
+          val decoder = new H1Decoder(onHead = _ => BodyPolicy.Discard)
+          val first   = decoder.feed(wire("POST /drop HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhe"))
+          val second  = decoder.feed(wire("lloGET /next HTTP/1.1\r\nHost: x\r\n\r\n"))
+
+          assertTrue(
+            first == Right(Nil) &&
+              second.exists(_.map(_.target) == List("/drop", "/next")) &&
+              second.exists(_.head.body.isEmpty) &&
+              decoder.bufferedBytes == 0,
+          )
+        },
+        test("Discard scans exactly the same bytes as Buffer and buffers nothing") {
+          val bytes     =
+            wire("POST /same HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+          val buffered  = new H1Decoder(onHead = _ => BodyPolicy.Buffer)
+          val discarded = new H1Decoder(onHead = _ => BodyPolicy.Discard)
+          val first     = buffered.feed(bytes)
+          val second    = discarded.feed(bytes)
+
+          assertTrue(
+            first.exists(_.length == 1),
+            second.exists(_.length == 1),
+            second.exists(_.head.body.isEmpty),
+            buffered.scannedBytes == discarded.scannedBytes,
+            buffered.bufferedBytes == 0,
+            discarded.bufferedBytes == 0,
+          )
+        },
+        test("Discard still rejects a chunked body over the retention bound") {
+          val decoder = new H1Decoder(
+            H1Limits.Default.copy(maxUndecodedBytes = 8),
+            onHead = _ => BodyPolicy.Discard,
+          )
+          val result  = decoder.feed(
+            wire(
+              "POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n",
+            ),
+          )
+
+          assertTrue(result.isLeft, decoder.poisoned, decoder.bufferedBytes == 0)
+        },
+        test("grows the header block past its initial capacity") {
+          val decoder = new H1Decoder()
+          val extra   = (1 to 10).map(i => s"X-Custom-$i: value-$i\r\n").mkString
+          val result  = decoder.feed(wire("GET /many HTTP/1.1\r\nHost: x\r\n" + extra + "\r\n"))
+
+          assertTrue(
+            result.exists(_.length == 1),
+            result.exists(_.head.headers.headerValues("X-Custom-10") == List("value-10")),
+            result.exists(_.head.headers.fields.length == 11),
+          )
+        },
+        test("Discard with a zero-length declared body emits immediately") {
+          val decoder = new H1Decoder(onHead = _ => BodyPolicy.Discard)
+          val result  = decoder.feed(wire("POST /zero HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"))
+
+          assertTrue(result.exists(_.length == 1), result.exists(_.head.body.isEmpty))
+        },
+        test("Discard rejects a single chunk larger than the retention bound") {
+          val decoder = new H1Decoder(
+            H1Limits.Default.copy(maxUndecodedBytes = 8),
+            onHead = _ => BodyPolicy.Discard,
+          )
+          val result  = decoder.feed(
+            wire("POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n"),
+          )
+
+          assertTrue(result.isLeft, decoder.poisoned)
         },
       ),
     )

@@ -236,3 +236,36 @@ private[h1] object H1Validation {
     Right(value)
   }
 }
+
+/**
+ * A request head emitted as soon as the header section completes, before any
+ * body byte is consumed. The driver decides the [[BodyPolicy]] from it; the
+ * codec never performs I/O, so `Expect: 100-continue` is an event here rather
+ * than a write inside the parser.
+ */
+final case class H1Head(
+  method: String,
+  target: String,
+  headers: H1Headers,
+  framing: H1BodyFraming,
+  expectContinue: Boolean,
+)
+
+/**
+ * How the decoder should treat the body of the head it just emitted.
+ *
+ *   - [[BodyPolicy.Buffer]]: retain the body (today's behaviour).
+ *   - [[BodyPolicy.Discard]]: consume exactly the framed body bytes so the
+ *     connection stays in sync, but do not retain them; the emitted request
+ *     carries an empty body.
+ *   - [[BodyPolicy.Stream]]: reserved for a future pull-based body seam; the
+ *     synchronous handler contract cannot consume a live body, so the decoder
+ *     treats it as `Buffer` (and no engine selects it yet).
+ */
+sealed trait BodyPolicy
+
+object BodyPolicy {
+  case object Buffer  extends BodyPolicy
+  case object Discard extends BodyPolicy
+  case object Stream  extends BodyPolicy
+}
