@@ -22,7 +22,7 @@ ZIO HTTP provides built-in support for JSON serialization and deserialization us
 
 ### How Can I Handle CORS Requests in ZIO HTTP?
 
-ZIO has several middlewares including `CORS` that can be used to handle cross-origin resource sharing requests. Check out the [Middleware](./reference/aop/middleware.md) section in the documentation for more details.
+ZIO HTTP has several middlewares, including `Middleware.cors`, that can be used to handle cross-origin resource sharing requests. Check out the [Middleware](./reference/aop/middleware.md) section in the documentation for more details.
 
 ### How Does ZIO HTTP Handle Errors?
 
@@ -30,7 +30,7 @@ As a ZIO-based library, ZIO HTTP leverages ZIO's error-handling capabilities to 
 
 Besides ZIO's error handling, ZIO HTTP has built-in support for handling errors. It has a notion of handled and unhandled errors at the HTTP layer. Let's say we have a `Handler[-R, +Err, Request, Response]`, if the error channel is `Response` or a sub-type of it, it is considered as handled error, otherwise, it is considered as a handler with the unhandled error.
 
-We have the same thing at the route level. Let's say we have a `Routes[-Env, +Err]`, if the error channel is `Response` or a sub-type of it, it is considered as a collection of routes with all the errors handled, otherwise, it is considered as a collection of routes with unhandled errors. Before we can serve all routes, we should convert all unhandled errors to handled errors, using the `Routes#handlerError` method.
+We have the same thing at the route level. Let's say we have a `Routes[-Env, +Err]`, if the error channel is `Response` or a sub-type of it, it is considered as a collection of routes with all the errors handled, otherwise, it is considered as a collection of routes with unhandled errors. Before we can serve all routes, we should convert all unhandled errors to handled errors, using the `Routes#handleError` method.
 
 ### Is ZIO HTTP Suitable for Building High-performance HTTP Servers?
 
@@ -45,10 +45,11 @@ Yes, ZIO HTTP is designed for performance, leveraging non-blocking I/O and async
 
 ### Can I integrate ZIO HTTP with Existing Scala/Java Libraries?
 
-Yes, ZIO HTTP provides interoperability with existing libraries, allowing you to leverage functionality from the Scala/Java ecosystem seamlessly by importing blocking and non-blocking operations.
+Yes. A handler is a ZIO effect, so any library that ZIO can call works inside it: wrap blocking calls with `ZIO.attemptBlocking`, callback-based APIs with `ZIO.async`, and `Future`-based APIs with `ZIO.fromFuture`.
 
-### Can I use the Netty io_uring incubator transport?
-Yes there is a server configuration for this transport - but this transport is experimental so you must explicitly add the library in your project dependencies. Some Netty based libraries use transports like this by default if they are on the classpath - so make sure if you are using Netty elsewhere in your project that the library will not cause unintended channel type selection. An example of such a Netty based library is [lettuce](https://github.com/redis/lettuce/issues/3222) and there may be others like this as well. You can find the uring channel type library [here](https://github.com/netty/netty-incubator-transport-io_uring).   
+### Can I Use the Netty io_uring Transport?
+
+Yes. On Linux, `NettyConfig#channelType` with `ChannelType.URING` selects Netty's io_uring transport. ZIO HTTP does not bring the transport library itself, so you must add `io.netty:netty-transport-native-io_uring` with the classifier of your platform (for example `linux-x86_64`) to your project's dependencies, in the Netty version that ZIO HTTP uses. Some Netty-based libraries choose a transport from what is on the classpath, so check that adding it does not change the channel type of other Netty-based libraries in your project. [Lettuce](https://github.com/redis/lettuce/issues/3222) is one example. See [Optional Netty transport types](reference/server.md#optional-netty-transport-types-uring) for the dependency line and the `NettyConfig` setting.
 
 ### Is ZIO HTTP Suitable for Building Microservices?
 
@@ -59,7 +60,7 @@ Yes, ZIO HTTP along with the ZIO ecosystem is well-suited for building microserv
 - **Distributed Tracing**- In microservice architectures, distributed tracing is essential for monitoring the flow of requests across different services. [ZIO Telemetry](https://zio.dev/zio-telemetry/) supports distributed tracing using OpenTelemetry, OpenTracing, and OpenCensus.
 - **Instrumenting Metrics**- ZIO has [built-in support for metrics instrumentation](https://zio.dev/reference/observability/metrics/), with popular [metrics backends](https://zio.dev/zio-metrics-connectors/) such as Prometheus, Datadog, New Relic, and more.
 - **Resilience to failures**- When building microservices, it is essential to handle failures gracefully. There is a project called [Rezilience](https://zio.dev/ecosystem/community/) that provides various resilience patterns such as retries, timeouts, circuit breakers, rate limiting, and more to build robust and resilient microservices.
-- **Concurrency and Parallelism**- ZIO provides a powerful concurrency model that allows you to write highly concurrent and parallel applications. With [ZIO Fiber](https://zio.dev/reference/concurrency/fiber/), and its [Concurrency Primitives](https://zio.dev/reference/concurrency/#concurrency-primitives), you can write highly concurrent applications.
+- **Concurrency and Parallelism**- ZIO provides a powerful concurrency model that allows you to write highly concurrent and parallel applications. With [ZIO Fiber](https://zio.dev/reference/fiber/), and its [Concurrency Primitives](https://zio.dev/reference/concurrency/#concurrency-primitives), you can write highly concurrent applications.
 - **Resource-safety** - ZIO provides a resource system that ensures resources are acquired and released safely. With [ZIO Scopes](https://zio.dev/reference/resource/scope/) and also [scoped Layers](https://zio.dev/reference/resource/scope/#converting-resources-into-other-zio-data-types), we can manage resources in a structured way.
 - **ZIO Aspect and Middlewares**- Both ZIO and ZIO HTTP support the idea of aspects and middlewares, which can be used to add cross-cutting concerns such as logging, metrics, authentication, and more to your services.
 - **Modularity**- With [service pattern](https://zio.dev/reference/service-pattern/) in ZIO, we can define our services along with their dependencies, and finally, we can start the service with its dependencies. This pattern is useful for building modular and testable services.
