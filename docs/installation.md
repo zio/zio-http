@@ -7,8 +7,9 @@ In this guide, we will learn how to get started with a new ZIO HTTP project.
 
 Before we dive in, we should make sure that we have the following on our computer:
 
-* JDK 17 or higher
-* sbt (scalaVersion >= 2.12)
+* JDK 17 or higher: the published artifacts are compiled for Java 17.
+* A build tool such as sbt.
+* Scala 2.12, 2.13 or 3. The Scala 3 artifacts are compiled with Scala @SCALA3_VERSION@, so a Scala 3 project needs that version or a later one; an older Scala 3 compiler cannot read them.
 
 ## Teach Your Coding Agent Latest ZIO HTTP Knowledge
 
@@ -26,11 +27,68 @@ npx skills add zio/zio-skills --skill zio-http-knowledge
 
 ## Manual Installation
 
-To use ZIO HTTP, we should add the following dependencies in our project:
+To use ZIO HTTP, we add the core module to `build.sbt`. It contains the server, the client, routing, the declarative `Endpoint` API with OpenAPI generation, WebSockets, server-sent events and the template DSL:
 
 ```scala
 // ZIO HTTP: HTTP server and client (JVM)
 libraryDependencies += "dev.zio" %% "zio-http" % "@VERSION@"
+```
+
+The core module is also published for Scala.js. There it provides the client, which sends requests with the browser's Fetch API, and the `Endpoint` API, but no server. A Scala.js project uses `%%%`:
+
+```scala
+// ZIO HTTP for Scala.js: the HTTP client and the Endpoint API in the browser
+libraryDependencies += "dev.zio" %%% "zio-http" % "@VERSION@"
+```
+
+The guide [How to Call a ZIO HTTP API from Scala.js](guides/call-an-api-from-scala-js.md) shows the complete setup.
+
+### Add-on Modules
+
+Everything else ships as a separate module that depends on `zio-http` and uses the same version. Each one is published for the JVM only. We add only the ones we need:
+
+```scala
+// Testkit: TestClient, TestServer and HttpTestAspect for tests
+libraryDependencies += "dev.zio" %% "zio-http-testkit" % "@VERSION@" % Test
+
+// Command-line clients generated from Endpoint definitions, built on ZIO CLI
+libraryDependencies += "dev.zio" %% "zio-http-cli" % "@VERSION@"
+
+// Datastar SDK: server-driven web UIs over server-sent events
+libraryDependencies += "dev.zio" %% "zio-http-datastar-sdk" % "@VERSION@"
+
+// HTMX attributes for the template DSL
+libraryDependencies += "dev.zio" %% "zio-http-htmx" % "@VERSION@"
+
+// STOMP frames and codecs for messaging over WebSocket
+libraryDependencies += "dev.zio" %% "zio-http-stomp" % "@VERSION@"
+
+// Prometheus metrics: instruments routes and serves a GET /metrics endpoint
+libraryDependencies += "dev.zio" %% "zio-http-metrics" % "@VERSION@"
+
+// Code generator: Endpoint definitions and data types from OpenAPI specs and Smithy models
+libraryDependencies += "dev.zio" %% "zio-http-gen" % "@VERSION@"
+```
+
+The code generator can run from a small program, as above, or from an sbt `sourceGenerators` task, where it goes in `project/plugins.sbt` instead. The protoc plugin for `.proto` files always runs during compilation, so it goes in `project/plugins.sbt`, next to sbt-protoc and ScalaPB:
+
+```scala
+// protoc plugin: Endpoint definitions from the services of .proto files
+libraryDependencies += "dev.zio" %% "sbt-zio-http-grpc" % "@VERSION@"
+```
+
+The guides [How to Generate Server and Client Code from an OpenAPI Spec](guides/generate-code-from-openapi.md), [How to Generate Endpoints from a Smithy Model](guides/generate-endpoints-from-smithy.md) and [How to Generate Endpoints from Protobuf Files](guides/generate-endpoints-from-protobuf.md) show the full build setup for each.
+
+### Shaded Artifacts
+
+ZIO HTTP depends on Netty. When a project also uses another Netty version through a different library, the two can clash on the classpath. For that case, ZIO HTTP and its testkit are also published as shaded artifacts, which contain their own copy of Netty renamed to the `zio.http.shaded.netty` package. A project uses either the plain or the shaded artifacts, never both:
+
+```scala
+// ZIO HTTP with its own renamed copy of Netty
+libraryDependencies += "dev.zio" %% "zio-http-shaded" % "@VERSION@"
+
+// Testkit for the shaded ZIO HTTP artifact
+libraryDependencies += "dev.zio" %% "zio-http-testkit-shaded" % "@VERSION@" % Test
 ```
 
 ## Using g8 Template

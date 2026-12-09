@@ -663,6 +663,7 @@ lazy val docs = project
     mdocOut                                    := file("website/docs"),
     mdocVariables ++= Map(
       "ZIO_VERSION"        -> ZioVersion,
+      "SCALA3_VERSION"     -> Scala3,
       "ZIO_SCHEMA_VERSION" -> ZioSchemaVersion,
       "ZIO_CONFIG_VERSION" -> ZioConfigVersion,
       "ZIO_JSON_VERSION"   -> ZioJsonVersion,
