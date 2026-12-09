@@ -2,7 +2,7 @@ import sbt.*
 
 object Dependencies {
   val JwtCoreVersion               = "11.0.4"
-  val NettyVersion                 = "4.2.21.Final"
+  val NettyVersion                 = "4.2.22.Final"
   val BouncyCastleVersion          = "1.87"
   val ScalaCompatCollectionVersion = "2.14.0"
   val ZioVersion                   = "2.1.27"
