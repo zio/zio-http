@@ -403,10 +403,25 @@ private[http] final class PooledH2Connection private (
           case Data(`streamId`, data, streamEnd, _)                    =>
             val bytes = data.toArray
             body.append(bytes)
-            writeLock.synchronized {
-              writeFrame(WindowUpdate(0, bytes.length))
-              writeFrame(WindowUpdate(streamId, bytes.length))
-              output.flush()
+            if (streamEnd) {
+              // The body is complete. Return connection-level credit, but do not
+              // let a peer that resets the idle connection immediately after
+              // END_STREAM turn a fully received body into a body failure. No
+              // stream-level credit is needed (the stream is over).
+              try {
+                writeLock.synchronized {
+                  writeFrame(WindowUpdate(0, bytes.length))
+                  output.flush()
+                }
+              } catch {
+                case _: IOException => ()
+              }
+            } else {
+              writeLock.synchronized {
+                writeFrame(WindowUpdate(0, bytes.length))
+                writeFrame(WindowUpdate(streamId, bytes.length))
+                output.flush()
+              }
             }
             if (streamEnd) done = true
             filled = true

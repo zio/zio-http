@@ -18,6 +18,7 @@ package zio.http
 import scala.collection.immutable.Map
 import zio.blocks.context.{Context, IsNominalType}
 import zio.blocks.endpoint.RoutePattern
+import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
 import zio.http.ResultType._
 
@@ -116,7 +117,7 @@ object Middleware {
     realm: String = "Access to the resource",
   )(implicit ev: IsNominalType[S]): Middleware[Any, S] =
     customAuth { request =>
-      request.header(Header.Authorization) match {
+      request.header(Header.Authorization).toOption match {
         case Some(basic: Header.Authorization.Basic) =>
           validate(basic) match {
             case Right(session) => valueAsOutcome(session)
@@ -136,7 +137,7 @@ object Middleware {
     realm: String = "Access to the resource",
   )(implicit ev: IsNominalType[S]): Middleware[Any, S] =
     customAuth { request =>
-      request.header(Header.Authorization) match {
+      request.header(Header.Authorization).toOption match {
         case Some(bearer: Header.Authorization.Bearer) =>
           validate(bearer) match {
             case Right(session) => valueAsOutcome(session)
@@ -363,7 +364,7 @@ object Middleware {
         val (declaredOptions, otherRoutes) =
           routes.routes.toList.partition(_.pattern.method == Method.OPTIONS)
         val wrappedOther                   = wrap(Routes.fromIterable(otherRoutes)) { (req, ctx, vars, scope, next) =>
-          req.header(Header.Origin) match {
+          req.header(Header.Origin).toOption match {
             case Some(origin: Header.Origin) =>
               val originStr = origin.renderedValue
               if (!originAllowed(originStr)) {
@@ -927,7 +928,7 @@ object Middleware {
   private def renderBody(body: zio.http.Body, includeBody: Boolean): String = {
     if (!includeBody) "[body omitted — pass includeBody = true to log]"
     else
-      body.length match {
+      body.length.toOption match {
         case Some(n) if n <= 8192L =>
           val s = body.text
           if (s.length > 2048) s.take(2048) + "...[truncated]" else s
@@ -1012,11 +1013,11 @@ object Middleware {
             ResponseCookie(
               name,
               "",
-              path = path,
-              maxAge = Some(0L),
+              path = Maybe.fromOption(path),
+              maxAge = Maybe.present(0L),
               isSecure = secure,
               isHttpOnly = httpOnly,
-              sameSite = Some(sameSite),
+              sameSite = Maybe.present(sameSite),
             ),
           )
           request.cookies.find(_.name == name) match {
@@ -1039,11 +1040,11 @@ object Middleware {
                       val rotated     = ResponseCookie(
                         name,
                         fresh,
-                        path = path,
-                        maxAge = maxAge,
+                        path = Maybe.fromOption(path),
+                        maxAge = Maybe.fromOption(maxAge),
                         isSecure = secure,
                         isHttpOnly = httpOnly,
-                        sameSite = Some(sameSite),
+                        sameSite = Maybe.present(sameSite),
                       )
                       val result: Any =
                         route.handler.handle(request, context.add[Session](session), vars, scope)
@@ -1121,8 +1122,8 @@ object Middleware {
 
       private def emitFor(request: Request, status: Int, startedAtNanos: Long, routePattern: String): Unit = {
         if (sink eq AccessLogSink.disabled) return
-        val peerAddress = request.headers.rawGet(AccessLog.PeerAddressHeader)
-        val clientIp    = request.headers.rawGet(AccessLog.ClientIpHeader)
+        val peerAddress = request.headers.rawGet(AccessLog.PeerAddressHeader).toOption
+        val clientIp    = request.headers.rawGet(AccessLog.ClientIpHeader).toOption
         AccessLog.emit(
           sink,
           AccessLogRecord(

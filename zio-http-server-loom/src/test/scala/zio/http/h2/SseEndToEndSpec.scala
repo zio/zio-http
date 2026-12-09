@@ -188,8 +188,8 @@ object SseEndToEndSpec extends ZIOSpecDefault {
               val renderOk =
                 request.url.path != Path.root &&
                   request.url.path.encode == "/users/42" &&
-                  request.url.queryParams.getFirst("active") == Some("true") &&
-                  request.headers.rawGet("X-Trace") == Some("abc")
+                  request.url.queryParams.getFirst("active").toOption == Some("true") &&
+                  request.headers.rawGet("X-Trace").toOption == Some("abc")
               val response = pool.send(request)
               val actual   = new String(response.body.toArray, Utf8)
               val expected = "/users/42|true|abc|\"payload\""
