@@ -11,6 +11,8 @@ The available modes are:
 - `Mode.Preprod` (a staging / pre‑production environment)
 - `Mode.Prod` (production, the default if nothing is configured)
 
+ZIO HTTP itself uses the mode in two places. In `Mode.Dev`, error responses include the error message and the stack trace by default, and a 404 response to a request that accepts HTML lists the available routes.
+
 ## Reading the Current Mode
 
 Use any of the following helpers:
@@ -38,14 +40,14 @@ The mode is determined in this precedence order:
 Examples:
 
 ```bash
-# Using a JVM system property
-sbt "run -Dzio.http.mode=preprod"
+# Using a JVM system property (when `run` is forked, set it with `javaOptions` instead)
+sbt -Dzio.http.mode=preprod run
 
 # Using an environment variable (takes effect if the system property is NOT set)
 ZIO_HTTP_MODE=prod sbt run
 ```
 
-Unknown values cause a warning on stderr and the mode falls back to `prod`.
+Mode names are matched ignoring case. Unknown values, including an empty string, cause a warning on stderr and the mode falls back to `prod`.
 
 ## Typical Use Cases
 
@@ -56,7 +58,7 @@ import zio._
 import zio.http._
 
 val extraRoutes: Routes[Any, Nothing] =
-  if (Mode.isDev) Routes.empty  // In real code: SwaggerUI.routes("docs", OpenAPIGen.empty)
+  if (Mode.isDev) Routes.empty  // In real code: SwaggerUI.routes("docs", OpenAPI.empty)
   else Routes.empty
 
 val baseRoutes: Routes[Any, Nothing] = Routes(
@@ -80,13 +82,13 @@ val serverConfig =
 
 ## Testing Modes
 
-Inside tests you generally want to *temporarily* switch the mode to verify conditional behavior. The testkit provides aspects in `zio.http.HttpTestAspect`:
+Inside tests you generally want to *temporarily* switch the mode to verify conditional behavior. The `zio-http-testkit` module provides aspects in `zio.http.HttpTestAspect` (see [HttpTestAspect](../reference/zio-http-testkit/http-test-aspect.md)):
 
 - `HttpTestAspect.devMode`
 - `HttpTestAspect.preprodMode`
 - `HttpTestAspect.prodMode`
 
-Each aspect sets the mode for the duration of the test, restoring the previous mode afterward. This allows you to write tests that depend on specific modes without affecting other tests.
+Each aspect sets the `zio.http.mode` system property for the duration of the test and sets it back to the previous mode afterward. If the property was not set before the test, it stays set to the previous mode's name (for example `Prod`). This allows you to write tests that depend on specific modes without affecting other tests.
 
 Example:
 
