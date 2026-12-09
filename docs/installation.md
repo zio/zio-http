@@ -15,7 +15,7 @@ Before we dive in, we should make sure that we have the following on our compute
 
 The `zio-http-knowledge` skill teaches your coding agent to fetch live documentation from ziohttp.com before answering any ZIO HTTP question — so you always get accurate, up-to-date answers, not guesses from stale training data.
 
-**To install the skill:**
+To install the skill, we run:
 
 ```bash
 npx skills add zio/zio-skills --skill zio-http-knowledge
@@ -70,7 +70,7 @@ libraryDependencies += "dev.zio" %% "zio-http-metrics" % "@VERSION@"
 libraryDependencies += "dev.zio" %% "zio-http-gen" % "@VERSION@"
 ```
 
-The code generator can run from a small program, as above, or from an sbt `sourceGenerators` task, where it goes in `project/plugins.sbt` instead. The protoc plugin for `.proto` files always runs during compilation, so it goes in `project/plugins.sbt`, next to sbt-protoc and ScalaPB:
+The code generator can run from a small program, as above, or from an sbt `sourceGenerators` task, where it goes in `project/plugins.sbt` instead. The protoc plugin for Protobuf files always runs during compilation, so it goes in `project/plugins.sbt`, next to sbt-protoc and ScalaPB:
 
 ```scala
 // protoc plugin: Endpoint definitions from the services of .proto files
