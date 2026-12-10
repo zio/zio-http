@@ -76,6 +76,20 @@ final class H1Decoder(
   private var poisonedFlag: Boolean = false
   private var compactionCount: Long = 0L
 
+  /**
+   * Opt-in request-transition ring. Shared allocation-free instance unless
+   * `-Dzio.http.fsm.trace=true`; see [[H1Trace]].
+   */
+  private var traceRef: H1Trace = H1Trace.forConnection()
+
+  private[h1] def this(limits: H1Limits, onHead: H1Head => BodyPolicy, trace: H1Trace) = {
+    this(limits, onHead)
+    this.traceRef = trace
+  }
+
+  /** Transition ring of the request path (empty when tracing is disabled). */
+  private[h1] def trace: H1Trace = traceRef
+
   // ---------------------------------------------------- resumable request scan
 
   /** Which part of the message starting at `start` is being accumulated. */
@@ -165,11 +179,15 @@ final class H1Decoder(
       }
     }
     failure match {
-      case Some(error) => poison(error)
+      case Some(error) =>
+        trace.record(reqState.id, H1Trace.Event.Error, lineStart)
+        poison(error)
       case None        =>
         compactRequestBuffer()
-        if (end - start > limits.maxUndecodedBytes) poison(H1Error.RetentionOverflow())
-        else Right(messages.toList)
+        if (end - start > limits.maxUndecodedBytes) {
+          trace.record(reqState.id, H1Trace.Event.Error, lineStart)
+          poison(H1Error.RetentionOverflow())
+        } else Right(messages.toList)
     }
   }
 
@@ -213,6 +231,7 @@ final class H1Decoder(
             lineStart = next
             scanFrom = next
             reqState = H1Decoder.Headers
+            trace.record(H1Trace.State.Headers, H1Trace.Event.ReqLine, next)
             Right(true)
         }
     }
@@ -228,6 +247,7 @@ final class H1Decoder(
           lineStart = next
           scanFrom = next
           reqState = H1Decoder.AfterHeaders
+          trace.record(H1Trace.State.AfterHeaders, H1Trace.Event.Headers, next)
           Right(true)
         } else
           parseHeaderFieldRange(contentStart, contentEnd) match {
@@ -286,10 +306,12 @@ final class H1Decoder(
                   bodyLength = length
                   bodyStart = lineStart
                   reqState = H1Decoder.BodyFixed
+                  trace.record(H1Trace.State.BodyFixed, H1Trace.Event.Body, lineStart)
                   Right(true)
                 case H1BodyFraming.Chunked       =>
                   bodyBuffer.clear()
                   reqState = H1Decoder.ChunkSize
+                  trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Body, lineStart)
                   Right(true)
               }
           }
@@ -334,6 +356,7 @@ final class H1Decoder(
                     lineStart = next
                     scanFrom = next
                     reqState = H1Decoder.ChunkTrailer
+                    trace.record(H1Trace.State.ChunkTrailer, H1Trace.Event.Chunk, next)
                     Right(true)
                   } else {
                     chunkRemaining = size
@@ -341,6 +364,7 @@ final class H1Decoder(
                     lineStart = next
                     scanFrom = next
                     reqState = H1Decoder.ChunkData
+                    trace.record(H1Trace.State.ChunkData, H1Trace.Event.Chunk, next)
                     Right(true)
                   }
               }
@@ -375,6 +399,7 @@ final class H1Decoder(
             lineStart = dataEnd + 2
             scanFrom = dataEnd + 2
             reqState = H1Decoder.ChunkSize
+            trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Chunk, dataEnd + 2)
             Right(true)
           }
         }
@@ -463,6 +488,7 @@ final class H1Decoder(
     messages += H1Request(method, target, currentHeaders, body, framing, trailers)
     start = next
     resetMessage()
+    trace.record(H1Trace.State.ReqLine, H1Trace.Event.Emit, next)
   }
 
   /**
@@ -1053,14 +1079,30 @@ final class H1Decoder(
 }
 
 private[h1] object H1Decoder {
-  sealed trait RequestState
-  case object ReqLine      extends RequestState
-  case object Headers      extends RequestState
-  case object AfterHeaders extends RequestState
-  case object BodyFixed    extends RequestState
-  case object ChunkSize    extends RequestState
-  case object ChunkData    extends RequestState
-  case object ChunkTrailer extends RequestState
+  sealed trait RequestState {
+    def id: Int
+  }
+  case object ReqLine      extends RequestState {
+    val id: Int = H1Trace.State.ReqLine
+  }
+  case object Headers      extends RequestState {
+    val id: Int = H1Trace.State.Headers
+  }
+  case object AfterHeaders extends RequestState {
+    val id: Int = H1Trace.State.AfterHeaders
+  }
+  case object BodyFixed    extends RequestState {
+    val id: Int = H1Trace.State.BodyFixed
+  }
+  case object ChunkSize    extends RequestState {
+    val id: Int = H1Trace.State.ChunkSize
+  }
+  case object ChunkData    extends RequestState {
+    val id: Int = H1Trace.State.ChunkData
+  }
+  case object ChunkTrailer extends RequestState {
+    val id: Int = H1Trace.State.ChunkTrailer
+  }
 
   sealed trait LineResult
   case object LineBlocked                                                   extends LineResult
