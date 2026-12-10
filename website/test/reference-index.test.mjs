@@ -259,21 +259,30 @@ test('an area follows the sidebar: its pages, groups and count', () => {
 });
 
 // docs/reference/index.md repeats the areas as a plain Markdown list, for readers of the page source (llms.txt, the
-// Markdown copy of the page). It must name every area in sidebar order, with its line from AREAS and a link to its page.
+// Markdown copy of the page). It must name every area in sidebar order with its line from AREAS. An area with a page of
+// its own links to it; an area whose category has only a generated index (which mdoc cannot check and the Markdown copy
+// does not have) is plain text, followed by links to the pages directly under it.
 test('the plain list in docs/reference/index.md matches the areas', () => {
   const page = readFileSync(
     new URL('../../docs/reference/index.md', import.meta.url),
     'utf8',
   );
-  const listed = [...page.matchAll(/^- \[([^\]]+)\]\(([^)]+)\): (.+)$/gm)].map(
-    ([, name, link, text]) => ({ name, link, text }),
+  const mdLink = ({ label, href }) =>
+    `[${label}](${href.replace(/^\/reference\//, '')}.md)`;
+  const actual = page.split('\n').filter((line) => line.startsWith('- '));
+  const expected = buildAreas(reference).map((area) =>
+    area.href
+      ? `- ${mdLink({ label: area.name, href: area.href })}: ${area.text}`
+      : `- ${area.name}: ${area.text} Pages: ${area.groups
+          .flatMap((group) =>
+            group.title === null
+              ? group.pages
+              : group.href
+                ? [{ label: group.title, href: group.href }]
+                : [],
+          )
+          .map(mdLink)
+          .join(', ')}.`,
   );
-  const expected = buildAreas(reference).map((area) => ({
-    name: area.name,
-    link: area.href
-      ? `${area.href.replace(/^\/reference\//, '')}.md`
-      : `../category/${slug(area.key)}`,
-    text: area.text,
-  }));
-  assert.deepEqual(listed, expected);
+  assert.deepEqual(actual, expected);
 });
