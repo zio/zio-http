@@ -21,25 +21,19 @@ import scala.collection.mutable.ListBuffer
 
 import zio.blocks.chunk.Chunk
 
-private[h1] final case class H1CompletedResponse(message: H1Response, next: Int)
-private[h1] final case class H1Line(content: String, next: Int)
-private[h1] final case class H1ParsedHeaders(headers: H1Headers, next: Int)
-private[h1] final case class H1ChunkedBody(body: Chunk[Byte], trailers: H1Headers, next: Int)
-private[h1] final case class H1ParsedTrailers(headers: H1Headers, next: Int)
-
 /**
- * HTTP/1.1 decoder with a resumable, linear-time request parser.
+ * HTTP/1.1 decoder with resumable, linear-time request and response parsers.
  *
- * The request scan persists its state across [[feed]] calls: `scanFrom` is the
- * first buffer index not yet proven LF-free, and a per-message state machine
- * (request line, header section, fixed body, chunk framing, trailer section)
- * remembers what has already been parsed. Each buffered byte is therefore
- * examined O(1) times no matter how the socket delivers it, and every line
- * bound is enforced during the scan - an unterminated line past its bound is
- * rejected before any CRLF arrives.
+ * Both scans persist their state across feeds: a cursor is the first buffer
+ * index not yet proven LF-free, and a per-message state machine (start/status
+ * line, header section, fixed body, chunk framing, trailer section) remembers
+ * what has already been parsed. Each buffered byte is therefore examined O(1)
+ * times no matter how the socket delivers it, and every line bound is enforced
+ * during the scan - an unterminated line past its bound is rejected before any
+ * CRLF arrives.
  *
- * Response decoding ([[feedResponse]]) keeps the restart-per-feed shape. The
- * two paths share only the byte buffer, the poison flag, and compaction; both
+ * The two paths share the byte buffer, the poison flag, the monotonic scan
+ * counter, and compaction, but keep separate cursors and state machines. Both
  * maintain the invariant that `start` is 0 on every feed entry, so [[poisoned]]
  * and [[bufferedBytes]] stay coherent for either path. A single instance must
  * not be interleaved between the two paths.
@@ -101,7 +95,7 @@ final class H1Decoder(
   /** First buffer index not yet proven LF-free; the LF scan resumes here. */
   private var scanFrom: Int = 0
 
-  /** Monotonic count of buffer bytes examined by the request scanner. */
+  /** Monotonic count of buffer bytes examined by the active scanner. */
   private var scannedBytesCount: Long = 0L
 
   /** Per-message accumulators, cleared by [[resetMessage]] after every emit. */
@@ -128,12 +122,47 @@ final class H1Decoder(
    */
   private var discardBody: Boolean = false
 
+  // --------------------------------------------------- resumable response scan
+
+  /** Which part of the response starting at `start` is being accumulated. */
+  private var respState: H1Decoder.ResponseState = H1Decoder.RespStatusLine
+
+  /** Start of the response line currently being scanned. */
+  private var respLineStart: Int = 0
+
+  /** First buffer index of the response line not yet proven LF-free. */
+  private var respScanFrom: Int = 0
+
+  /** Status line and header section of the response being parsed. */
+  private var respStatus: Int                    = 0
+  private var respReason: String                 = null
+  private val respHeaderBlockBuilder             = new H1HeaderBlock.Builder
+  private var respHeadersStart: Int              = 0
+  private var respHeaderCount: Int               = 0
+  private var respHeaderSectionBytes: Int        = 0
+  private var respHeaders: H1Headers             = H1Headers.Empty
+  private var respFraming: H1BodyFraming         = H1BodyFraming.Empty
+  private var respBodyLength: Long               = 0L
+  private var respBodyStart: Int                 = 0
+  private var respBodySeenBytes: Long            = 0L
+  private var respChunkRemaining: Long           = 0L
+  private var respDataStart: Int                 = 0
+  private val respBodyBuffer                     = ArrayBuffer.empty[Byte]
+  private val respTrailerFields                  = ListBuffer.empty[H1Header]
+  private var respTrailerCount: Int              = 0
+  private var respTrailerSectionBytes: Int       = 0
+  private var respAnnouncedTrailers: Set[String] = Set.empty[String]
+
   def poisoned: Boolean   = poisonedFlag
   def bufferedBytes: Int  = end - start
   def bufferCapacity: Int = buffer.length
   def compactions: Long   = compactionCount
 
-  /** Monotonic count of buffer bytes examined by the request scanner. */
+  /**
+   * Monotonic count of buffer bytes examined by the active scanner. A decoder
+   * instance is driven on one path only, so this is the request or the response
+   * scan count depending on which entry point is used.
+   */
   private[h1] def scannedBytes: Long = scannedBytesCount
 
   def feed(bytes: Chunk[Byte]): Either[H1Error, List[H1Request]] = {
@@ -192,34 +221,54 @@ final class H1Decoder(
   }
 
   def feedResponse(bytes: Chunk[Byte], requestMethod: String): Either[H1Error, List[H1Response]] = {
-    if (poisonedFlag) return Left(H1Error.DecoderPoisoned())
-    append(bytes)
-    val messages = List.newBuilder[H1Response]
-    var pos      = start
+    if (poisonedFlag) Left(H1Error.DecoderPoisoned())
+    else {
+      append(bytes)
+      drainResponses(requestMethod)
+    }
+  }
+
+  private def drainResponses(requestMethod: String): Either[H1Error, List[H1Response]] = {
+    val messages = ListBuffer.empty[H1Response]
     var failure  = Option.empty[H1Error]
-    var blocked  = false
-    while (failure.isEmpty && !blocked) {
-      parseResponse(pos, requestMethod) match {
-        case Left(error)            => failure = Some(error)
-        case Right(None)            => blocked = true
-        case Right(Some(completed)) =>
-          messages += completed.message
-          pos = completed.next
+    var running  = true
+    while (running && failure.isEmpty) {
+      val step: Either[H1Error, Boolean] = respState match {
+        case H1Decoder.RespStatusLine   => stepRespStatusLine()
+        case H1Decoder.RespHeaders      => stepRespHeaders()
+        case H1Decoder.RespAfterHeaders => stepRespAfterHeaders(requestMethod, messages)
+        case H1Decoder.RespBodyFixed    => stepRespBodyFixed(messages)
+        case H1Decoder.RespChunkSize    => stepRespChunkSize()
+        case H1Decoder.RespChunkData    => stepRespChunkData()
+        case H1Decoder.RespTrailers     => stepRespTrailers(messages)
+      }
+      step match {
+        case Left(error)  => failure = Some(error)
+        case Right(true)  => ()
+        case Right(false) => running = false
       }
     }
-    if (failure.isDefined) poison(failure.get)
-    else {
-      compact(pos)
-      if (end - start > limits.maxUndecodedBytes) poison(H1Error.RetentionOverflow())
-      else Right(messages.result())
+    failure match {
+      case Some(error) => poison(error)
+      case None        =>
+        compactResponseBuffer()
+        if (end - start > limits.maxUndecodedBytes) poison(H1Error.RetentionOverflow())
+        else Right(messages.toList)
     }
   }
 
   // ------------------------------------------------------------------- states
 
   private def stepReqLine(): Either[H1Error, Boolean] =
-    scanLine(limits.maxRequestLineLength, H1Error.LineTooLong("request line exceeds the bound")) match {
-      case H1Decoder.LineBlocked                               => Right(false)
+    scanLine(
+      scanFrom,
+      lineStart,
+      limits.maxRequestLineLength,
+      H1Error.LineTooLong("request line exceeds the bound"),
+    ) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        scanFrom = resume
+        Right(false)
       case H1Decoder.LineFailed(error)                         => Left(error)
       case H1Decoder.LineFound(contentStart, contentEnd, next) =>
         parseRequestLine(latin1(contentStart, contentEnd)) match {
@@ -238,8 +287,10 @@ final class H1Decoder(
 
   private def stepHeaders(): Either[H1Error, Boolean] = {
     val bound = limits.maxHeaderSectionBytes - headerSectionBytes - 2
-    scanLine(bound, H1Error.HeaderSectionTooLarge("header section exceeds the bound")) match {
-      case H1Decoder.LineBlocked                               => Right(false)
+    scanLine(scanFrom, lineStart, bound, H1Error.HeaderSectionTooLarge("header section exceeds the bound")) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        scanFrom = resume
+        Right(false)
       case H1Decoder.LineFailed(error)                         => Left(error)
       case H1Decoder.LineFound(contentStart, contentEnd, next) =>
         if (contentStart == contentEnd) {
@@ -337,8 +388,15 @@ final class H1Decoder(
   }
 
   private def stepChunkSize(): Either[H1Error, Boolean] =
-    scanLine(limits.maxChunkLineLength, H1Error.LineTooLong("chunk-size line exceeds the bound")) match {
-      case H1Decoder.LineBlocked                               => Right(false)
+    scanLine(
+      scanFrom,
+      lineStart,
+      limits.maxChunkLineLength,
+      H1Error.LineTooLong("chunk-size line exceeds the bound"),
+    ) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        scanFrom = resume
+        Right(false)
       case H1Decoder.LineFailed(error)                         => Left(error)
       case H1Decoder.LineFound(contentStart, contentEnd, next) =>
         if (contentStart == contentEnd) Left(H1Error.InvalidMessage("empty chunk-size line"))
@@ -409,8 +467,10 @@ final class H1Decoder(
 
   private def stepChunkTrailer(messages: ListBuffer[H1Request]): Either[H1Error, Boolean] = {
     val bound = limits.maxTrailerSectionBytes - trailerSectionBytes - 2
-    scanLine(bound, H1Error.TrailerSectionTooLarge("trailer section exceeds the bound")) match {
-      case H1Decoder.LineBlocked                               => Right(false)
+    scanLine(scanFrom, lineStart, bound, H1Error.TrailerSectionTooLarge("trailer section exceeds the bound")) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        scanFrom = resume
+        Right(false)
       case H1Decoder.LineFailed(error)                         => Left(error)
       case H1Decoder.LineFound(contentStart, contentEnd, next) =>
         if (contentStart == contentEnd) {
@@ -443,20 +503,261 @@ final class H1Decoder(
     }
   }
 
+  // ---------------------------------------------------------- response states
+
+  private def stepRespStatusLine(): Either[H1Error, Boolean] =
+    scanLine(
+      respScanFrom,
+      respLineStart,
+      limits.maxStatusLineLength,
+      H1Error.LineTooLong("status line exceeds the bound"),
+    ) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        respScanFrom = resume
+        Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        parseStatusLine(latin1(contentStart, contentEnd)) match {
+          case Left(error)             => Left(error)
+          case Right((status, reason)) =>
+            respStatus = status
+            respReason = reason
+            respHeadersStart = next
+            respLineStart = next
+            respScanFrom = next
+            respState = H1Decoder.RespHeaders
+            Right(true)
+        }
+    }
+
+  private def stepRespHeaders(): Either[H1Error, Boolean] = {
+    val bound = limits.maxHeaderSectionBytes - respHeaderSectionBytes - 2
+    scanLine(
+      respScanFrom,
+      respLineStart,
+      bound,
+      H1Error.HeaderSectionTooLarge("header section exceeds the bound"),
+    ) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        respScanFrom = resume
+        Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) {
+          respHeaders = H1Headers.fromBlock(respHeaderBlockBuilder.result(buffer, respHeadersStart, contentStart))
+          respLineStart = next
+          respScanFrom = next
+          respState = H1Decoder.RespAfterHeaders
+          Right(true)
+        } else
+          parseHeaderFieldRange(contentStart, contentEnd) match {
+            case Left(error)                                               => Left(error)
+            case Right((nameOffset, nameLength, valueOffset, valueLength)) =>
+              respHeaderSectionBytes += (contentEnd - contentStart) + 2
+              respHeaderCount += 1
+              if (nameLength > limits.maxHeaderNameLength)
+                Left(
+                  H1Error.HeaderNameTooLong(
+                    "header name exceeds the bound: '" + latin1(nameOffset, nameOffset + nameLength) + "'",
+                  ),
+                )
+              else if (valueLength > limits.maxHeaderValueLength)
+                Left(H1Error.HeaderValueTooLong("header value exceeds the bound"))
+              else if (respHeaderSectionBytes > limits.maxHeaderSectionBytes)
+                Left(H1Error.HeaderSectionTooLarge("header section exceeds the bound"))
+              else if (respHeaderCount > limits.maxHeaderCount)
+                Left(H1Error.TooManyHeaders("too many header fields"))
+              else {
+                respHeaderBlockBuilder.add(nameOffset, nameLength, valueOffset, valueLength)
+                respLineStart = next
+                respScanFrom = next
+                Right(true)
+              }
+          }
+    }
+  }
+
+  private def stepRespAfterHeaders(
+    requestMethod: String,
+    messages: ListBuffer[H1Response],
+  ): Either[H1Error, Boolean] = {
+    val headersEnd = respLineStart
+    if (isNoBody(respStatus, requestMethod)) {
+      if (respHeaders.contains("Transfer-Encoding"))
+        Left(H1Error.AmbiguousFraming("Transfer-Encoding is forbidden on a bodyless response"))
+      else {
+        respFraming = H1BodyFraming.Empty
+        emitResponse(messages, headersEnd, emptyChunk, H1Headers.Empty)
+        Right(true)
+      }
+    } else
+      H1Framing.resolve(
+        respHeaders,
+        limits,
+        isResponse = true,
+        statusCode = respStatus,
+        requestMethod = requestMethod,
+      ) match {
+        case Left(error)    => Left(error)
+        case Right(framing) =>
+          respFraming = framing
+          framing match {
+            case H1BodyFraming.Empty         =>
+              emitResponse(messages, headersEnd, emptyChunk, H1Headers.Empty)
+              Right(true)
+            case H1BodyFraming.Fixed(length) =>
+              respBodyLength = length
+              respBodyStart = headersEnd
+              respState = H1Decoder.RespBodyFixed
+              Right(true)
+            case H1BodyFraming.Chunked       =>
+              respBodyBuffer.clear()
+              respBodySeenBytes = 0L
+              respAnnouncedTrailers = announcedTrailerNames(respHeaders)
+              respState = H1Decoder.RespChunkSize
+              Right(true)
+          }
+      }
+  }
+
+  private def stepRespBodyFixed(messages: ListBuffer[H1Response]): Either[H1Error, Boolean] = {
+    val available = (end - respBodyStart).toLong
+    if (available < respBodyLength) Right(false)
+    else {
+      val length = respBodyLength.toInt
+      val body   = copyChunk(respBodyStart, length)
+      scannedBytesCount += respBodyLength
+      emitResponse(messages, respBodyStart + length, body, H1Headers.Empty)
+      Right(true)
+    }
+  }
+
+  private def stepRespChunkSize(): Either[H1Error, Boolean] =
+    scanLine(
+      respScanFrom,
+      respLineStart,
+      limits.maxChunkLineLength,
+      H1Error.LineTooLong("chunk-size line exceeds the bound"),
+    ) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        respScanFrom = resume
+        Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) Left(H1Error.InvalidMessage("empty chunk-size line"))
+        else if (contentEnd - contentStart > limits.maxChunkLineLength)
+          Left(H1Error.LineTooLong("chunk-size line exceeds the bound"))
+        else
+          H1Validation.parseChunkSize(latin1(contentStart, contentEnd)) match {
+            case Left(error) => Left(error)
+            case Right(size) =>
+              if (size > limits.maxUndecodedBytes.toLong)
+                Left(H1Error.BodyTooLarge("chunk size exceeds the retention bound"))
+              else if (respBodySeenBytes + size > limits.maxUndecodedBytes.toLong)
+                Left(H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
+              else if (size == 0L) {
+                respLineStart = next
+                respScanFrom = next
+                respState = H1Decoder.RespTrailers
+                Right(true)
+              } else {
+                respChunkRemaining = size
+                respDataStart = next
+                respLineStart = next
+                respScanFrom = next
+                respState = H1Decoder.RespChunkData
+                Right(true)
+              }
+          }
+    }
+
+  private def stepRespChunkData(): Either[H1Error, Boolean] = {
+    val needed = respChunkRemaining + 2L
+    if ((end - respDataStart).toLong < needed) Right(false)
+    else {
+      val dataEnd = respDataStart + respChunkRemaining.toInt
+      if (buffer(dataEnd) != CR || buffer(dataEnd + 1) != LF)
+        Left(H1Error.InvalidMessage("chunk data terminator must be CRLF"))
+      else {
+        var i = respDataStart
+        while (i < dataEnd) {
+          respBodyBuffer += buffer(i)
+          i += 1
+        }
+        respBodySeenBytes += respChunkRemaining
+        scannedBytesCount += respChunkRemaining + 2L
+        respLineStart = dataEnd + 2
+        respScanFrom = dataEnd + 2
+        respState = H1Decoder.RespChunkSize
+        Right(true)
+      }
+    }
+  }
+
+  private def stepRespTrailers(messages: ListBuffer[H1Response]): Either[H1Error, Boolean] = {
+    val bound = limits.maxTrailerSectionBytes - respTrailerSectionBytes - 2
+    scanLine(
+      respScanFrom,
+      respLineStart,
+      bound,
+      H1Error.TrailerSectionTooLarge("trailer section exceeds the bound"),
+    ) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        respScanFrom = resume
+        Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) {
+          val parsed      = respTrailerFields.toList
+          val unannounced = parsed.find(header => !respAnnouncedTrailers.contains(header.name.toLowerCase))
+          unannounced match {
+            case Some(header) => Left(H1Error.AmbiguousFraming("unannounced trailer field: '" + header.name + "'"))
+            case None         =>
+              emitResponse(messages, next, Chunk.fromArray(respBodyBuffer.toArray), H1Headers(parsed))
+              Right(true)
+          }
+        } else
+          parseHeaderField(latin1(contentStart, contentEnd)) match {
+            case Left(error)  => Left(error)
+            case Right(field) =>
+              respTrailerSectionBytes += (contentEnd - contentStart) + 2
+              respTrailerCount += 1
+              if (field.name.equalsIgnoreCase("Content-Length") || field.name.equalsIgnoreCase("Transfer-Encoding"))
+                Left(H1Error.AmbiguousFraming("framing header inside trailers: '" + field.name + "'"))
+              else if (field.name.length > limits.maxHeaderNameLength)
+                Left(H1Error.HeaderNameTooLong("trailer name exceeds the bound: '" + field.name + "'"))
+              else if (field.value.length > limits.maxHeaderValueLength)
+                Left(H1Error.HeaderValueTooLong("trailer value exceeds the bound"))
+              else if (respTrailerSectionBytes > limits.maxTrailerSectionBytes)
+                Left(H1Error.TrailerSectionTooLarge("trailer section exceeds the bound"))
+              else if (respTrailerCount > limits.maxTrailerCount)
+                Left(H1Error.TooManyTrailers("too many trailer fields"))
+              else {
+                respTrailerFields += field
+                respLineStart = next
+                respScanFrom = next
+                Right(true)
+              }
+          }
+    }
+  }
+
   // ------------------------------------------------------------------ helpers
 
   /**
-   * Resumes the LF scan at `scanFrom` for the line starting at `lineStart`.
+   * Single-pass LF scan of the line starting at `lineFrom`, resuming at `from`.
    *
-   * The scan is single-pass: a CR is resolved by peeking the next byte (a CR at
-   * the buffer edge blocks and resumes on the CR itself), so every buffered
-   * byte is examined O(1) times across feeds. `bound` is the maximum content
-   * length this line may have; a regular byte that proves the line would exceed
-   * it fails immediately with `boundError`, before any LF arrives. An empty
-   * line never trips the bound, as it has no content bytes.
+   * `from` is the first index not yet proven LF-free; `lineFrom` is where the
+   * line's content begins. The scan is single-pass: a CR is resolved by peeking
+   * the next byte (a CR at the buffer edge blocks and resumes on the CR
+   * itself), so every buffered byte is examined O(1) times across feeds.
+   * `bound` is the maximum content length this line may have; a regular byte
+   * that proves the line would exceed it fails immediately with `boundError`,
+   * before any LF arrives. An empty line never trips the bound, as it has no
+   * content bytes.
    */
-  private def scanLine(bound: Int, boundError: H1Error): H1Decoder.LineResult = {
-    var i = scanFrom
+  private def scanLine(from: Int, lineFrom: Int, bound: Int, boundError: H1Error): H1Decoder.LineResult = {
+    var i = from
     while (i < end) {
       scannedBytesCount += 1L
       val b = buffer(i)
@@ -465,23 +766,20 @@ final class H1Decoder(
         // reached by the scan is bare or not CR-terminated.
         return H1Decoder.LineFailed(H1Error.InvalidMessage("line must end with CRLF"))
       if (b == CR) {
-        if (i + 1 == end) {
-          scanFrom = i
-          return H1Decoder.LineBlocked
-        }
+        if (i + 1 == end)
+          return H1Decoder.LineBlocked(i)
         if (buffer(i + 1) != LF)
           return H1Decoder.LineFailed(H1Error.InvalidMessage("lone CR inside a line"))
         scannedBytesCount += 1L
-        val contentLength = i - lineStart
+        val contentLength = i - lineFrom
         scannedBytesCount += contentLength.toLong
-        return H1Decoder.LineFound(lineStart, i, i + 2)
+        return H1Decoder.LineFound(lineFrom, i, i + 2)
       }
-      if (i + 1 - lineStart > bound)
+      if (i + 1 - lineFrom > bound)
         return H1Decoder.LineFailed(boundError)
       i += 1
     }
-    scanFrom = end
-    H1Decoder.LineBlocked
+    H1Decoder.LineBlocked(end)
   }
 
   private def emitRequest(messages: ListBuffer[H1Request], next: Int, body: Chunk[Byte], trailers: H1Headers): Unit = {
@@ -518,6 +816,46 @@ final class H1Decoder(
     trailerSectionBytes = 0
   }
 
+  private def emitResponse(
+    messages: ListBuffer[H1Response],
+    next: Int,
+    body: Chunk[Byte],
+    trailers: H1Headers,
+  ): Unit = {
+    messages += H1Response(respStatus, respReason, respHeaders, body, respFraming, trailers)
+    start = next
+    resetResponse()
+  }
+
+  /**
+   * Drops every per-response accumulator and points the scan at the next status
+   * line. Mirrors [[resetMessage]]; the consumed prefix is compacted once per
+   * feed after the parse loop.
+   */
+  private def resetResponse(): Unit = {
+    respState = H1Decoder.RespStatusLine
+    respLineStart = start
+    respScanFrom = start
+    respStatus = 0
+    respReason = null
+    respHeaderBlockBuilder.reset()
+    respHeadersStart = 0
+    respHeaderCount = 0
+    respHeaderSectionBytes = 0
+    respHeaders = H1Headers.Empty
+    respFraming = H1BodyFraming.Empty
+    respBodyLength = 0L
+    respBodyStart = 0
+    respBodySeenBytes = 0L
+    respChunkRemaining = 0L
+    respDataStart = 0
+    respBodyBuffer.clear()
+    respTrailerFields.clear()
+    respTrailerCount = 0
+    respTrailerSectionBytes = 0
+    respAnnouncedTrailers = Set.empty[String]
+  }
+
   private def poison(error: H1Error): Either[H1Error, Nothing] = {
     // Tell the sink the message is dead before the decoder drops every
     // per-message accumulator: the framing policy can then record its terminal
@@ -527,17 +865,9 @@ final class H1Decoder(
     start = 0
     end = 0
     resetMessage()
+    resetResponse()
     Left(error)
   }
-
-  private def compact(pos: Int): Unit =
-    if (pos > start) {
-      val remaining = end - pos
-      if (remaining > 0) System.arraycopy(buffer, pos, buffer, 0, remaining)
-      start = 0
-      end = remaining
-      compactionCount += 1L
-    }
 
   /**
    * Compacts the consumed prefix once per feed and shifts the persisted scan
@@ -554,6 +884,22 @@ final class H1Decoder(
       dataStart -= start
       headersStart -= start
       headerBlockBuilder.rebase(start)
+      start = 0
+      compactionCount += 1L
+    }
+
+  /** Compaction for the response path: identical shift discipline. */
+  private def compactResponseBuffer(): Unit =
+    if (start > 0) {
+      val remaining = end - start
+      if (remaining > 0) System.arraycopy(buffer, start, buffer, 0, remaining)
+      end = remaining
+      respLineStart -= start
+      respScanFrom -= start
+      respBodyStart -= start
+      respDataStart -= start
+      respHeadersStart -= start
+      respHeaderBlockBuilder.rebase(start)
       start = 0
       compactionCount += 1L
     }
@@ -708,29 +1054,6 @@ final class H1Decoder(
     names.result()
   }
 
-  private def readLine(pos: Int): Either[H1Error, Option[H1Line]] = {
-    val lf = indexOfLF(pos)
-    if (lf < 0) Right(None)
-    else if (lf == pos || buffer(lf - 1) != CR) Left(H1Error.InvalidMessage("line must end with CRLF"))
-    else {
-      var i = pos
-      while (i < lf - 1) {
-        if (buffer(i) == CR) return Left(H1Error.InvalidMessage("lone CR inside a line"))
-        i += 1
-      }
-      Right(Some(H1Line(latin1(pos, lf - 1), lf + 1)))
-    }
-  }
-
-  private def indexOfLF(from: Int): Int = {
-    var i = from
-    while (i < end) {
-      if (buffer(i) == LF) return i
-      i += 1
-    }
-    -1
-  }
-
   private def latin1(from: Int, until: Int): String = {
     val chars = new Array[Char](until - from)
     var i     = 0
@@ -780,47 +1103,6 @@ final class H1Decoder(
       i += 1
     }
     true
-  }
-
-  private def parseHeaders(pos: Int): Either[H1Error, Option[H1ParsedHeaders]] = {
-    val fields       = List.newBuilder[H1Header]
-    var cursor       = pos
-    var sectionBytes = 0
-    var count        = 0
-    var done         = false
-    var failure      = Option.empty[H1Error]
-    while (!done && failure.isEmpty) {
-      readLine(cursor) match {
-        case Left(error)       => failure = Some(error)
-        case Right(None)       => return Right(None)
-        case Right(Some(line)) =>
-          if (line.content.isEmpty) {
-            done = true
-            cursor = line.next
-          } else {
-            parseHeaderField(line.content) match {
-              case Left(error)  => failure = Some(error)
-              case Right(field) =>
-                sectionBytes += (line.content.length + 2)
-                count += 1
-                if (field.name.length > limits.maxHeaderNameLength)
-                  failure = Some(H1Error.HeaderNameTooLong("header name exceeds the bound: '" + field.name + "'"))
-                else if (field.value.length > limits.maxHeaderValueLength)
-                  failure = Some(H1Error.HeaderValueTooLong("header value exceeds the bound"))
-                else if (sectionBytes > limits.maxHeaderSectionBytes)
-                  failure = Some(H1Error.HeaderSectionTooLarge("header section exceeds the bound"))
-                else if (count > limits.maxHeaderCount)
-                  failure = Some(H1Error.TooManyHeaders("too many header fields"))
-                else {
-                  fields += field
-                  cursor = line.next
-                }
-            }
-          }
-      }
-    }
-    if (failure.isDefined) Left(failure.get)
-    else Right(Some(H1ParsedHeaders(H1Headers(fields.result()), cursor)))
   }
 
   /**
@@ -877,194 +1159,6 @@ final class H1Decoder(
     else Right(H1Header(name, value))
   }
 
-  private def parseChunkedBody(pos: Int, announcedTrailers: Set[String]): Either[H1Error, Option[H1ChunkedBody]] = {
-    val body    = new ArrayBuffer[Byte]()
-    var cursor  = pos
-    var failure = Option.empty[H1Error]
-    var result  = Option.empty[H1ChunkedBody]
-    while (failure.isEmpty && result.isEmpty) {
-      readLine(cursor) match {
-        case Left(error)       => failure = Some(error)
-        case Right(None)       => return Right(None)
-        case Right(Some(line)) =>
-          if (line.content.isEmpty) failure = Some(H1Error.InvalidMessage("empty chunk-size line"))
-          else if (line.content.length > limits.maxChunkLineLength)
-            failure = Some(H1Error.LineTooLong("chunk-size line exceeds the bound"))
-          else {
-            H1Validation.parseChunkSize(line.content) match {
-              case Left(error) => failure = Some(error)
-              case Right(size) =>
-                if (size > limits.maxUndecodedBytes.toLong)
-                  failure = Some(H1Error.BodyTooLarge("chunk size exceeds the retention bound"))
-                else if (body.size.toLong + size > limits.maxUndecodedBytes.toLong)
-                  failure = Some(H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
-                else if (size == 0L) {
-                  parseTrailers(line.next, announcedTrailers) match {
-                    case Left(error)           => failure = Some(error)
-                    case Right(None)           => return Right(None)
-                    case Right(Some(trailers)) =>
-                      result = Some(H1ChunkedBody(Chunk.fromArray(body.toArray), trailers.headers, trailers.next))
-                  }
-                } else {
-                  val dataStart = line.next
-                  val needed    = size + 2L
-                  if ((end - dataStart).toLong < needed) return Right(None)
-                  val dataEnd   = dataStart + size.toInt
-                  if (buffer(dataEnd) != CR || buffer(dataEnd + 1) != LF)
-                    failure = Some(H1Error.InvalidMessage("chunk data terminator must be CRLF"))
-                  else {
-                    var i = dataStart
-                    while (i < dataEnd) {
-                      body += buffer(i)
-                      i += 1
-                    }
-                    cursor = dataEnd + 2
-                  }
-                }
-            }
-          }
-      }
-    }
-    if (failure.isDefined) Left(failure.get)
-    else Right(result)
-  }
-
-  private def parseTrailers(pos: Int, announcedTrailers: Set[String]): Either[H1Error, Option[H1ParsedTrailers]] = {
-    val fields       = List.newBuilder[H1Header]
-    var cursor       = pos
-    var sectionBytes = 0
-    var count        = 0
-    var done         = false
-    var failure      = Option.empty[H1Error]
-    while (!done && failure.isEmpty) {
-      readLine(cursor) match {
-        case Left(error)       => failure = Some(error)
-        case Right(None)       => return Right(None)
-        case Right(Some(line)) =>
-          if (line.content.isEmpty) {
-            done = true
-            cursor = line.next
-          } else {
-            parseHeaderField(line.content) match {
-              case Left(error)  => failure = Some(error)
-              case Right(field) =>
-                sectionBytes += (line.content.length + 2)
-                count += 1
-                if (field.name.equalsIgnoreCase("Content-Length") || field.name.equalsIgnoreCase("Transfer-Encoding"))
-                  failure = Some(H1Error.AmbiguousFraming("framing header inside trailers: '" + field.name + "'"))
-                else if (field.name.length > limits.maxHeaderNameLength)
-                  failure = Some(H1Error.HeaderNameTooLong("trailer name exceeds the bound: '" + field.name + "'"))
-                else if (field.value.length > limits.maxHeaderValueLength)
-                  failure = Some(H1Error.HeaderValueTooLong("trailer value exceeds the bound"))
-                else if (sectionBytes > limits.maxTrailerSectionBytes)
-                  failure = Some(H1Error.TrailerSectionTooLarge("trailer section exceeds the bound"))
-                else if (count > limits.maxTrailerCount)
-                  failure = Some(H1Error.TooManyTrailers("too many trailer fields"))
-                else {
-                  fields += field
-                  cursor = line.next
-                }
-            }
-          }
-      }
-    }
-    if (failure.isDefined) Left(failure.get)
-    else {
-      val parsed      = fields.result()
-      val unannounced = parsed.find(header => !announcedTrailers.contains(header.name.toLowerCase))
-      unannounced match {
-        case Some(header) => Left(H1Error.AmbiguousFraming("unannounced trailer field: '" + header.name + "'"))
-        case None         => Right(Some(H1ParsedTrailers(H1Headers(parsed), cursor)))
-      }
-    }
-  }
-
-  private def parseResponse(pos: Int, requestMethod: String): Either[H1Error, Option[H1CompletedResponse]] =
-    readLine(pos) match {
-      case Left(error)       => Left(error)
-      case Right(None)       => Right(None)
-      case Right(Some(line)) =>
-        parseStatusLine(line.content) match {
-          case Left(error)             => Left(error)
-          case Right((status, reason)) =>
-            parseHeaders(line.next) match {
-              case Left(error)          => Left(error)
-              case Right(None)          => Right(None)
-              case Right(Some(headers)) =>
-                if (isNoBody(status, requestMethod)) {
-                  if (headers.headers.contains("Transfer-Encoding"))
-                    Left(H1Error.AmbiguousFraming("Transfer-Encoding is forbidden on a bodyless response"))
-                  else
-                    Right(
-                      Some(
-                        H1CompletedResponse(
-                          H1Response(status, reason, headers.headers, emptyChunk, H1BodyFraming.Empty, H1Headers.Empty),
-                          headers.next,
-                        ),
-                      ),
-                    )
-                } else {
-                  H1Framing.resolve(
-                    headers.headers,
-                    limits,
-                    isResponse = true,
-                    statusCode = status,
-                    requestMethod = requestMethod,
-                  ) match {
-                    case Left(error)    => Left(error)
-                    case Right(framing) =>
-                      framing match {
-                        case H1BodyFraming.Empty         =>
-                          Right(
-                            Some(
-                              H1CompletedResponse(
-                                H1Response(status, reason, headers.headers, emptyChunk, framing, H1Headers.Empty),
-                                headers.next,
-                              ),
-                            ),
-                          )
-                        case H1BodyFraming.Fixed(length) =>
-                          val available = (end - headers.next).toLong
-                          if (available < length) Right(None)
-                          else {
-                            val body = copyChunk(headers.next, length.toInt)
-                            Right(
-                              Some(
-                                H1CompletedResponse(
-                                  H1Response(status, reason, headers.headers, body, framing, H1Headers.Empty),
-                                  headers.next + length.toInt,
-                                ),
-                              ),
-                            )
-                          }
-                        case H1BodyFraming.Chunked       =>
-                          parseChunkedBody(headers.next, announcedTrailerNames(headers.headers)) match {
-                            case Left(error)          => Left(error)
-                            case Right(None)          => Right(None)
-                            case Right(Some(chunked)) =>
-                              Right(
-                                Some(
-                                  H1CompletedResponse(
-                                    H1Response(
-                                      status,
-                                      reason,
-                                      headers.headers,
-                                      chunked.body,
-                                      framing,
-                                      chunked.trailers,
-                                    ),
-                                    chunked.next,
-                                  ),
-                                ),
-                              )
-                          }
-                      }
-                  }
-                }
-            }
-        }
-    }
-
   private def isNoBody(status: Int, requestMethod: String): Boolean =
     (status >= 100 && status <= 199) || status == 204 || status == 304 ||
       H1Validation.equalsIgnoreCase(requestMethod, "HEAD")
@@ -1104,8 +1198,17 @@ private[h1] object H1Decoder {
     val id: Int = H1Trace.State.ChunkTrailer
   }
 
+  sealed trait ResponseState
+  case object RespStatusLine   extends ResponseState
+  case object RespHeaders      extends ResponseState
+  case object RespAfterHeaders extends ResponseState
+  case object RespBodyFixed    extends ResponseState
+  case object RespChunkSize    extends ResponseState
+  case object RespChunkData    extends ResponseState
+  case object RespTrailers     extends ResponseState
+
   sealed trait LineResult
-  case object LineBlocked                                                   extends LineResult
+  final case class LineBlocked(resume: Int)                                 extends LineResult
   final case class LineFound(contentStart: Int, contentEnd: Int, next: Int) extends LineResult
   final case class LineFailed(error: H1Error)                               extends LineResult
 }
