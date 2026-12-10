@@ -769,8 +769,8 @@ html.homepage-snap .fp-section {
    --zh-* tokens, so light and dark follow the site palette. */
 .zh-index__layout {
   display: grid;
-  grid-template-columns: minmax(0, 17rem) minmax(0, 1fr);
-  column-gap: 3.5rem;
+  grid-template-columns: minmax(0, 15rem) minmax(0, 1fr);
+  column-gap: 2.5rem;
   align-items: start;
   margin-top: 1.5rem;
 }
@@ -909,4 +909,11 @@ html.zh-index-page [class*='docMainContainer'] {
 html.zh-index-page [class*='docItemCol'] {
   flex: 0 0 100%;
   max-width: 100% !important;
+}
+
+/* Index pages without a sidebar: a comfortable reading width, centred, instead
+   of the full width of the page. */
+/* !important: Infima's breakpoint rules for .container use it too. */
+html.zh-index-page .container {
+  max-width: 60rem !important;
 }
