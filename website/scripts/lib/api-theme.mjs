@@ -24,7 +24,7 @@ const ICONS = {
 // The navbar items of docusaurus.config.js, in the same order and on the same side, with API as the current page.
 export const NAV_LINKS = [
   { label: 'Getting Started', href: '/introduction', position: 'left' },
-  { label: 'Reference', href: '/reference/overview', position: 'left' },
+  { label: 'Reference', href: '/reference/', position: 'left' },
   { label: 'Guides', href: '/guides/integration-with-zio-config', position: 'left' },
   { label: 'Examples', href: '/examples/hello-world', position: 'left' },
   { label: 'API', href: '/api/', position: 'left', current: true },

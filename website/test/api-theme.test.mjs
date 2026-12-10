@@ -66,9 +66,13 @@ test('the API pages get the site navbar in place of the Scaladoc header', () => 
 });
 
 test('the navbar links match the Docusaurus navbar, with API as the current page', () => {
-  // A `type: 'doc'` item links to its doc's URL: the docs are served at the site root, and index.md has the slug
-  // /introduction.
-  const docUrl = (docId) => (docId === 'index' ? '/introduction' : `/${docId}`);
+  // A `type: 'doc'` item links to its doc's URL: the docs are served at the site root, index.md has the slug
+  // /introduction, and reference/index.md is the index of /reference/.
+  const docUrl = (docId) => {
+    if (docId === 'index') return '/introduction';
+    if (docId.endsWith('/index')) return `/${docId.slice(0, -'index'.length)}`;
+    return `/${docId}`;
+  };
   // The GitHub and Discord items are icon-only on the docs (no label), but the API pages keep their text (NAV_LINKS).
   const iconLabels = { 'header-github-link': 'GitHub', 'header-discord-link': 'Discord' };
   const site = config.themeConfig.navbar.items.map((i) => ({

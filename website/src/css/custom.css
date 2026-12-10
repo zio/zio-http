@@ -769,8 +769,8 @@ html.homepage-snap .fp-section {
    --zh-* tokens, so light and dark follow the site palette. */
 .zh-index__layout {
   display: grid;
-  grid-template-columns: minmax(0, 17rem) minmax(0, 1fr);
-  column-gap: 3.5rem;
+  grid-template-columns: minmax(0, 15rem) minmax(0, 1fr);
+  column-gap: 2.5rem;
   align-items: start;
   margin-top: 1.5rem;
 }
@@ -888,4 +888,32 @@ html.homepage-snap .fp-section {
   .zh-index__arrow {
     display: none;
   }
+}
+
+/* ── Category index pages: no sidebar ─────────────────────────────────────
+   The generated index (src/theme/DocCategoryGeneratedIndexPage) sets the
+   `zh-index-page` class on <html>. Its index lists the category, so the
+   sidebar is not shown there, and the content takes the full width. */
+html.zh-index-page .theme-doc-sidebar-container {
+  display: none;
+}
+
+html.zh-index-page [class*='docMainContainer'] {
+  max-width: 100%;
+}
+
+/* Index pages without a sidebar: the doc column fills the container, so the
+   content is centred like the category index pages. Without this the column
+   keeps the width it had beside the sidebar and sits on the left. */
+/* Docusaurus caps this column at 75% with !important, so match it. */
+html.zh-index-page [class*='docItemCol'] {
+  flex: 0 0 100%;
+  max-width: 100% !important;
+}
+
+/* Index pages without a sidebar: a comfortable reading width, centred, instead
+   of the full width of the page. */
+/* !important: Infima's breakpoint rules for .container use it too. */
+html.zh-index-page .container {
+  max-width: 60rem !important;
 }
