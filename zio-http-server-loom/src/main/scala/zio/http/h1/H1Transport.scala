@@ -178,9 +178,14 @@ final class H1Transport[Ctx](
     // requests in emission order by the same single thread, so a pipelined
     // burst keeps `Serve`/`Reject` aligned with its requests.
     val decisions  = new java.util.ArrayDeque[HeadOutcome]()
+    // The framing authority for request bodies: the pure H1StreamMachine, fed
+    // by the decoder's body events through the sink SPI. It is constructed with
+    // the same H1Limits the decoder enforces, so caps cannot drift.
+    val bodySink   = new H1MachineSink(limits)
     val decoder    = new H1Decoder(
       limits,
       head => onHead(head, output, decisions),
+      bodySink,
     )
     // One adaptive read buffer per connection, reused across keep-alive
     // requests: small for the common case, grown while a message needs more
