@@ -66,8 +66,10 @@ import zio.http.{
  * Framing policy (authoritative, applied after route handling):
  *   - HEAD and bodyless statuses (1xx/204/304) never carry body bytes; HEAD
  *     still advertises a known `Content-Length`.
- *   - Materialized bodies go out with `Content-Length`; unknown-length streams
- *     go out as `Transfer-Encoding: chunked`, flushed per chunk.
+ *   - Materialized bodies go out with `Content-Length` as one `write`;
+ *     unknown-length streams go out as `Transfer-Encoding: chunked`, with the
+ *     chunk frames of one connection staged in [[WriteBuffer]] and flushed at a
+ *     delivery boundary (see [[H1ResponseWriter]]).
  *   - Handler-set `Content-Length` / `Transfer-Encoding` / `Trailer` headers
  *     are stripped and re-derived, so the wire framing is never ambiguous.
  *   - Malformed framing fails as `400` (oversize bodies as `413`, unsupported
@@ -178,22 +180,25 @@ final class H1Transport[Ctx](
     // interim 100. Decisions are queued in head order and paired with emitted
     // requests in emission order by the same single thread, so a pipelined
     // burst keeps `Serve`/`Reject` aligned with its requests.
-    val decisions  = new java.util.ArrayDeque[HeadOutcome]()
+    val decisions   = new java.util.ArrayDeque[HeadOutcome]()
     // The framing authority for request bodies: the pure H1StreamMachine, fed
     // by the decoder's body events through the sink SPI. It is constructed with
     // the same H1Limits the decoder enforces and the connector's body cap, so
     // neither the codec caps nor `maxRequestBodySize` can drift from the wire
     // behaviour the transport promises.
-    val bodySink   = new H1MachineSink(limits, connector.maxRequestBodySize)
-    val decoder    = new H1Decoder(
+    val bodySink    = new H1MachineSink(limits, connector.maxRequestBodySize)
+    val decoder     = new H1Decoder(
       limits,
       head => onHead(head, output, decisions, bodySink),
     ).withBodySink(bodySink)
     // One adaptive read buffer per connection, reused across keep-alive
     // requests: small for the common case, grown while a message needs more
     // bytes, then released once the connection is caught up.
-    val readBuffer = new H1Transport.ReadBuffer()
-    var alive      = true
+    val readBuffer  = new H1Transport.ReadBuffer()
+    // One staging buffer per connection for chunked frames: reused across
+    // turns, so a response costs no per-frame array.
+    val writeBuffer = new WriteBuffer()
+    var alive       = true
     while (alive) {
       val cancelRequest = newRequestGuard(input, output)
       try {
@@ -215,12 +220,12 @@ final class H1Transport[Ctx](
           // A head-time rejection that closes never waits for the body: answer
           // now (the client may not have sent it, e.g. after `Expect`).
           case H1Transport.InboundHeadRejected(status, reason) =>
-            writeError(output, status, reason)
+            H1ResponseWriter.writeError(output, status, reason)
             alive = false
           case H1Transport.InboundRequests(requests)           =>
             var index = 0
             while (index < requests.length && alive && !cancelRequest.expired.get()) {
-              alive = handleAndRespond(requests(index), decisions.poll(), output, peer, peerTrusted)
+              alive = handleAndRespond(requests(index), decisions.poll(), output, writeBuffer, peer, peerTrusted)
               index += 1
             }
             if (cancelRequest.expired.get()) alive = false
@@ -440,7 +445,7 @@ final class H1Transport[Ctx](
     output: OutputStream,
   ): Unit = {
     val status = H1MachineSink.statusOf(machineFailure.getOrElse(fallback))
-    writeError(output, status, H1Transport.reasonFor(status))
+    H1ResponseWriter.writeError(output, status, H1Transport.reasonFor(status))
   }
 
   /**
@@ -453,6 +458,7 @@ final class H1Transport[Ctx](
     h1request: H1Request,
     outcome: HeadOutcome,
     output: OutputStream,
+    writeBuffer: WriteBuffer,
     peer: PeerInfo,
     peerTrusted: Boolean,
   ): Boolean =
@@ -462,9 +468,9 @@ final class H1Transport[Ctx](
       outcome.decision match {
         case HeadDecision.Reject(response, _, close) =>
           if (close) {
-            writeError(output, response.status.code, response.status.text)
+            H1ResponseWriter.writeError(output, response.status.code, response.status.text)
             false
-          } else writeResponse(method, h1request, response, output)
+          } else H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer)
         case HeadDecision.Serve(_, _, _)             =>
           val body     = Body.fromChunk(h1request.body)
           val proxy    = dispatch.resolveProxy(outcome.head.headers, peer, peerTrusted)
@@ -482,7 +488,7 @@ final class H1Transport[Ctx](
               dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
                 dispatch.dispatch(request, outcome.decision),
               )
-          writeResponse(method, h1request, response, output)
+          H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer)
       }
     } catch {
       case NonFatal(e) =>
@@ -497,7 +503,7 @@ final class H1Transport[Ctx](
           "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
           "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
         )
-        writeError(output, 500, "Internal Server Error")
+        H1ResponseWriter.writeError(output, 500, "Internal Server Error")
         false
     }
 
@@ -544,171 +550,6 @@ final class H1Transport[Ctx](
           case None       => withHost
         }
       case _                 => withScheme.host(hostHeader)
-    }
-  }
-
-  private def writeResponse(
-    method: Method,
-    h1request: H1Request,
-    response: Response,
-    output: OutputStream,
-  ): Boolean = {
-    // A `Connection: close` request wins: the response pins close and the
-    // connection ends after this turn.
-    val mustClose =
-      H1ModelConversion.connectionPreference(h1request.headers) == H1ConnectionPreference.Close
-    val status    = response.status.code
-    val isHead    = method == Method.HEAD
-    val bodyless  = isHead || status == 204 || status == 304 || (status >= 100 && status <= 199)
-    if (bodyless) {
-      val base                   = H1Transport.stripFraming(response.headers.toList)
-      // A HEAD response may advertise the representation length (RFC 9110
-      // 8.6), but 1xx/204/304 must not carry Content-Length at all; the
-      // hardened encoder rejects that combination, so omit it here.
-      val headMayAdvertiseLength =
-        isHead && !(status == 204 || status == 304 || (status >= 100 && status <= 199))
-      val withLen                =
-        if (headMayAdvertiseLength) {
-          response.body.length.toOption match {
-            case Some(length) => base :+ ("content-length" -> length.toString)
-            case None         => base
-          }
-        } else base
-      H1Transport.toH1Headers(withLen) match {
-        case None          =>
-          writeError(output, 500, "Internal Server Error")
-          false
-        case Some(headers) =>
-          writeEncoded(
-            output,
-            H1Response(
-              status,
-              response.status.text,
-              headers,
-              H1Transport.emptyChunk,
-              H1BodyFraming.Empty,
-              H1Headers.Empty,
-            ),
-            mustClose,
-          )
-      }
-    } else {
-      response.body.toStream.knownChunk match {
-        case Some(chunk) =>
-          H1Transport.toH1Headers(H1Transport.stripFraming(response.headers.toList)) match {
-            case None          =>
-              writeError(output, 500, "Internal Server Error")
-              false
-            case Some(headers) =>
-              val framing   = H1BodyFraming.Fixed(chunk.length.toLong)
-              val h1message = H1Response(status, response.status.text, headers, chunk, framing, H1Headers.Empty)
-              writeEncoded(output, h1message, mustClose)
-          }
-        case None        =>
-          if (response.body.length.contains(0L)) {
-            H1Transport.toH1Headers(H1Transport.stripFraming(response.headers.toList)) match {
-              case None          =>
-                writeError(output, 500, "Internal Server Error")
-                false
-              case Some(headers) =>
-                val framing   = H1BodyFraming.Fixed(0L)
-                val h1message =
-                  H1Response(status, response.status.text, headers, H1Transport.emptyChunk, framing, H1Headers.Empty)
-                writeEncoded(output, h1message, mustClose)
-            }
-          } else writeChunked(response, output, mustClose)
-      }
-    }
-  }
-
-  /**
-   * Materialized-path writer: the strict codec owns the exact wire shape, so a
-   * `Left` here means the handler produced an unserializable response (unknown
-   * status, bad header) and the connection must not stay open.
-   */
-  private def writeEncoded(output: OutputStream, response: H1Response, mustClose: Boolean): Boolean = {
-    val preference =
-      H1ModelConversion.connectionPreference(response.headers) == H1ConnectionPreference.Close
-    // Authoritative close: a handler `keep-alive` must not survive a
-    // `Connection: close` request — strip any Connection header, then pin close.
-    val headers    =
-      if (mustClose)
-        H1Headers(
-          response.headers.fields.filterNot(_.name.equalsIgnoreCase("Connection")) :+
-            H1Header("Connection", "close"),
-        )
-      else response.headers
-    H1Encoder.encodeResponse(response.copy(headers = headers)) match {
-      case Left(_)      =>
-        writeError(output, 500, "Internal Server Error")
-        false
-      case Right(bytes) =>
-        try {
-          output.write(bytes.toArray)
-          output.flush()
-          !(mustClose || preference)
-        } catch {
-          case NonFatal(_) => false
-        }
-    }
-  }
-
-  /**
-   * Unknown-length bodies stream as `Transfer-Encoding: chunked`, flushed per
-   * chunk so latency-sensitive bodies keep their pacing. A mid-stream failure
-   * aborts iteration at once (no buffering, no spin) and closes the connection:
-   * the framing is already on the wire, so no error response can follow it.
-   */
-  private def writeChunked(response: Response, output: OutputStream, mustClose: Boolean): Boolean = {
-    H1Transport.toH1Headers(H1Transport.stripFraming(response.headers.toList)) match {
-      case None          =>
-        writeError(output, 500, "Internal Server Error")
-        false
-      case Some(headers) =>
-        val preference   =
-          H1ModelConversion.connectionPreference(headers) == H1ConnectionPreference.Close
-        // Same authoritative-close rule as the encoded path: never emit two
-        // Connection headers, never let a handler keep-alive survive close.
-        val finalHeaders =
-          if (mustClose || preference)
-            H1Headers(
-              headers.fields.filterNot(_.name.equalsIgnoreCase("Connection")) :+
-                H1Header("Connection", "close"),
-            )
-          else headers
-        val head         =
-          H1Transport.responseHead(response.status.code, response.status.text, finalHeaders)
-        try {
-          output.write(head)
-          output.flush()
-          response.body.toStream.chunked(16384).runForeach { chunk =>
-            if (!chunk.isEmpty) H1Transport.writeChunk(output, chunk)
-          } match {
-            case Right(())        =>
-              output.write(H1Transport.terminalChunk)
-              output.flush()
-              !(mustClose || preference)
-            case Left(impossible) => throw impossible
-          }
-        } catch {
-          case _: H1Transport.WriteAborted => false
-          case NonFatal(_)                 => false
-        }
-    }
-  }
-
-  private def writeError(output: OutputStream, code: Int, reason: String): Unit = {
-    val body = reason.getBytes(StandardCharsets.US_ASCII)
-    val head =
-      "HTTP/1.1 " + code.toString + " " + reason +
-        "\r\nContent-Length: " + body.length.toString +
-        "\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
-    try {
-      output.write(head.getBytes(StandardCharsets.US_ASCII))
-      output.write(body)
-      output.flush()
-    } catch {
-      case NonFatal(_) => ()
     }
   }
 
@@ -791,19 +632,6 @@ object H1Transport {
    * disarms both the request and idle guards.
    */
   private[h1] final class RequestGuard(val expired: AtomicBoolean, val cancel: () => Unit)
-
-  /**
-   * Mid-stream abort marker: the response started (framing on the wire) and
-   * then failed, so the connection must close with no error response.
-   * Stackless: aborts are routine control flow, not defects.
-   */
-  private final class WriteAborted extends RuntimeException("H1 chunked response aborted") {
-    override def fillInStackTrace(): Throwable = this
-  }
-
-  private val emptyChunk: Chunk[Byte] = Chunk.fromArray(new Array[Byte](0))
-
-  private val terminalChunk: Array[Byte] = "0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
 
   /** Hard character cap for the `fsm_trace` log attribute. */
   private val MaxTraceChars: Int = 4096
@@ -909,41 +737,4 @@ object H1Transport {
     builder.build()
   }
 
-  private[h1] def stripFraming(pairs: List[(String, String)]): List[(String, String)] =
-    pairs.filterNot { pair =>
-      pair._1.equalsIgnoreCase("content-length") ||
-      pair._1.equalsIgnoreCase("transfer-encoding") ||
-      pair._1.equalsIgnoreCase("trailer")
-    }
-
-  private[h1] def toH1Headers(pairs: List[(String, String)]): Option[H1Headers] =
-    H1ModelConversion.fromFieldPairs(pairs) match {
-      case Right(headers) => Some(headers)
-      case Left(_)        => None
-    }
-
-  private[h1] def responseHead(
-    status: Int,
-    reason: String,
-    headers: H1Headers,
-  ): Array[Byte] = {
-    val head = new StringBuilder("HTTP/1.1 " + status.toString + " " + reason + "\r\n")
-    headers.fields.foreach { header =>
-      head.append(header.name).append(": ").append(header.value).append("\r\n")
-    }
-    head.append("Transfer-Encoding: chunked\r\n\r\n")
-    head.toString.getBytes(StandardCharsets.US_ASCII)
-  }
-
-  private[h1] def writeChunk(output: OutputStream, chunk: Chunk[Byte]): Unit =
-    try {
-      val head = Integer.toHexString(chunk.length).toUpperCase(java.util.Locale.ROOT) + "\r\n"
-      output.write(head.getBytes(StandardCharsets.US_ASCII))
-      output.write(chunk.toArray)
-      output.write('\r')
-      output.write('\n')
-      output.flush()
-    } catch {
-      case NonFatal(_) => throw new WriteAborted
-    }
 }
