@@ -47,7 +47,16 @@ private[h1] final case class H1ParsedTrailers(headers: H1Headers, next: Int)
 final class H1Decoder(
   val limits: H1Limits = H1Limits.Default,
   onHead: H1Head => BodyPolicy = _ => BodyPolicy.Buffer,
+  bodySink: H1BodySink = null,
 ) {
+
+  /**
+   * The framing policy for request bodies. The default reproduces the strict
+   * pre-streaming rules; the Loom server installs a sink backed by the pure
+   * `H1StreamMachine`, which then owns legality, caps and trailer validation.
+   */
+  private val sink: H1BodySink = if (bodySink == null) H1BodySink.assembling(limits) else bodySink
+
   private val CR: Byte = 13
   private val LF: Byte = 10
 
@@ -72,24 +81,21 @@ final class H1Decoder(
   private var scannedBytesCount: Long = 0L
 
   /** Per-message accumulators, cleared by [[resetMessage]] after every emit. */
-  private var method: String                 = null
-  private var target: String                 = null
-  private val headerBlockBuilder             = new H1HeaderBlock.Builder
-  private var headersStart                   = 0
-  private var headerCount                    = 0
-  private var headerSectionBytes             = 0
-  private var currentHeaders: H1Headers      = H1Headers.Empty
-  private var framing: H1BodyFraming         = H1BodyFraming.Empty
-  private var bodyLength: Long               = 0L
-  private var bodyStart: Int                 = 0
-  private var bodySeenBytes: Long            = 0L
-  private var chunkRemaining: Long           = 0L
-  private var dataStart: Int                 = 0
-  private val bodyBuffer                     = ArrayBuffer.empty[Byte]
-  private val trailerFields                  = ListBuffer.empty[H1Header]
-  private var trailerCount                   = 0
-  private var trailerSectionBytes            = 0
-  private var announcedTrailers: Set[String] = Set.empty[String]
+  private var method: String            = null
+  private var target: String            = null
+  private val headerBlockBuilder        = new H1HeaderBlock.Builder
+  private var headersStart              = 0
+  private var headerCount               = 0
+  private var headerSectionBytes        = 0
+  private var currentHeaders: H1Headers = H1Headers.Empty
+  private var framing: H1BodyFraming    = H1BodyFraming.Empty
+  private var bodyLength: Long          = 0L
+  private var bodyStart: Int            = 0
+  private var chunkRemaining: Long      = 0L
+  private var dataStart: Int            = 0
+  private val bodyBuffer                = ArrayBuffer.empty[Byte]
+  private val trailerFields             = ListBuffer.empty[H1Header]
+  private var trailerSectionBytes       = 0
 
   /**
    * When set for the current message, body bytes are counted and validated but
@@ -245,37 +251,38 @@ final class H1Decoder(
     validateRequestHost(target, currentHeaders) match {
       case Left(error) => Left(error)
       case Right(())   =>
-        H1Framing.resolve(
-          currentHeaders,
-          limits,
-          isResponse = false,
-          statusCode = 0,
-          requestMethod = method,
-        ) match {
-          case Left(error)     => Left(error)
-          case Right(resolved) =>
-            validateExpect(currentHeaders) match {
-              case Left(error)           => Left(error)
-              case Right(expectContinue) =>
-                framing = resolved
-                val policy = onHead(H1Head(method, target, currentHeaders, resolved, expectContinue))
-                discardBody = policy == BodyPolicy.Discard
-                resolved match {
-                  case H1BodyFraming.Empty         =>
-                    emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
-                    Right(true)
-                  case H1BodyFraming.Fixed(length) =>
-                    bodyLength = length
-                    bodyStart = lineStart
-                    reqState = H1Decoder.BodyFixed
-                    Right(true)
-                  case H1BodyFraming.Chunked       =>
-                    bodyBuffer.clear()
-                    announcedTrailers = announcedTrailerNames(currentHeaders)
-                    reqState = H1Decoder.ChunkSize
-                    Right(true)
-                }
-            }
+        // The head event hands framing resolution to the sink: it decides the
+        // framing (and rejects ambiguous framing / an illegal Expect) with the
+        // same rules the pure machine applies.
+        val head      = sink.onEvent(H1BodyEvent.Head(method, currentHeaders))
+        val headError = firstFailure(head)
+        if (headError.isDefined) Left(headError.get)
+        else {
+          val accepted = head.collectFirst { case H1BodyDecision.HeadAccepted(value, expectContinue) =>
+            (value, expectContinue)
+          }
+          accepted match {
+            case None                             =>
+              Left(H1Error.InvalidMessage("body sink did not resolve the request framing"))
+            case Some((resolved, expectContinue)) =>
+              framing = resolved
+              val policy = onHead(H1Head(method, target, currentHeaders, resolved, expectContinue))
+              discardBody = policy == BodyPolicy.Discard
+              resolved match {
+                case H1BodyFraming.Empty         =>
+                  emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
+                  Right(true)
+                case H1BodyFraming.Fixed(length) =>
+                  bodyLength = length
+                  bodyStart = lineStart
+                  reqState = H1Decoder.BodyFixed
+                  Right(true)
+                case H1BodyFraming.Chunked       =>
+                  bodyBuffer.clear()
+                  reqState = H1Decoder.ChunkSize
+                  Right(true)
+              }
+          }
         }
     }
   }
@@ -284,12 +291,16 @@ final class H1Decoder(
     val available = (end - bodyStart).toLong
     if (available < bodyLength) Right(false)
     else {
-      val length = bodyLength.toInt
-      val body   = if (discardBody) emptyChunk else copyChunk(bodyStart, length)
-      bodySeenBytes += bodyLength
-      scannedBytesCount += length.toLong
-      emitRequest(messages, bodyStart + length, body, H1Headers.Empty)
-      Right(true)
+      val length    = bodyLength.toInt
+      val decisions = sink.onEvent(H1BodyEvent.Data(length))
+      firstFailure(decisions) match {
+        case Some(error) => Left(error)
+        case None        =>
+          val body = if (discardBody) emptyChunk else copyChunk(bodyStart, length)
+          scannedBytesCount += length.toLong
+          emitRequest(messages, bodyStart + length, body, H1Headers.Empty)
+          Right(true)
+      }
     }
   }
 
@@ -305,22 +316,23 @@ final class H1Decoder(
           H1Validation.parseChunkSize(latin1(contentStart, contentEnd)) match {
             case Left(error) => Left(error)
             case Right(size) =>
-              if (size > limits.maxUndecodedBytes.toLong)
-                Left(H1Error.BodyTooLarge("chunk size exceeds the retention bound"))
-              else if (bodySeenBytes + size > limits.maxUndecodedBytes.toLong)
-                Left(H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
-              else if (size == 0L) {
-                lineStart = next
-                scanFrom = next
-                reqState = H1Decoder.ChunkTrailer
-                Right(true)
-              } else {
-                chunkRemaining = size
-                dataStart = next
-                lineStart = next
-                scanFrom = next
-                reqState = H1Decoder.ChunkData
-                Right(true)
+              // The sink owns the chunk caps (per-chunk and cumulative).
+              firstFailure(sink.onEvent(H1BodyEvent.ChunkSize(size))) match {
+                case Some(error) => Left(error)
+                case None        =>
+                  if (size == 0L) {
+                    lineStart = next
+                    scanFrom = next
+                    reqState = H1Decoder.ChunkTrailer
+                    Right(true)
+                  } else {
+                    chunkRemaining = size
+                    dataStart = next
+                    lineStart = next
+                    scanFrom = next
+                    reqState = H1Decoder.ChunkData
+                    Right(true)
+                  }
               }
           }
     }
@@ -333,19 +345,29 @@ final class H1Decoder(
       if (buffer(dataEnd) != CR || buffer(dataEnd + 1) != LF)
         Left(H1Error.InvalidMessage("chunk data terminator must be CRLF"))
       else {
-        if (!discardBody) {
-          var i = dataStart
-          while (i < dataEnd) {
-            bodyBuffer += buffer(i)
-            i += 1
+        // Data then ChunkEnd, exactly at the existing scan points; the sink
+        // decides whether the chunk was legal.
+        val data    = sink.onEvent(H1BodyEvent.Data(chunkRemaining.toInt))
+        val dataErr = firstFailure(data)
+        if (dataErr.isDefined) Left(dataErr.get)
+        else {
+          val chunkEndErr = firstFailure(sink.onEvent(H1BodyEvent.ChunkEnd))
+          if (chunkEndErr.isDefined) Left(chunkEndErr.get)
+          else {
+            if (!discardBody) {
+              var i = dataStart
+              while (i < dataEnd) {
+                bodyBuffer += buffer(i)
+                i += 1
+              }
+            }
+            scannedBytesCount += chunkRemaining + 2L
+            lineStart = dataEnd + 2
+            scanFrom = dataEnd + 2
+            reqState = H1Decoder.ChunkSize
+            Right(true)
           }
         }
-        bodySeenBytes += chunkRemaining
-        scannedBytesCount += chunkRemaining + 2L
-        lineStart = dataEnd + 2
-        scanFrom = dataEnd + 2
-        reqState = H1Decoder.ChunkSize
-        Right(true)
       }
     }
   }
@@ -357,16 +379,19 @@ final class H1Decoder(
       case H1Decoder.LineFailed(error)                         => Left(error)
       case H1Decoder.LineFound(contentStart, contentEnd, next) =>
         if (contentStart == contentEnd) {
-          val parsed      = trailerFields.toList
-          val unannounced = parsed.find(header => !announcedTrailers.contains(header.name.toLowerCase))
-          unannounced match {
-            case Some(header) => Left(H1Error.AmbiguousFraming("unannounced trailer field: '" + header.name + "'"))
-            case None         =>
+          // The whole section is handed to the sink, which owns trailer
+          // validation (announcement, bounds, framing headers).
+          val parsed    = trailerFields.toList
+          val decisions = sink.onEvent(H1BodyEvent.EndWithTrailers(parsed, trailerSectionBytes))
+          firstFailure(decisions) match {
+            case Some(error) => Left(error)
+            case None        =>
+              val trailers = decisions.collectFirst { case H1BodyDecision.Trailers(fields) => fields }
               emitRequest(
                 messages,
                 next,
                 if (discardBody) emptyChunk else Chunk.fromArray(bodyBuffer.toArray),
-                H1Headers(parsed),
+                trailers.map(H1Headers(_)).getOrElse(H1Headers.Empty),
               )
               Right(true)
           }
@@ -375,23 +400,10 @@ final class H1Decoder(
             case Left(error)  => Left(error)
             case Right(field) =>
               trailerSectionBytes += (contentEnd - contentStart) + 2
-              trailerCount += 1
-              if (field.name.equalsIgnoreCase("Content-Length") || field.name.equalsIgnoreCase("Transfer-Encoding"))
-                Left(H1Error.AmbiguousFraming("framing header inside trailers: '" + field.name + "'"))
-              else if (field.name.length > limits.maxHeaderNameLength)
-                Left(H1Error.HeaderNameTooLong("trailer name exceeds the bound: '" + field.name + "'"))
-              else if (field.value.length > limits.maxHeaderValueLength)
-                Left(H1Error.HeaderValueTooLong("trailer value exceeds the bound"))
-              else if (trailerSectionBytes > limits.maxTrailerSectionBytes)
-                Left(H1Error.TrailerSectionTooLarge("trailer section exceeds the bound"))
-              else if (trailerCount > limits.maxTrailerCount)
-                Left(H1Error.TooManyTrailers("too many trailer fields"))
-              else {
-                trailerFields += field
-                lineStart = next
-                scanFrom = next
-                Right(true)
-              }
+              trailerFields += field
+              lineStart = next
+              scanFrom = next
+              Right(true)
           }
     }
   }
@@ -462,18 +474,19 @@ final class H1Decoder(
     framing = H1BodyFraming.Empty
     bodyLength = 0L
     bodyStart = 0
-    bodySeenBytes = 0L
     discardBody = false
     chunkRemaining = 0L
     dataStart = 0
     bodyBuffer.clear()
     trailerFields.clear()
-    trailerCount = 0
     trailerSectionBytes = 0
-    announcedTrailers = Set.empty[String]
   }
 
   private def poison(error: H1Error): Either[H1Error, Nothing] = {
+    // Tell the sink the message is dead before the decoder drops every
+    // per-message accumulator: the framing policy can then record its terminal
+    // state (the machine abort) without ever seeing the next message.
+    sink.onEvent(H1BodyEvent.Abort(error))
     poisonedFlag = true
     start = 0
     end = 0
@@ -632,16 +645,11 @@ final class H1Decoder(
     }
 
   /**
-   * Validates the Expect header; Right(true) when the request carries a legal
-   * 100-continue expectation.
+   * First fatal decision of one sink response, if any. The decoder poisons with
+   * it; a sink must never report a failure and a success for the same event.
    */
-  private def validateExpect(headers: H1Headers): Either[H1Error, Boolean] = {
-    val values = headers.headerValues("Expect")
-    if (values.isEmpty) Right(false)
-    else if (values.length != 1) Left(H1Error.UnsupportedExpectation("multiple Expect headers"))
-    else if (H1Validation.equalsIgnoreCase(H1Validation.trimOWS(values.head), "100-continue")) Right(true)
-    else Left(H1Error.UnsupportedExpectation("unsupported Expect value: '" + values.head + "'"))
-  }
+  private def firstFailure(decisions: List[H1BodyDecision]): Option[H1Error] =
+    decisions.collectFirst { case H1BodyDecision.Fail(error) => error }
 
   /**
    * Lowercased field names announced by the Trailer header; empty when the
