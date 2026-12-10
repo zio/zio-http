@@ -861,9 +861,6 @@ final class H2Connection(
     }
   }
 
-  private def flushOutput(): Unit =
-    writeLock.synchronized(output.flush())
-
   /**
    * Offers one inbound frame to its stream, with **bounded backpressure** on a
    * full queue instead of a connection-fatal error.
