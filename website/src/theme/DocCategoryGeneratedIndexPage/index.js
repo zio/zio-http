@@ -4,10 +4,10 @@
  * category's pages as numbered rows on the right, each with its full
  * description (no truncation) and no emoji icon. Used by every sidebar
  * category with `type: "generated-index"`. Styles: `.zh-index*` in
- * src/css/custom.css.
+ * src/css/custom.css; the sidebar is hidden by `html.zh-category-index`.
  */
 import React from 'react';
-import {PageMetadata} from '@docusaurus/theme-common';
+import {HtmlClassNameProvider, PageMetadata} from '@docusaurus/theme-common';
 import {useCurrentSidebarCategory} from '@docusaurus/plugin-content-docs/client';
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import DocIndexList from '@site/src/components/DocIndexList';
@@ -57,10 +57,13 @@ function DocCategoryGeneratedIndexPageContent({categoryGeneratedIndex}) {
 }
 
 export default function DocCategoryGeneratedIndexPage(props) {
+  // Marks <html> so the stylesheet can leave the sidebar out on this page: the
+  // index lists the category itself. Docusaurus also sets this class in the
+  // static HTML, so the sidebar never flashes.
   return (
-    <>
+    <HtmlClassNameProvider className="zh-category-index">
       <DocCategoryGeneratedIndexPageMetadata {...props} />
       <DocCategoryGeneratedIndexPageContent {...props} />
-    </>
+    </HtmlClassNameProvider>
   );
 }

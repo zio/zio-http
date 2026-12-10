@@ -889,3 +889,15 @@ html.homepage-snap .fp-section {
     display: none;
   }
 }
+
+/* ── Category index pages: no sidebar ─────────────────────────────────────
+   The generated index (src/theme/DocCategoryGeneratedIndexPage) sets the
+   `zh-category-index` class on <html>. Its index lists the category, so the
+   sidebar is not shown there, and the content takes the full width. */
+html.zh-category-index .theme-doc-sidebar-container {
+  display: none;
+}
+
+html.zh-category-index [class*='docMainContainer'] {
+  max-width: 100%;
+}
