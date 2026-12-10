@@ -90,12 +90,22 @@ private[h2] final class H2StreamLifecycle private (val streamId: Int, machine: H
    * error.
    */
   def onInbound(frame: H2Frame): Boolean =
+    onInboundTransition(frame).out.contains(Out.EndStream)
+
+  /**
+   * The full transition for one inbound frame. The connection needs the
+   * machine's `Out`, not just "did the peer's half end": a frame after
+   * END_STREAM is a machine-decided stream error (`Out.ResetStream`), and a
+   * connection-scope failure is `Out.GoAway`. Applying those effects where the
+   * frame is fed is what keeps one illegal frame from reaching
+   * `offerInbound`/the handler and taking every sibling down with it.
+   */
+  def onInboundTransition(frame: H2Frame): Transition[H2State, Out] =
     frame match {
-      case data: H2Frame.Data       => onData(data.data.length, data.endStream).out.contains(Out.EndStream)
+      case data: H2Frame.Data       => onData(data.data.length, data.endStream)
       case headers: H2Frame.Headers =>
-        if (isIdle) onHeaders(headers.endStream).out.contains(Out.EndStream)
-        else onTrailers(headers.endStream).out.contains(Out.EndStream)
-      case _                        => false
+        if (isIdle) onHeaders(headers.endStream) else onTrailers(headers.endStream)
+      case _                        => Transition(state, Nil)
     }
 
   def onHeaders(endStream: Boolean, declaredLength: Option[Long] = None): Transition[H2State, Out] =

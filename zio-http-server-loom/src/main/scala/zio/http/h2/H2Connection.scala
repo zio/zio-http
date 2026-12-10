@@ -15,7 +15,7 @@ import zio.blocks.mux.{Mux, MuxError, MuxStream}
 
 import zio.http.Http2Config
 import zio.http.h2.hpack.{HeaderField, HpackCodec}
-import zio.http.stream.Out
+import zio.http.stream.{H2State, Out, Transition}
 
 final class H2Connection(
   input: InputStream,
@@ -435,7 +435,32 @@ final class H2Connection(
     // handler has not dequeued yet, and the handler can never dequeue a frame
     // the phase does not account for. The transition's `Out.EndStream` is what
     // ends the peer's half - not the raw frame flag re-inspected here.
-    val endedByPeer = feedInbound(frame)
+    val transition  = feedInbound(frame)
+    if (transition != null) {
+      // A connection-scope machine failure is the connection's to raise: the
+      // machine never writes, but its GOAWAY code must not be dropped.
+      transition.out.collectFirst { case Out.GoAway(_, code) =>
+        throw connectionStreamError(code, "Stream " + frame.streamId + " failed at connection scope")
+      }
+      transition.out.collectFirst { case Out.ResetStream(code) => code } match {
+        case Some(code) =>
+          // The stream can no longer accept this frame (a frame after
+          // END_STREAM, a frame on a reset stream). Reset exactly that stream
+          // and do not queue the frame: `offerInbound` would reject it and the
+          // resulting mux error would cancel every sibling.
+          sendReset(frame.streamId, code)
+          return
+        case None       => ()
+      }
+    }
+    val endedByPeer =
+      if (transition != null) transition.out.contains(Out.EndStream)
+      else
+        frame match {
+          case data: Data       => data.endStream
+          case headers: Headers => headers.endStream
+          case _                => false
+        }
     offerInbound(stream, frame)
     if (endedByPeer) {
       // Offer first, then close the remote half: `offerInbound` rejects a frame
@@ -458,15 +483,9 @@ final class H2Connection(
    * END_STREAM flag: the machine is derived bookkeeping, never a new reason for
    * a legal frame to be dropped.
    */
-  private def feedInbound(frame: H2Frame): Boolean = {
+  private def feedInbound(frame: H2Frame): Transition[H2State, Out] = {
     val lifecycle = streamLifecycles.get(frame.streamId)
-    if (lifecycle != null) lifecycle.onInbound(frame)
-    else
-      frame match {
-        case data: Data       => data.endStream
-        case headers: Headers => headers.endStream
-        case _                => false
-      }
+    if (lifecycle != null) lifecycle.onInboundTransition(frame) else null
   }
 
   /**
@@ -484,13 +503,22 @@ final class H2Connection(
    * fails the connection with GOAWAY(FLOW_CONTROL_ERROR).
    */
   private def chargeInboundData(data: Data): Boolean = {
-    val outcome = flowController.onDataReceived(data.streamId, FlowController.paddedLength(data))
+    val padded  = FlowController.paddedLength(data)
+    val outcome = flowController.onDataReceived(data.streamId, padded)
     if (outcome.connectionExceeded)
       throw connectionFlowControlError(
         "Inbound DATA on stream " + data.streamId + " overran the connection receive window",
       )
     if (outcome.streamExceeded) {
       sendReset(data.streamId, H2Error.Code.FLOW_CONTROL_ERROR)
+      // The frame already charged the connection window before the stream
+      // verdict. Return those bytes as connection credit (and emit the
+      // increment when it is due): otherwise every stream RST leaks connection
+      // window and a later, unrelated frame would trip a false
+      // connection-level FLOW_CONTROL_ERROR.
+      flowController.onRejectedData(padded)
+      val increment = flowController.takeConnectionCredit()
+      if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
       false
     } else true
   }
@@ -501,8 +529,16 @@ final class H2Connection(
    * socket down (the returned IOException ends `run`). The connection cannot
    * continue: window state is unrecoverable for the peer.
    */
-  private def connectionFlowControlError(message: String): IOException = {
-    try control.sendGoAway(highestStreamId, H2Error.Code.FLOW_CONTROL_ERROR)
+  private def connectionFlowControlError(message: String): IOException =
+    connectionStreamError(H2Error.Code.FLOW_CONTROL_ERROR, message)
+
+  /**
+   * RFC 9113 connection error with a specific code (a machine
+   * `Out.GoAway(code)` or a connection-level flow-control violation): send
+   * GOAWAY best effort, then let the reader loop tear the socket down.
+   */
+  private def connectionStreamError(code: H2Error.Code, message: String): IOException = {
+    try control.sendGoAway(highestStreamId, code)
     catch {
       case NonFatal(_) => ()
     }
@@ -535,7 +571,11 @@ final class H2Connection(
    * straight back to the connection pool.
    */
   private def discardClosedStreamData(frame: Data): Unit = {
-    flowController.onOrphanDataReceived(FlowController.paddedLength(frame))
+    val outcome   = flowController.onOrphanDataReceived(FlowController.paddedLength(frame))
+    if (outcome.connectionExceeded)
+      throw connectionFlowControlError(
+        "Orphan DATA on closed stream " + frame.streamId + " overran the connection receive window",
+      )
     val increment = flowController.takeConnectionCredit()
     if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
   }

@@ -253,7 +253,8 @@ stack trace. Drivers decide what to log; the machine stays silent.
     (`WriteAborted`).
 15. Request trailers are validated and then dropped before the handler.
 16. `maxRequestBodySize`: a declared fixed body over the cap is rejected at the
-    head; a chunked body is checked after decoding.
+    head; a chunked body is rejected on the byte that crosses the cap (see
+    deviation 4), not after the terminal chunk.
 17. Adaptive read buffer (1 KiB → 64 KiB) and the per-connection retention
     bound remain driver-owned.
 
