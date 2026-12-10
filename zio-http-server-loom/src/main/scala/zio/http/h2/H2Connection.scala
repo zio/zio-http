@@ -299,40 +299,87 @@ final class H2Connection(
       // whole connection down over an upload's in-flight tail.
       case data: Data if isDataForClosedStream(data.streamId) =>
         discardClosedStreamData(data)
+      case data: Data                                         =>
+        // Charge the payload to the receive windows before it can be buffered:
+        // the advertised windows are now enforced, so an overrunning peer is
+        // reset (stream window) or torn down (connection window) instead of
+        // growing receive-side memory.
+        if (chargeInboundData(data)) deliverOpenedFrame(data, onStream)
       case headers: Headers if isNewClientStream(headers.streamId) && control.isGoingAway =>
         // RFC 9113 6.8: after we sent GOAWAY, refuse new streams with
         // REFUSED_STREAM so the client can retry elsewhere. The id is
         // consumed so a later reuse still trips the monotonicity check.
         refuseStream(headers.streamId)
-      case _                                                                              =>
-        val stream = frame match {
-          case headers: Headers if isNewClientStream(headers.streamId) =>
-            // Over-limit opens never queue: the mux bound (maxConcurrentStreams)
-            // is enforced at open by refusing with REFUSED_STREAM (RFC 9113 6.8
-            // — retryable elsewhere), reusing the GOAWAY refusal path. The id
-            // is consumed, so a later reuse trips the monotonicity check
-            // instead of opening fresh. A refusal carries no stream to deliver
-            // to, so `deliverToStream` is skipped via the Option.
-            openStream(headers.streamId, onStream) match {
-              case Some(opened) => opened
-              case None         => return
-            }
-          case _                                                       => existingStream(frame.streamId)
-        }
-
-        frame match {
-          case data: Data if data.endStream          =>
-            offerInbound(stream, frame)
-            stream.signalRemoteClose()
-            if (stream.isClosed) activeStreams.remove(frame.streamId)
-          case headers: Headers if headers.endStream =>
-            offerInbound(stream, frame)
-            stream.signalRemoteClose()
-            if (stream.isClosed) activeStreams.remove(frame.streamId)
-          case _                                     =>
-            offerInbound(stream, frame)
-        }
+      case other                                                                          =>
+        deliverOpenedFrame(other, onStream)
     }
+
+  /**
+   * Resolves (or opens) the frame's stream and hands the frame over. Split out
+   * of [[deliverStreamFrame]] so DATA can be flow-control-charged before any
+   * stream work happens.
+   */
+  private def deliverOpenedFrame(frame: H2Frame, onStream: MuxStream[Int, H2Frame, H2Frame] => Unit): Unit = {
+    val stream = frame match {
+      case headers: Headers if isNewClientStream(headers.streamId) =>
+        // Over-limit opens never queue: the mux bound (maxConcurrentStreams)
+        // is enforced at open by refusing with REFUSED_STREAM (RFC 9113 6.8
+        // — retryable elsewhere), reusing the GOAWAY refusal path. The id
+        // is consumed, so a later reuse trips the monotonicity check
+        // instead of opening fresh. A refusal carries no stream to deliver
+        // to, so `deliverToStream` is skipped via the Option.
+        openStream(headers.streamId, onStream) match {
+          case Some(opened) => opened
+          case None         => return
+        }
+      case _                                                       => existingStream(frame.streamId)
+    }
+
+    frame match {
+      case data: Data if data.endStream          =>
+        offerInbound(stream, frame)
+        stream.signalRemoteClose()
+        if (stream.isClosed) activeStreams.remove(frame.streamId)
+      case headers: Headers if headers.endStream =>
+        offerInbound(stream, frame)
+        stream.signalRemoteClose()
+        if (stream.isClosed) activeStreams.remove(frame.streamId)
+      case _                                     =>
+        offerInbound(stream, frame)
+    }
+  }
+
+  /**
+   * Charges one inbound DATA frame to the receive windows. Returns true when
+   * the frame may be delivered; a stream-window overrun resets that stream (RFC
+   * 9113 6.9.1 stream error) and drops the frame, a connection-window overrun
+   * fails the connection with GOAWAY(FLOW_CONTROL_ERROR).
+   */
+  private def chargeInboundData(data: Data): Boolean = {
+    val outcome = flowController.onDataReceived(data.streamId, FlowController.paddedLength(data))
+    if (outcome.connectionExceeded)
+      throw connectionFlowControlError(
+        "Inbound DATA on stream " + data.streamId + " overran the connection receive window",
+      )
+    if (outcome.streamExceeded) {
+      sendReset(data.streamId, H2Error.Code.FLOW_CONTROL_ERROR)
+      false
+    } else true
+  }
+
+  /**
+   * RFC 9113 6.9.1 connection-level flow-control violation: send
+   * GOAWAY(FLOW_CONTROL_ERROR) best effort, then let the reader loop tear the
+   * socket down (the returned IOException ends `run`). The connection cannot
+   * continue: window state is unrecoverable for the peer.
+   */
+  private def connectionFlowControlError(message: String): IOException = {
+    try control.sendGoAway(highestStreamId, H2Error.Code.FLOW_CONTROL_ERROR)
+    catch {
+      case NonFatal(_) => ()
+    }
+    protocolError(message)
+  }
 
   /**
    * True if `streamId` was opened at some point in this connection's lifetime
@@ -355,14 +402,12 @@ final class H2Connection(
   /**
    * Drops DATA that arrived after its stream was reset or removed. The bytes
    * are retained nowhere: an aborted upload's tail must not be able to grow
-   * receive-side memory. Receive-window accounting for them (connection level
-   * only, since the stream no longer exists) is applied at this drain point.
+   * receive-side memory. Only the connection receive window applies (the stream
+   * no longer exists), and since the drain consumes the bytes they are credited
+   * straight back to the connection pool.
    */
   private def discardClosedStreamData(frame: Data): Unit =
-    // Nothing is buffered, so an aborted upload's tail cannot grow receive-side
-    // memory; the frame (and its payload chunk) is released by the reader loop,
-    // and receive-window accounting for the drained bytes is applied here.
-    ()
+    flowController.onOrphanDataReceived(FlowController.paddedLength(frame))
 
   private def applyIncomingWindowUpdate(frame: WindowUpdate): Unit =
     try flowController.applyWindowUpdate(frame.streamId, frame.increment)

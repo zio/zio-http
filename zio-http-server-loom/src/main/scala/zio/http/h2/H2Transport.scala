@@ -163,7 +163,15 @@ final class H2Transport[Ctx](
     try {
       val requestFrame = awaitHeaders(stream, connection)
       val request      =
-        decodeRequest(requestFrame, stream, connection, bodyDeadlineNanos(streamStartNanos), peer, peerTrusted)
+        decodeRequest(
+          requestFrame,
+          stream,
+          connection,
+          flowController,
+          bodyDeadlineNanos(streamStartNanos),
+          peer,
+          peerTrusted,
+        )
       if (bodyDone != null) bodyDone.set(true)
       if (bodyTimer != null) bodyTimer.cancel(true)
       val response     = instrumentRequest(request)
@@ -217,6 +225,7 @@ final class H2Transport[Ctx](
     initialHeaders: Headers,
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
+    flowController: FlowController,
     bodyDeadlineNanos: Long,
     peer: PeerInfo,
     peerTrusted: Boolean,
@@ -231,7 +240,7 @@ final class H2Transport[Ctx](
       if (initialHeaders.endStream) {
         checkEmptyBodyLength(stream, connection, declaredLength)
         Body.empty
-      } else Body.fromChunk(readRequestBody(stream, connection, declaredLength, bodyDeadlineNanos))
+      } else Body.fromChunk(readRequestBody(stream, connection, flowController, declaredLength, bodyDeadlineNanos))
     val proxy          = dispatch.resolveProxy(httpHeaders, peer, peerTrusted)
 
     Request(
@@ -532,6 +541,7 @@ final class H2Transport[Ctx](
   private def readRequestBody(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
+    flowController: FlowController,
     declaredLength: Option[Long],
     deadlineNanos: Long,
   ): Chunk[Byte] = {
@@ -540,7 +550,7 @@ final class H2Transport[Ctx](
       if (declared > maxBytes) {
         // Declared over the cap: drain the wire (retaining nothing) so the
         // reset below cannot race trailing DATA delivery, then reset.
-        discardRequestBody(stream, connection, deadlineNanos)
+        discardRequestBody(stream, connection, flowController, deadlineNanos)
         resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
         throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
       } else if (declared < 0L) {
@@ -556,6 +566,9 @@ final class H2Transport[Ctx](
     while (!done) {
       awaitFrame(stream, connection, deadlineNanos) match {
         case data: Data       =>
+          // Credit at the dequeue point, not at handler consumption: the peer
+          // must be able to keep the wire busy while the handler works.
+          flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
           val size = data.data.length.toLong
           // Account BEFORE buffering: the byte that crosses the cap is never retained.
           if (received + size > maxBytes) {
@@ -584,17 +597,21 @@ final class H2Transport[Ctx](
    * `content-length` already exceeds the cap: draining keeps connection-level
    * framing intact so the subsequent reset cannot race trailing DATA delivery.
    * Retention stays at zero throughout; the peer's flow-control window bounds
-   * how much can arrive.
+   * how much can arrive, and every drained frame is credited at the dequeue
+   * point exactly like a retained one.
    */
   private def discardRequestBody(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
+    flowController: FlowController,
     deadlineNanos: Long,
   ): Unit = {
     var done = false
     while (!done) {
       awaitFrame(stream, connection, deadlineNanos) match {
-        case data: Data       => done = data.endStream
+        case data: Data       =>
+          flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
+          done = data.endStream
         case headers: Headers => done = headers.endStream
         case _: WindowUpdate  => ()
         case other => throw new IllegalStateException("Unexpected HTTP/2 frame while discarding request body: " + other)
