@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import {
   AREAS,
   ICON_NAMES,
@@ -28,10 +28,30 @@ const slug = (label) =>
     .trim()
     .replace(/\s+/g, '-');
 
+// The sidebar label of every doc, as Docusaurus picks it: sidebar_label, else title. A doc's id is its folder plus the
+// `id` of its front matter (or its file name).
+function docLabels() {
+  const root = new URL('../../docs/', import.meta.url);
+  const labels = {};
+  for (const file of readdirSync(root, { recursive: true })) {
+    if (!file.endsWith('.md')) continue;
+    const head = readFileSync(new URL(file, root), 'utf8').split(/^---$/m)[1] || '';
+    const field = (name) => {
+      const m = head.match(new RegExp(`^${name}:\\s*(.+)$`, 'm'));
+      return m ? m[1].trim().replace(/^["']|["']$/g, '') : null;
+    };
+    const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/') + 1) : '';
+    const id = dir + (field('id') || file.slice(dir.length, -3));
+    labels[id] = field('sidebar_label') || field('title') || id;
+  }
+  return labels;
+}
+const labels = docLabels();
+
 // A doc id in a sidebar is a string or { type: 'doc', id }; the page gets { type: 'link', docId, label, href }.
 function toProp(item) {
   if (typeof item === 'string')
-    return { type: 'link', docId: item, label: item, href: `/${item}` };
+    return { type: 'link', docId: item, label: labels[item] || item, href: `/${item}` };
   if (item.type === 'doc')
     return {
       type: 'link',
@@ -236,4 +256,24 @@ test('an area follows the sidebar: its pages, groups and count', () => {
     [added.name, added.icon, added.text, added.count],
     ['New Page', 'book', null, 1],
   );
+});
+
+// docs/reference/index.md repeats the areas as a plain Markdown list, for readers of the page source (llms.txt, the
+// Markdown copy of the page). It must name every area in sidebar order, with its line from AREAS and a link to its page.
+test('the plain list in docs/reference/index.md matches the areas', () => {
+  const page = readFileSync(
+    new URL('../../docs/reference/index.md', import.meta.url),
+    'utf8',
+  );
+  const listed = [...page.matchAll(/^- \[([^\]]+)\]\(([^)]+)\): (.+)$/gm)].map(
+    ([, name, link, text]) => ({ name, link, text }),
+  );
+  const expected = buildAreas(reference).map((area) => ({
+    name: area.name,
+    link: area.href
+      ? `${area.href.replace(/^\/reference\//, '')}.md`
+      : `/category/${slug(area.key)}`,
+    text: area.text,
+  }));
+  assert.deepEqual(listed, expected);
 });
