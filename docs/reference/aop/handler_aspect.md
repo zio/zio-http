@@ -13,11 +13,13 @@ A `HandlerAspect` is a wrapper around `ProtocolStack` with the two following fea
 
 The diagram below illustrates how `HandlerAspect` works:
 
-<div style={{textAlign: 'center', margin: '10px'}}>
-
-![HandlerAspect Diagram](handler-aspect.svg)
-
-</div>
+<ThemedImage
+  alt="A request goes into the handler aspect. The handler aspect passes the request together with its output context, CtxOut, on to the handler function. The response comes back from the handler function through the handler aspect to the caller."
+  sources={{
+    light: '/img/handler-aspect-flow-light.svg',
+    dark: '/img/handler-aspect-flow-dark.svg',
+  }}
+/>
 
 Now, we are ready to see the definition of `HandlerAspect`:
 

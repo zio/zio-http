@@ -3,6 +3,8 @@ id: protocol-stack
 title: ProtocolStack
 ---
 
+import ThemedImage from '@theme/ThemedImage';
+
 :::note
 The `ProtocolStack` is a low-level data type typically utilized in other higher abstractions such as `HandlerAspect` and `Middleware` for building middlewares. If you intend to write middleware, it is advisable in most cases to utilize these higher abstractions, as they simplify the process of middleware creation.
 
@@ -35,11 +37,13 @@ A `ProtocolStack` can be created by combining multiple middleware functions usin
 
 The diagram below illustrates how `ProtocolStack` works:
 
-<div style={{textAlign: 'center', margin: '10px'}}>
-
-![ProtocolStack Diagram](protocol-stack.svg)
-
-</div>
+<ThemedImage
+  alt="A request enters the protocol stack as the incoming input, II. The protocol stack turns it into the incoming output, IO, which goes to the handler function. The handler function returns the outgoing input, OI, to the protocol stack. The protocol stack turns it into the outgoing output, OO, which goes back to the caller as the response."
+  sources={{
+    light: '/img/protocol-stack-flow-light.svg',
+    dark: '/img/protocol-stack-flow-dark.svg',
+  }}
+/>
 
 Here is the flow of data through the `ProtocolStack`:
 
@@ -50,11 +54,13 @@ Here is the flow of data through the `ProtocolStack`:
 5. The outgoing output `OO` is passed to the previous layer of the protocol stack (if exists) to produce a new outgoing output. This process continues until all layers have been applied.
 6. The outgoing output `OO` is returned as the final result of the protocol stack.
 
-<div style={{textAlign: 'center', margin: '10px'}}>
-
-![Multiple ProtocolStack Diagram](multiple-protocol-stack.svg)
-
-</div>
+<ThemedImage
+  alt="A request goes through protocol stack A first, then protocol stack B, and then reaches the handler function. The response comes back the other way: from the handler function through protocol stack B, then protocol stack A, to the caller."
+  sources={{
+    light: '/img/protocol-stack-multiple-light.svg',
+    dark: '/img/protocol-stack-multiple-dark.svg',
+  }}
+/>
 
 ## Creating a ProtocolStack
 
