@@ -911,24 +911,9 @@ html.zh-index-page [class*='docItemCol'] {
   max-width: 100% !important;
 }
 
-/* Index pages without a sidebar. The page title and breadcrumb keep the left
-   edge of the page content, as on Guides. The list below is centred in a
-   reading width. The Concepts layout (.zh-index) is a 60rem block of its own. */
+/* Index pages without a sidebar: a comfortable reading width, centred, instead
+   of the full width of the page. */
 /* !important: Infima's breakpoint rules for .container use it too. */
 html.zh-index-page .container {
-  max-width: 80rem !important;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-html.zh-index-page .container:has(> .zh-index) {
   max-width: 60rem !important;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-html.zh-index-page .zh-index__list {
-  max-width: 60rem;
-  margin-left: auto;
-  margin-right: auto;
 }
