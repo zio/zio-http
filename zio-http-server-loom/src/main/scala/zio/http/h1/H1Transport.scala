@@ -21,6 +21,7 @@ import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerPr
 import zio.http.h2.{PeerInfo, TcpListener}
 
 import zio.http.h1.BodyPolicy
+import zio.http.stream.Out
 
 import zio.http.{
   BindAddress,
@@ -180,11 +181,13 @@ final class H1Transport[Ctx](
     val decisions  = new java.util.ArrayDeque[HeadOutcome]()
     // The framing authority for request bodies: the pure H1StreamMachine, fed
     // by the decoder's body events through the sink SPI. It is constructed with
-    // the same H1Limits the decoder enforces, so caps cannot drift.
-    val bodySink   = new H1MachineSink(limits)
+    // the same H1Limits the decoder enforces and the connector's body cap, so
+    // neither the codec caps nor `maxRequestBodySize` can drift from the wire
+    // behaviour the transport promises.
+    val bodySink   = new H1MachineSink(limits, connector.maxRequestBodySize)
     val decoder    = new H1Decoder(
       limits,
-      head => onHead(head, output, decisions),
+      head => onHead(head, output, decisions, bodySink),
       bodySink,
     )
     // One adaptive read buffer per connection, reused across keep-alive
@@ -198,7 +201,11 @@ final class H1Transport[Ctx](
         readOneRequest(decoder, input, readBuffer, output, decisions) match {
           case H1Transport.InboundClosed                       => alive = false
           case H1Transport.InboundMalformed(error)             =>
-            writeError(output, H1Transport.statusFor(error), H1Transport.reasonFor(error))
+            // The machine's ordered Out is the authority for the terminal
+            // response: Respond(status) then CloseConnection. A decoder-level
+            // (byte-syntax) failure has no machine Out, so the same status
+            // mapping is derived from the error value.
+            applyTerminalOut(bodySink.out, error, output)
             alive = false
           // A head-time rejection that closes never waits for the body: answer
           // now (the client may not have sent it, e.g. after `Expect`).
@@ -323,16 +330,18 @@ final class H1Transport[Ctx](
 
   /**
    * Head-first decision: build the routing view from the head alone, resolve
-   * the route before any body byte is read, and choose the body policy. A
-   * request whose declared `Content-Length` exceeds `maxRequestBodySize`
-   * becomes the terminal 413 here (discarding the body, closing), exactly the
-   * status the buffered path produced. `Expect: 100-continue` is applied by the
-   * driver here, never by the codec.
+   * the route before any body byte is read, and choose the body policy.
+   * `Expect: 100-continue` and the declared-body cap are applied by the
+   * machine: its head `Out` already contains `Continue100` only for a legal
+   * Expect with a pending body, and `Respond(413)` for a declared body over
+   * `maxRequestBodySize`, which the decoder has already turned into a poisoned
+   * connection before this callback runs.
    */
   private def onHead(
     h1head: H1Head,
     output: OutputStream,
     queue: java.util.ArrayDeque[HeadOutcome],
+    bodySink: H1MachineSink,
   ): BodyPolicy = {
     val outcome =
       try
@@ -354,8 +363,7 @@ final class H1Transport[Ctx](
                   // emission time so a rejected head never pays for it.
                   val head    = RequestHead(method, url, headers, Version.`HTTP/1.1`)
                   val routed  = dispatch.decideHead(head)
-                  val limited = applyBodyLimit(routed, h1head.framing)
-                  HeadOutcome(head, limited, sendContinue(h1head.framing, h1head.expectContinue, limited))
+                  HeadOutcome(head, routed, sendContinue(bodySink, routed))
               }
           }
       catch {
@@ -389,38 +397,32 @@ final class H1Transport[Ctx](
   }
 
   /**
-   * A declared fixed body larger than `maxRequestBodySize` is rejected from the
-   * head, before retention. Chunked bodies have no declared size, so they are
-   * buffered under the codec retention bound and checked after decoding.
+   * The machine's head `Out.Continue100` is the authority for "legal Expect and
+   * a pending body"; a head decision that closes the connection still
+   * suppresses the interim, so the client never uploads a body nobody will
+   * read.
    */
-  private def applyBodyLimit(
-    decision: HeadDecision[Ctx],
-    framing: H1BodyFraming,
-  ): HeadDecision[Ctx] =
-    framing match {
-      case H1BodyFraming.Fixed(length) if length > connector.maxRequestBodySize =>
-        HeadDecision.Reject(Response(Status.PayloadTooLarge), BodyPolicy.Discard, close = true)
-      case _                                                                    => decision
-    }
-
-  private def hasPendingBody(framing: H1BodyFraming): Boolean =
-    framing match {
-      case H1BodyFraming.Fixed(length) => length > 0L
-      case H1BodyFraming.Chunked       => true
-      case H1BodyFraming.Empty         => false
-    }
-
-  /**
-   * A legal `Expect: 100-continue` is answered only when the body will be read
-   * and the connection stays open: a head-time rejection that closes the
-   * connection skips the interim and answers directly, so the client never
-   * uploads a body that will be discarded.
-   */
-  private def sendContinue(framing: H1BodyFraming, expectContinue: Boolean, decision: HeadDecision[Ctx]): Boolean =
-    expectContinue && hasPendingBody(framing) && !(decision match {
+  private def sendContinue(bodySink: H1MachineSink, decision: HeadDecision[Ctx]): Boolean =
+    bodySink.out.contains(Out.Continue100) && !(decision match {
       case HeadDecision.Reject(_, _, close) => close
       case _                                => false
     })
+
+  /**
+   * Applies the machine's terminal `Out` list in order: `Respond(status)`
+   * writes the one error response, `CloseConnection` ends the turn, and any
+   * read-side effect (`EndStream`, `Trailers`) needs no wire action - request
+   * trailers are validated and then dropped, as before.
+   */
+  private def applyTerminalOut(effects: List[Out], fallback: H1Error, output: OutputStream): Unit = {
+    var status = H1MachineSink.statusOf(fallback)
+    effects.foreach {
+      case Out.Respond(code)   => status = code
+      case Out.CloseConnection => ()
+      case _                   => ()
+    }
+    writeError(output, status, H1Transport.reasonFor(status))
+  }
 
   /**
    * Serves one emitted request using its queued head decision. `Serve` invokes
@@ -445,28 +447,23 @@ final class H1Transport[Ctx](
             false
           } else writeResponse(method, h1request, response, output)
         case HeadDecision.Serve(_, _, _)             =>
-          if (h1request.body.length.toLong > connector.maxRequestBodySize) {
-            writeError(output, 413, "Payload Too Large")
-            false
-          } else {
-            val body     = Body.fromChunk(h1request.body)
-            val proxy    = dispatch.resolveProxy(outcome.head.headers, peer, peerTrusted)
-            val request  =
-              Request(
-                method,
-                dispatch.applyProxyUrl(outcome.head.url, proxy),
-                proxy.headers,
-                body,
-                outcome.head.version,
+          val body     = Body.fromChunk(h1request.body)
+          val proxy    = dispatch.resolveProxy(outcome.head.headers, peer, peerTrusted)
+          val request  =
+            Request(
+              method,
+              dispatch.applyProxyUrl(outcome.head.url, proxy),
+              proxy.headers,
+              body,
+              outcome.head.version,
+            )
+          val response =
+            if (!connector.requestTelemetry) dispatch.dispatch(request, outcome.decision)
+            else
+              dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
+                dispatch.dispatch(request, outcome.decision),
               )
-            val response =
-              if (!connector.requestTelemetry) dispatch.dispatch(request, outcome.decision)
-              else
-                dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
-                  dispatch.dispatch(request, outcome.decision),
-                )
-            writeResponse(method, h1request, response, output)
-          }
+          writeResponse(method, h1request, response, output)
       }
     } catch {
       case NonFatal(e) =>
@@ -789,20 +786,11 @@ object H1Transport {
 
   private val terminalChunk: Array[Byte] = "0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
 
-  private[h1] def statusFor(error: H1Error): Int =
-    error match {
-      case _: H1Error.UnsupportedExpectation => 417
-      case _: H1Error.BodyTooLarge           => 413
-      case _: H1Error.RetentionOverflow      => 413
-      case _                                 => 400
-    }
-
-  private[h1] def reasonFor(error: H1Error): String =
-    error match {
-      case _: H1Error.UnsupportedExpectation => "Expectation Failed"
-      case _: H1Error.BodyTooLarge           => "Payload Too Large"
-      case _: H1Error.RetentionOverflow      => "Payload Too Large"
-      case _                                 => "Bad Request"
+  private[h1] def reasonFor(status: Int): String =
+    status match {
+      case 417 => "Expectation Failed"
+      case 413 => "Payload Too Large"
+      case _   => "Bad Request"
     }
 
   /**
