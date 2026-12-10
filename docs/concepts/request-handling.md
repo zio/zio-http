@@ -27,7 +27,7 @@ A request is matched to a route first; middleware then runs around the chosen ha
 
 ## Handlers
 
-A `Handler` is a function that takes some input and produces a `Response`. The simplest handler ignores the request:
+A `Handler` is a function from an input to an output that may be effectful and may fail. In a route, the input is the `Request` (plus any path parameters) and the output is a `Response`. The simplest handler ignores the request:
 
 ```scala mdoc:compile-only
 import zio.http._
@@ -65,7 +65,7 @@ Errors in handlers are categorized as:
 
 **Handled errors** - Errors that have been converted to HTTP responses. These are represented as `Response` values with appropriate status codes.
 
-**Unhandled errors** - Errors that haven't been converted to responses yet. Before serving routes, you must handle all errors using methods like `handleError` or `handleErrorCause`.
+**Unhandled errors** - Errors that haven't been converted to responses yet. Before serving routes, you must handle all errors using methods like `handleError` or `handleErrorCause`. `handleError` sees only typed failures; a defect (an unexpected exception or a `ZIO.die`) reaches only `handleErrorCause`, and otherwise the server answers 500 Internal Server Error.
 
 ```scala mdoc:compile-only
 import zio._
@@ -86,12 +86,12 @@ To map each case of your own error type to its own status code, see [How to Map 
 
 Handlers can access contextual information through:
 
-- **Path parameters** - Values extracted from the URL path (e.g., `/users/:id`)
+- **Path parameters** - Values extracted from the URL path (e.g., the `id` in `Method.GET / "users" / int("id")`)
 - **Query parameters** - Key-value pairs from the URL query string
 - **Headers** - Request headers for content negotiation, authentication, etc.
 - **Body** - The request body for POST/PUT/PATCH requests
 
-ZIO HTTP provides typed access to all of these, catching parsing errors before your business logic runs.
+ZIO HTTP provides typed access to all of these. Path parameters and the inputs of an `Endpoint` are validated before your handler runs. With `Request#query` you receive an `Either` and decide what to do with a parsing error, while `Request#queryOrElse` falls back to its default value.
 
 ## The Handler Environment
 

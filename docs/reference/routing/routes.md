@@ -115,8 +115,11 @@ The only way to combine two routes collections is to concatenate them using the 
 val routes3 = routes1 ++ routes2
 ```
 
-If the routes have any overlap in their route patterns, then those on the left-side will take 
-precedence over those on the right-hand side.
+When more than one route matches a request, ZIO HTTP picks one by these rules:
+
+- A literal path segment, such as `"me"` in `Method.GET / "users" / "me"`, wins over a path parameter in the same position, such as `string("name")` in `Method.GET / "users" / string("name")`, whatever the order of the routes.
+- When two routes have the same pattern, the route added last, that is the one from the right-hand side of `++`, is used. ZIO HTTP logs a "Duplicate routes detected" warning on the first request.
+- When two path parameters can both match a segment, such as `int("id")` and `string("name")` for `/users/42`, the route added last is used, and no warning is logged.
 
 ## Transforming Routes
 

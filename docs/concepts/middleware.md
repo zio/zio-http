@@ -6,7 +6,7 @@ description: "What middleware is in ZIO HTTP, and how it intercepts requests and
 
 # Middleware
 
-A middleware has the purpose of intercepting a request, a response or both. It helps in implementing cross-cutting concerns like access logging, authentication, etc.
+A middleware wraps a set of routes: it can intercept requests, responses or both, and it can even add or remove routes. It helps in implementing cross-cutting concerns like access logging, authentication, etc. A middleware is attached with `@@`, for example `routes @@ Middleware.cors`.
 
 ZIO HTTP provides a lot out-of-the-box middlewares. For example for CORS or authentication.
 
