@@ -7,7 +7,7 @@ import zio._
 import zio.blocks.chunk.Chunk
 import zio.blocks.context.Context
 import zio.blocks.endpoint.RoutePattern
-import zio.blocks.mux.Mux
+import zio.blocks.mux.{Mux, MuxStream}
 import zio.test.TestAspect.sequential
 import zio.test._
 
@@ -272,10 +272,10 @@ object H2ConnectionLifecycleSpec extends ZIOSpecDefault {
           val fakeOut      = new ByteArrayOutputStream()
           val conn         = new H2Connection(fakeIn, fakeOut, maxConcurrentStreams = 10, drainTimeoutMs = 10000L)
           val mux          = Mux[Int, H2Frame, H2Frame](10)
-          val opened: Any  = mux.open(1)
+          val opened       = mux.open(1).asInstanceOf[MuxStream[Int, H2Frame, H2Frame]]
           val field        = classOf[H2Connection].getDeclaredField("activeStreams")
           field.setAccessible(true)
-          val streams      = field.get(conn).asInstanceOf[java.util.concurrent.ConcurrentHashMap[Int, Any]]
+          val streams      = field.get(conn).asInstanceOf[H2IntTable[MuxStream[Int, H2Frame, H2Frame]]]
           streams.put(1, opened)
           val sawInterrupt = new java.util.concurrent.atomic.AtomicBoolean(false)
           val drainThread  = new Thread(() => {

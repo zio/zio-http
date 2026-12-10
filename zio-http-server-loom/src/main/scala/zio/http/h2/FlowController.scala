@@ -16,7 +16,6 @@
 
 package zio.http.h2
 
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import java.util.concurrent.locks.{Condition, ReentrantLock}
 import java.util.concurrent.TimeUnit
@@ -47,7 +46,16 @@ import java.util.concurrent.TimeUnit
  * jvm-perf notes: the wait stays a Condition park (no spinning); lengths and
  * deadlines are primitive `long`/`int` (no boxing); the hot consume/charge
  * paths make no megamorphic calls; `ReceiveOutcome.Allowed` is a shared
- * singleton, so the common "frame fits" path allocates nothing.
+ * singleton, so the common "frame fits" path allocates nothing; per-stream
+ * state lives in an [[H2IntTable]] probed by primitive stream id, so a frame's
+ * window lookup allocates nothing and boxes no key.
+ *
+ * Threading: the per-stream table is a plain (non-thread-safe) structure. Every
+ * access - including the [[streamWindow]] read - is serialized by `lock`, the
+ * `ReentrantLock` that already guarded every mutation of the previous
+ * `ConcurrentHashMap`. `consumeSendWindow` holds it across the bounded
+ * `Condition.awaitNanos` park (which releases it while parked), exactly as
+ * before; no code path touches the table outside that lock.
  */
 final class FlowController(initialConnectionWindow: Int, initialStreamWindow: Int) {
   FlowController.requireValidInitialWindow(initialConnectionWindow, "connection")
@@ -56,7 +64,7 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   private val lock                    = new ReentrantLock(true)
   private val connectionUpdated       = lock.newCondition()
   private val connectionWindowValue   = new AtomicInteger(initialConnectionWindow)
-  private val streamStates            = new ConcurrentHashMap[Int, FlowController.StreamState]()
+  private val streamStates            = new H2IntTable[FlowController.StreamState]()
   private val connectionReceiveValue  = new AtomicInteger(FlowController.ConnectionReceiveWindow)
   private val connectionCreditPool    = new AtomicLong(0L)
   private val totalDequeued           = new AtomicLong(0L)
@@ -79,16 +87,19 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   def connectionReceiveWindow: Int = connectionReceiveValue.get()
 
   def streamWindow(streamId: Int): Int = {
-    val state = streamStates.get(streamId)
-    if (state.eq(null)) throw new NoSuchElementException("Unknown HTTP/2 stream: " + streamId)
-    state.window.get()
+    lock.lock()
+    try requireStreamState(streamId).window.get()
+    finally lock.unlock()
   }
 
   /** Remaining *receive* window of `streamId`, in bytes. */
   def streamReceiveWindow(streamId: Int): Int = {
-    val state = streamStates.get(streamId)
-    if (state.eq(null)) throw new NoSuchElementException("Unknown HTTP/2 stream: " + streamId)
-    state.receiveWindow.get()
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.eq(null)) throw new NoSuchElementException("Unknown HTTP/2 stream: " + streamId)
+      state.receiveWindow.get()
+    } finally lock.unlock()
   }
 
   /**
@@ -341,10 +352,8 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
     if (current.eq(null) || current.ne(state)) throw new NoSuchElementException("Unknown HTTP/2 stream: " + streamId)
   }
 
-  private def signalAllStreams(): Unit = {
-    val iterator = streamStates.values().iterator()
-    while (iterator.hasNext) iterator.next().updated.signalAll()
-  }
+  private def signalAllStreams(): Unit =
+    streamStates.foreach((_, state) => state.updated.signalAll())
 }
 
 object FlowController {
