@@ -58,7 +58,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
       suite("one event per scanned unit")(
         test("a bodyless request emits exactly one head event") {
           val sink    = new RecordingSink()
-          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(sink)
 
           val result = decoder.feed(wire("GET /a HTTP/1.1\r\nHost: x\r\n\r\n"))
 
@@ -70,7 +70,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
         },
         test("a fixed body emits the head and one data event carrying its exact length") {
           val sink    = new RecordingSink()
-          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(sink)
 
           val result = decoder.feed(wire("POST /s HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello"))
 
@@ -81,7 +81,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
         },
         test("each chunk emits size, data and chunk-end once, then the whole trailer section") {
           val sink    = new RecordingSink()
-          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(sink)
 
           val result = decoder.feed(
             wire(
@@ -112,8 +112,8 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
           )
           val one   = new RecordingSink()
           val drip  = new RecordingSink()
-          val whole = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, one)
-          val split = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, drip)
+          val whole = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(one)
+          val split = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(drip)
 
           whole.feed(bytes)
           var index = 0
@@ -137,7 +137,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
         test("a poisoned message emits exactly one abort event with the fatal error") {
           val tight   = H1Limits.Default.copy(maxUndecodedBytes = 8)
           val sink    = new RecordingSink(tight)
-          val decoder = new H1Decoder(tight, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(tight, _ => BodyPolicy.Buffer).withBodySink(sink)
 
           val result = decoder.feed(
             wire("POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n"),
@@ -154,7 +154,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
         },
         test("no event is emitted after the abort") {
           val sink    = new RecordingSink()
-          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(sink)
 
           decoder.feed(wire("GET / HTTP/1.1\r\nHost: x\r\nBad Header\r\n\r\n"))
           val afterPoison = sink.recorded.length
@@ -333,7 +333,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
           val identical = corpus.map { raw =>
             val plain    = new H1Decoder()
             val sink     = new RecordingSink()
-            val explicit = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, sink)
+            val explicit = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(sink)
             val left     = plain.feed(wire(raw))
             val right    = explicit.feed(wire(raw))
 
@@ -349,8 +349,8 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
           val raw      = "POST /d HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
           val buffered = new RecordingSink()
           val dropped  = new RecordingSink()
-          val first    = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer, buffered)
-          val second   = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Discard, dropped)
+          val first    = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Buffer).withBodySink(buffered)
+          val second   = new H1Decoder(H1Limits.Default, _ => BodyPolicy.Discard).withBodySink(dropped)
 
           val kept      = first.feed(wire(raw))
           val discarded = second.feed(wire(raw))

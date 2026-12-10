@@ -31,7 +31,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
 
   /** Feeds `bytes` one byte at a time through the given sink. */
   private def drip(bytes: Chunk[Byte], sink: H1BodySink, policy: BodyPolicy = BodyPolicy.Buffer): Decoded = {
-    val decoder  = new H1Decoder(limits, _ => policy, sink)
+    val decoder  = new H1Decoder(limits, _ => policy).withBodySink(sink)
     var requests = List.empty[H1Request]
     var failure  = Option.empty[H1Error]
     var index    = 0
@@ -47,7 +47,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
 
   /** Feeds `bytes` in `step`-sized slices through the given sink. */
   private def chunks(bytes: Chunk[Byte], step: Int, sink: H1BodySink): Decoded = {
-    val decoder  = new H1Decoder(limits, _ => BodyPolicy.Buffer, sink)
+    val decoder  = new H1Decoder(limits, _ => BodyPolicy.Buffer).withBodySink(sink)
     var requests = List.empty[H1Request]
     var failure  = Option.empty[H1Error]
     var index    = 0
@@ -95,7 +95,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
         },
         test("the machine tracks remaining demand down to zero while the body streams in") {
           val sink    = machineSink()
-          val decoder = new H1Decoder(limits, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(limits, _ => BodyPolicy.Buffer).withBodySink(sink)
           val bytes   = fixedBody
           val demands = List.newBuilder[Int]
           var index   = 0
@@ -154,7 +154,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
         },
         test("the chunked machine phase is closed-remote and silent after the terminal chunk") {
           val sink    = machineSink()
-          val decoder = new H1Decoder(limits, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(limits, _ => BodyPolicy.Buffer).withBodySink(sink)
           decoder.feed(chunkedBody)
 
           assertTrue(
@@ -166,7 +166,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
         test("a chunked body over the retention bound fails through the machine with 413") {
           val tight   = H1Limits.Default.copy(maxUndecodedBytes = 8)
           val machine = new H1MachineSink(tight)
-          val decoder = new H1Decoder(tight, _ => BodyPolicy.Buffer, machine)
+          val decoder = new H1Decoder(tight, _ => BodyPolicy.Buffer).withBodySink(machine)
 
           val result = decoder.feed(
             wire("POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n"),
@@ -182,7 +182,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
         },
         test("a corrupt chunk terminator still poisons before the machine is asked about data") {
           val sink    = machineSink()
-          val decoder = new H1Decoder(limits, _ => BodyPolicy.Buffer, sink)
+          val decoder = new H1Decoder(limits, _ => BodyPolicy.Buffer).withBodySink(sink)
           // 5 declares five bytes, but the chunk body is 'hellX': the CRLF
           // check sees 'X' where CR is required. The terminator is byte-level
           // syntax, so the decoder rejects it and never delivers the chunk.
@@ -224,7 +224,7 @@ object H1StreamingBodySpec extends ZIOSpecDefault {
         },
         test("a discarded 404-style body still consumes exactly its framing bytes") {
           val sink    = machineSink()
-          val decoder = new H1Decoder(limits, _ => BodyPolicy.Discard, sink)
+          val decoder = new H1Decoder(limits, _ => BodyPolicy.Discard).withBodySink(sink)
           val result  = decoder.feed(
             wire(
               "POST /missing HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" +

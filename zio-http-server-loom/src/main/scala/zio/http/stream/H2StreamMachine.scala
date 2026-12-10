@@ -26,17 +26,17 @@ import zio.http.h2.H2Error
  * send-only), so the default preserves wire behaviour. Setting a finite window
  * plus `autoWindowUpdate` opts into RFC 9113 sections 6.9/6.9.1 receiving.
  */
-final case class H2StreamConfig(
+private[http] final case class H2StreamConfig(
   streamId: Int,
-  sendWindow: Long = H2StreamConfig.DefaultWindow,
-  connectionSendWindow: Long = H2StreamConfig.DefaultWindow,
-  receiveWindow: Long = Long.MaxValue,
-  autoWindowUpdate: Boolean = false,
-  maxBodyBytes: Long = Long.MaxValue,
-  maxFrameSize: Int = 16384,
+  private[stream] sendWindow: Long = H2StreamConfig.DefaultWindow,
+  private[stream] connectionSendWindow: Long = H2StreamConfig.DefaultWindow,
+  private[stream] receiveWindow: Long = Long.MaxValue,
+  private[stream] autoWindowUpdate: Boolean = false,
+  private[stream] maxBodyBytes: Long = Long.MaxValue,
+  private[stream] maxFrameSize: Int = 16384,
 )
 
-object H2StreamConfig {
+private[http] object H2StreamConfig {
   val DefaultWindow: Long = 65535L
 }
 
@@ -48,7 +48,8 @@ object H2StreamConfig {
  * the driver owns the socket. Peer `RST_STREAM`/EOF close the stream with no
  * error value, matching today's `MuxStream` close.
  */
-final class H2StreamMachine(val config: H2StreamConfig) extends StreamMachine[H2State, In, Out] {
+private[http] final class H2StreamMachine(private[stream] val config: H2StreamConfig)
+    extends StreamMachine[H2State, In, Out] {
 
   def initial: H2State =
     H2State(
@@ -108,12 +109,12 @@ final class H2StreamMachine(val config: H2StreamConfig) extends StreamMachine[H2
    * Outbound capacity: bytes this stream may send right now, bounded by both
    * send windows and one frame. `0` is the FlowController park condition.
    */
-  def sendDemand(state: H2State): Int =
+  private[stream] def sendDemand(state: H2State): Int =
     if (state.closed) 0
     else clamp(math.min(math.min(state.sendWindow, state.connectionSendWindow), config.maxFrameSize.toLong))
 
   /** True when an END_STREAM from the peer has been observed. */
-  def remoteEnded(state: H2State): Boolean =
+  private[stream] def remoteEnded(state: H2State): Boolean =
     state.phase == Phase.HalfClosedRemote || state.phase == Phase.Closed
 
   // --------------------------------------------------------------- frames
