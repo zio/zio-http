@@ -43,7 +43,11 @@ import zio.http.{
  *   1. the 1 MiB connection receive ceiling wins over many live streams;
  *   2. a completed stream id cannot be reused;
  *   3. a slow consumer parks at its own window while a sibling upload runs;
- *   4. 2 GiB of sequential receive credit neither decays nor overflows.
+ *   4. the machine's reset drop path returns the credit it charged (DATA after
+ *      END_STREAM), proven over a real `H2Connection`;
+ *   5. four concurrent uploads share one connection's credit;
+ *   6. 2 GiB of sequential receive credit neither decays nor overflows
+ *      (H2_LOAD_FULL only: load evidence, not a CI gate).
  *
  * Every cell can fail for the bug it claims: the raw clients below honour the
  * server's windows or deliberately exercise the point where a naive receiver
@@ -202,7 +206,44 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
             } finally client.close()
           }
         }
-      } @@ TestAspect.timeout(900.seconds),
+        // 2 GiB of loopback uploads is load evidence, not a regression gate:
+        // it costs minutes, so it only runs when H2_LOAD_FULL is set. The
+        // ungated concurrency cell below keeps the multiplexed-credit path in CI.
+      } @@ TestAspect.timeout(900.seconds) @@ TestAspect.ifEnvSet("H2_LOAD_FULL"),
+      test("four concurrent 256 KiB uploads complete on one connection: 200s, no resets, no GOAWAY") {
+        withServer(RoutesUnderTest) { port =>
+          ZIO.attemptBlocking {
+            val streams = List(1, 3, 5, 7)
+            val body    = Array.fill[Byte](256 * KiB)(0x44.toByte)
+            val client  = new SlicedH2Client(port, sliceBytes = 16384)
+            try {
+              val started   = java.lang.System.nanoTime()
+              val outcomes  = client.uploadMany("/count", body, streams)
+              val elapsedMs = (java.lang.System.nanoTime() - started) / 1000000L
+              println(
+                s"[H2FlowControlConformanceSpec] concurrent streams=${streams.length} bodyBytesEach=${body.length} " +
+                  s"totalBytes=${body.length.toLong * streams.length} dataFrames=${client.dataFramesSent} " +
+                  s"statuses=${streams.map(id => outcomes.get(id).map(_.status))} " +
+                  s"resets=${client.resets} goAway=${client.goAway} elapsedMs=$elapsedMs",
+              )
+              assertTrue(
+                // 4 x 256 KiB is 1 MiB: past the 64 KiB connection window, so
+                // every stream has to be credited while its siblings are live.
+                streams.forall(id => outcomes.get(id).exists(outcome => outcome.completed && outcome.status == 200)),
+                streams.forall(id => outcomes.get(id).exists(_.bodyText == body.length.toString)),
+                client.resets.isEmpty,
+                client.goAway.isEmpty,
+                // Generous bound: a regression to serialised streams or a
+                // connection-window stall shows up as seconds, not milliseconds.
+                elapsedMs < 30000L,
+              )
+            } finally client.close()
+          }
+        }
+      } @@ TestAspect.timeout(60.seconds),
+      test("DATA after END_STREAM returns the dropped frame's connection credit") {
+        resetDropCreditCell()
+      } @@ TestAspect.timeout(60.seconds),
     ) @@ sequential
 
   // ─── cell 1: direct connection, no handler dequeue ────────────────────────
@@ -379,6 +420,143 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
     }
 
   private val ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
+
+  // ─── cell 5: the machine's reset drop path returns the charged credit ─────
+
+  /**
+   * Drives a real `H2Connection` over a socket and makes the machine drop two
+   * DATA frames on its `Out.ResetStream` branch: each frame arrives after the
+   * peer's END_STREAM, so `H2StreamMachine` answers `STREAM_CLOSED` and
+   * `deliverOpenedFrame` never queues it.
+   *
+   * Both frames were charged to the receive windows by `chargeInboundData`
+   * *before* the machine saw them, so the drop path owes the connection credit
+   * back (`accountUndelivered`). Two 16384-byte frames are exactly one
+   * connection credit threshold (32768 bytes), which makes a missing true-up
+   * visible from both sides at once: the connection receive window stays 32768
+   * bytes short and no connection-level WINDOW_UPDATE reaches the wire.
+   *
+   * A direct connection (no `H2Transport`) is deliberate: it is the only way to
+   * reach the machine's reset branch without a body pump whose dequeue credit
+   * would mask the true-up.
+   */
+  private def resetDropCreditCell(): ZIO[Any, Throwable, TestResult] =
+    ZIO.attemptBlocking {
+      val failure  = new AtomicReference[Throwable](null)
+      val finished = new CountDownLatch(1)
+      val flow     = new FlowController(initialConnectionWindow = 65535, initialStreamWindow = 65535)
+      val listener = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress)
+      val encoder  = new HpackEncoder()
+
+      val runner = Thread
+        .ofVirtual()
+        .start(() => {
+          var serverSocket: java.net.Socket = null
+          try {
+            serverSocket = listener.accept()
+            val connection = new H2Connection(
+              serverSocket.getInputStream,
+              serverSocket.getOutputStream,
+              maxConcurrentStreams = 64,
+              flowController = flow,
+            )
+            // Never dequeue: every charge below stays on the connection's books
+            // until the drop path trues it up.
+            connection.run(_ => ())
+          } catch { case t: Throwable => failure.set(t) }
+          finally {
+            if (serverSocket != null)
+              try serverSocket.close()
+              catch { case _: IOException => () }
+            try listener.close()
+            catch { case _: IOException => () }
+            finished.countDown()
+          }
+        })
+
+      val socket   = new java.net.Socket("127.0.0.1", listener.getLocalPort)
+      socket.setSoTimeout(20000)
+      val toServer = socket.getOutputStream
+      val reader   = new FrameReader(socket.getInputStream)
+      try {
+        toServer.write(ClientPreface)
+        toServer.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
+        toServer.flush()
+        val first  = reader.read()
+        val second = reader.read()
+        assertTrue(first.isInstanceOf[Settings], second.isInstanceOf[Settings])
+
+        def bodylessHeaders(streamId: Int): Headers =
+          Headers(
+            streamId,
+            encoder.encode(
+              List(
+                HeaderField(":method", "GET"),
+                HeaderField(":path", "/"),
+                HeaderField(":scheme", "http"),
+                HeaderField(":authority", "127.0.0.1"),
+              ),
+            ),
+            endStream = true,
+            endHeaders = true,
+          )
+
+        // Two streams half-closed(remote) by their own HEADERS END_STREAM, then
+        // one illegal DATA frame on each: both land on the reset drop path.
+        val frameBytes = Array.fill[Byte](16384)(0x41.toByte)
+        toServer.write(FrameCodec.encode(bodylessHeaders(1)).toArray)
+        toServer.write(FrameCodec.encode(bodylessHeaders(3)).toArray)
+        toServer.write(FrameCodec.encode(Data(1, Chunk.fromArray(frameBytes), endStream = false)).toArray)
+        toServer.write(FrameCodec.encode(Data(3, Chunk.fromArray(frameBytes), endStream = false)).toArray)
+        toServer.flush()
+
+        val expectedWindow          = FlowController.ConnectionReceiveWindow
+        var resets                  = List.empty[(Int, H2Error.Code)]
+        var connectionWindowUpdates = List.empty[Int]
+        // Short reads so a missing WINDOW_UPDATE fails the assertion below
+        // promptly instead of blocking on the socket until the test timeout.
+        socket.setSoTimeout(2000)
+        val deadline                = java.lang.System.currentTimeMillis() + 8000L
+        while (
+          (resets.length < 2 || connectionWindowUpdates.isEmpty) &&
+          java.lang.System.currentTimeMillis() < deadline
+        ) {
+          try
+            reader.read() match {
+              case r: RstStream     => resets ::= ((r.streamId, r.errorCode))
+              case wu: WindowUpdate => if (wu.streamId == 0) connectionWindowUpdates ::= wu.increment
+              case _                => ()
+            }
+          catch { case _: java.net.SocketTimeoutException => () }
+        }
+        val failureText             = Option(failure.get()).map(t => t.getClass.getSimpleName + ": " + t.getMessage)
+        println(
+          s"[H2FlowControlConformanceSpec] reset-drop resets=$resets connectionWus=$connectionWindowUpdates " +
+            s"window=${flow.connectionReceiveWindow} expectedWindow=$expectedWindow " +
+            s"dequeued=${flow.totalDequeuedBytes} pending=${flow.pendingConnectionCreditBytes} failure=$failureText",
+        )
+        assertTrue(
+          // One RST per offending stream, both for the RFC 9113 5.1 reason.
+          resets.sortBy(_._1) == List((1, H2Error.Code.STREAM_CLOSED), (3, H2Error.Code.STREAM_CLOSED)),
+          // The dropped bytes were credited back at the connection level ...
+          flow.totalDequeuedBytes == 32768L,
+          flow.pendingConnectionCreditBytes == 0L,
+          // ... and the increment really reached the wire ...
+          connectionWindowUpdates == List(32768),
+          // ... so the enforced connection receive window is whole again.
+          flow.connectionReceiveWindow == expectedWindow,
+          failure.get() == null,
+        )
+      } finally {
+        try socket.close()
+        catch { case _: IOException => () }
+        try listener.close()
+        catch { case _: IOException => () }
+        runner.join(5000L)
+        try toServer.close()
+        catch { case _: IOException => () }
+      }
+    }
 
   /** Minimal blocking frame reader over a pipe. */
   private final class FrameReader(in: InputStream) {

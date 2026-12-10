@@ -84,6 +84,9 @@ private[h2] final class H2StreamLifecycle private (val streamId: Int, machine: H
    * Feeds one inbound frame exactly as the connection's reader does and reports
    * whether this frame ended the peer's half (`Out.EndStream`).
    *
+   * Test-only: production feeds [[onInboundTransition]] and consumes the whole
+   * `Out` list; this boolean shape exists for the differential suites.
+   *
    * The first frame a stream sees is its head; every later HEADERS frame is
    * trailers (RFC 9113 8.1) and is mapped to [[In.H2Trailers]], never to a
    * second [[In.H2Headers]] - which the machine would reject as a protocol

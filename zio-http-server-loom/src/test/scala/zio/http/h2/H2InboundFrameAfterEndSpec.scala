@@ -93,8 +93,10 @@ object H2InboundFrameAfterEndSpec extends ZIOSpecDefault {
               client.sendUncheckedHeaders("POST", "/slow", streamId = 1, endStream = false)
               client.sendUnchecked(Data(streamId = 1, data = bytes(8), endStream = true))
               // A second HEADERS block on a half-closed(remote) stream: the
-              // machine classifies it as trailers and rejects it. Its pinned
-              // code is PROTOCOL_ERROR (H2StreamMachine.onTrailers).
+              // machine classifies it as trailers and, because the peer's half
+              // is already closed, answers with the RFC 9113 5.1 stream error
+              // STREAM_CLOSED (H2StreamMachine.onTrailers) - the same code DATA
+              // after END_STREAM gets.
               client.sendUncheckedHeaders("POST", "/slow", streamId = 1, endStream = true)
               client.readUntilQuiet(600)
 
@@ -108,7 +110,7 @@ object H2InboundFrameAfterEndSpec extends ZIOSpecDefault {
 
               println(s"[H2InboundFrameAfterEndSpec] headers-after-end reset=$reset goAway=$goAway sibling=$sibling")
               assertTrue(
-                reset.exists(code => code == H2Error.Code.PROTOCOL_ERROR || code == H2Error.Code.STREAM_CLOSED),
+                reset.contains(H2Error.Code.STREAM_CLOSED),
                 goAway.isEmpty,
                 sibling,
               )

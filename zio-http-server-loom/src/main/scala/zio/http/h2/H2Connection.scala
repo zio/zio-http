@@ -448,6 +448,12 @@ final class H2Connection(
           // END_STREAM, a frame on a reset stream). Reset exactly that stream
           // and do not queue the frame: `offerInbound` would reject it and the
           // resulting mux error would cancel every sibling.
+          //
+          // The frame was already charged to the receive windows by
+          // [[chargeInboundData]] (DATA is charged before any stream work), and
+          // this branch drops it instead of dequeuing it, so the charge has to
+          // be trued up here: exactly once, on the drop path.
+          accountUndelivered(frame)
           sendReset(frame.streamId, code)
           return
         case None       => ()
@@ -475,13 +481,19 @@ final class H2Connection(
   }
 
   /**
-   * Feeds one inbound frame to the stream's lifecycle and reports whether the
-   * peer's half is now ended (`Out.EndStream` in the transition), which is the
-   * connection's only cue to `signalRemoteClose`.
+   * Feeds one inbound frame to the stream's lifecycle and returns the resulting
+   * [[Transition]].
    *
-   * A stream whose lifecycle is missing falls back to the frame's own
-   * END_STREAM flag: the machine is derived bookkeeping, never a new reason for
-   * a legal frame to be dropped.
+   * The `Out` values are the contract, not a boolean: `Out.EndStream` is the
+   * connection's only cue to `signalRemoteClose`, and `Out.ResetStream` /
+   * `Out.GoAway` must be applied *before* the frame is queued (see
+   * [[deliverOpenedFrame]]), so a machine-decided stream error never reaches
+   * `offerInbound` and takes its siblings down.
+   *
+   * Returns `null` when the stream has no lifecycle entry (a stream this
+   * connection no longer tracks); the caller then falls back to the frame's own
+   * END_STREAM flag, because derived bookkeeping must never be the reason a
+   * legal frame is dropped.
    */
   private def feedInbound(frame: H2Frame): Transition[H2State, Out] = {
     val lifecycle = streamLifecycles.get(frame.streamId)

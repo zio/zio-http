@@ -25,9 +25,10 @@ import zio.http.{Handler, Request, Response, Route, Routes, Status, handler}
  *   1. Frame corpus, side by side: a real `MuxStream` receives the same inbound
  *      frames the connection would deliver, through the same
  *      `offerInbound`/`signalRemoteClose` calls, while the lifecycle is fed
- *      through the production entry point [[H2StreamLifecycle.onInbound]].
- *      After every step `remoteEnded` must equal "the peer sent END_STREAM" and
- *      the machine's closed state must equal the mux's `isClosed`.
+ *      through its boolean wrapper [[H2StreamLifecycle.onInbound]] (test-only;
+ *      production feeds `onInboundTransition`). After every step `remoteEnded`
+ *      must equal "the peer sent END_STREAM" and the machine's closed state
+ *      must equal the mux's `isClosed`.
  *   2. Raw-wire corpus against a live server: END_STREAM on HEADERS, on DATA
  *      and on a trailing HEADERS block all complete the request, and the
  *      trailing block is never treated as a second request head (it cannot
