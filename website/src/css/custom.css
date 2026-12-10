@@ -901,3 +901,12 @@ html.zh-index-page .theme-doc-sidebar-container {
 html.zh-index-page [class*='docMainContainer'] {
   max-width: 100%;
 }
+
+/* Index pages without a sidebar: the doc column fills the container, so the
+   content is centred like the category index pages. Without this the column
+   keeps the width it had beside the sidebar and sits on the left. */
+/* Docusaurus caps this column at 75% with !important, so match it. */
+html.zh-index-page [class*='docItemCol'] {
+  flex: 0 0 100%;
+  max-width: 100% !important;
+}
