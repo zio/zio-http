@@ -259,6 +259,27 @@ final class H2Transport[Ctx](
     )
   }
 
+  /**
+   * Writes the response for one stream.
+   *
+   * Machine effects on this path: `EndStream` is the only H2 outbound effect
+   * the machine produces (its local half has no outbound input, so `onLocalEnd`
+   * emits nothing), and it is applied where the transport already decided it -
+   * the response HEADERS frame finishes a bodyless response, otherwise the last
+   * DATA frame does, and both are mirrored by
+   * `H2Connection.markLocalFrameWrite` feeding `onLocalEnd` as the frame
+   * reaches the wire. The writes themselves stay here, on this stream's thread,
+   * under the connection write lock. `Respond` and `Trailers` are H1-only
+   * effects (an H2 response comes from the real `Response`, and this transport
+   * has no response-trailer path), so nothing here consumes them.
+   *
+   * The read side keeps deciding body completion from the frame it just
+   * dequeued (`data.endStream`/`headers.endStream`), never from the machine's
+   * derived remote half: the connection's reader thread feeds the machine ahead
+   * of this handler (it must, to signal the remote half before the frame is
+   * queued), so the stream-wide phase may already account for a later frame. A
+   * stream-wide flag cannot identify the single terminal frame.
+   */
   private def sendResponse(
     stream: MuxStream[Int, H2Frame, H2Frame],
     requestMethod: Method,

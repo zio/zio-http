@@ -43,9 +43,13 @@ import zio.http.stream.{H2State, H2StreamConfig, H2StreamMachine, In, Out, Phase
  * pure, so re-running a transition on a CAS retry is safe and no update is ever
  * lost.
  *
- * `remoteEnded` is sticky and is set only from a transition whose `Out` carried
- * [[Out.EndStream]], which is what makes "the peer's half is closed" a machine
- * fact rather than a frame flag re-inspected at each call site.
+ * `remoteEnded` is sticky, stream-wide bookkeeping: it is set only from a
+ * transition whose `Out` carried [[Out.EndStream]], and it is what the
+ * connection signals the peer's half-close from. The reader thread feeds the
+ * machine before a frame is queued, so this state can already be ahead of the
+ * stream's handler: it means "the peer's half has ended", never "this frame is
+ * the one that ended it". Per-frame decisions (the request body loop's terminal
+ * frame) therefore stay frame-local.
  */
 private[h2] final class H2StreamLifecycle private (val streamId: Int, machine: H2StreamMachine) {
 
