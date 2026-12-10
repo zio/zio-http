@@ -204,7 +204,11 @@ a.card:hover {
   overflow: hidden;
 }
 
-.areas > li {
+/* Infima spaces list items in docs (.markdown li + li); these lists are grids
+   and rows. The doubled class outranks Infima's selector. */
+.cards.cards > li,
+.pages.pages > li,
+.areas.areas > li {
   margin: 0;
 }
 
@@ -304,13 +308,6 @@ a.row:hover,
   background: var(--zh-surface-2);
 }
 
-.overview {
-  align-self: flex-start;
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: var(--zh-accent);
-}
-
 .group {
   display: flex;
   flex-direction: column;
@@ -324,14 +321,6 @@ a.row:hover,
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--zh-text-3);
-}
-
-.groupTitle a {
-  color: inherit;
-}
-
-.groupTitle a:hover {
-  color: var(--zh-accent);
 }
 
 @media (max-width: 996px) {

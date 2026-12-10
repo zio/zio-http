@@ -2,13 +2,13 @@
 id: index
 title: "ZIO HTTP Reference"
 sidebar_label: Reference
+hide_title: true
+hide_table_of_contents: true
+description: "Every ZIO HTTP data type and concept: the most used types, common tasks, and every area of the reference with all its pages."
 ---
 
-This section offers a detailed reference for the essential concepts and ideas in the ZIO HTTP library.
+import ReferenceIndex from '@site/src/components/ReferenceIndex';
 
-import DocCardList from '@theme/DocCardList';
-import IndexPageNoSidebar from '@site/src/components/IndexPageNoSidebar';
+<ReferenceIndex />
 
-<IndexPageNoSidebar />
-
-<DocCardList />
+Each type's methods are listed in the [API reference](pathname:///api/).

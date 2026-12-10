@@ -155,6 +155,17 @@ function AreaHead({area, opens}) {
   );
 }
 
+// The area's groups, with the area's own page (Endpoint, WebSocket, the
+// Testkit overview, ...) as the first chip of the untitled group.
+function withOwnPage(area) {
+  if (!area.href) return area.groups;
+  const own = {label: area.name, href: area.href};
+  const [first, ...rest] = area.groups;
+  return first && first.title === null
+    ? [{...first, pages: [own, ...first.pages]}, ...rest]
+    : [{title: null, href: null, pages: [own]}, ...area.groups];
+}
+
 function Area({area}) {
   // A single page (Overview, Server, Client, ...) is a plain link; an area with
   // pages opens in place.
@@ -174,23 +185,19 @@ function Area({area}) {
           <AreaHead area={area} opens />
         </summary>
         <div className={styles.body}>
-          {area.href && (
-            <Link className={styles.overview} to={area.href}>
-              Start with the {area.name} page →
-            </Link>
-          )}
-          {area.groups.map((group) => (
+          {withOwnPage(area).map((group) => (
             <div key={group.title || '_'} className={styles.group}>
               {group.title && (
-                <h3 className={styles.groupTitle}>
-                  {group.href ? (
-                    <Link to={group.href}>{group.title}</Link>
-                  ) : (
-                    group.title
-                  )}
-                </h3>
+                <h3 className={styles.groupTitle}>{group.title}</h3>
               )}
-              <Pages pages={group.pages} />
+              {/* A sub-category's own page (Headers, Message Body) is its first chip. */}
+              <Pages
+                pages={
+                  group.href
+                    ? [{label: group.title, href: group.href}, ...group.pages]
+                    : group.pages
+                }
+              />
             </div>
           ))}
         </div>
