@@ -272,7 +272,7 @@ test('the plain list in docs/reference/index.md matches the areas', () => {
     name: area.name,
     link: area.href
       ? `${area.href.replace(/^\/reference\//, '')}.md`
-      : `/category/${slug(area.key)}`,
+      : `../category/${slug(area.key)}`,
     text: area.text,
   }));
   assert.deepEqual(listed, expected);
