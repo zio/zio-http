@@ -153,6 +153,44 @@ final class H2Connection(
       markLocalFrameWrite(stream, frame)
     }
 
+  /**
+   * Writes a WINDOW_UPDATE frame under the connection write lock (`streamId` 0
+   * is the connection-level window). Returns true when the frame reached the
+   * wire, false when the increment was non-positive or a phase guard suppressed
+   * it.
+   *
+   * Phase gate: no WINDOW_UPDATE is written once the connection is draining
+   * (GOAWAY sent), closed, or after an inbound GOAWAY (which sets `closed`),
+   * and no stream-level WINDOW_UPDATE is written for a stream that is gone,
+   * closed, or half-closed - a stream's receive side ends with its END_STREAM,
+   * so crediting it afterwards would be a WINDOW_UPDATE for a closed stream on
+   * the peer's side.
+   *
+   * The increment is applied to the internal window by
+   * `FlowController.onCreditEmitted` only when this returns true, so the
+   * enforced window never grows ahead of what the peer was told.
+   */
+  def writeWindowUpdate(streamId: Int, increment: Int): Boolean = {
+    if (increment <= 0) return false
+    if (closed.get() || control.isGoingAway) return false
+    if (!isStreamReceiving(streamId)) return false
+    writeLock.synchronized {
+      if (increment <= 0 || closed.get() || control.isGoingAway || !isStreamReceiving(streamId)) false
+      else {
+        output.write(FrameCodec.encode(WindowUpdate(streamId, increment)).toArray)
+        output.flush()
+        true
+      }
+    }
+  }
+
+  /**
+   * Stream 0 is the connection window; a stream must be open and still
+   * receiving data.
+   */
+  private def isStreamReceiving(streamId: Int): Boolean =
+    streamId == 0 || mux.get(streamId).exists(stream => !stream.isClosed && !stream.isHalfClosed)
+
   def run(onStream: MuxStream[Int, H2Frame, H2Frame] => Unit): Unit = {
     control.startIdleTimer()
 
@@ -166,6 +204,14 @@ final class H2Connection(
           writeFrame(Settings(ack = true, Nil), flush = true)
         case other => throw protocolError("Expected client SETTINGS after preface, received: " + other)
       }
+
+      // No connection-level WINDOW_UPDATE is written here on purpose. The RFC
+      // 9113 connection window starts at 65535, and announcing a larger one
+      // would add a frame to every connection - changing the wire for existing
+      // accepted flows. Connection credit therefore fires at half of the
+      // window the peer actually sees (see
+      // FlowController.ConnectionCreditThreshold), which keeps a large upload
+      // moving without any setup frame.
 
       while (!closed.get()) handleFrame(readFrame(), onStream)
     } catch {
@@ -406,8 +452,11 @@ final class H2Connection(
    * no longer exists), and since the drain consumes the bytes they are credited
    * straight back to the connection pool.
    */
-  private def discardClosedStreamData(frame: Data): Unit =
+  private def discardClosedStreamData(frame: Data): Unit = {
     flowController.onOrphanDataReceived(FlowController.paddedLength(frame))
+    val increment = flowController.takeConnectionCredit()
+    if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
+  }
 
   private def applyIncomingWindowUpdate(frame: WindowUpdate): Unit =
     try flowController.applyWindowUpdate(frame.streamId, frame.increment)
