@@ -21,11 +21,13 @@ This abstraction allows middleware to engage with the `Routes` environment, and 
 
 The diagram below illustrates how `Middleware` works:
 
-<div style={{textAlign: 'center', margin: '10px'}}>
-
-![Middleware Diagram](middleware.svg)
-
-</div>
+<ThemedImage
+  alt="A request goes into the middleware and from there to the route, routes or handler. The response comes back from the route, routes or handler through the middleware to the caller. Every request and every response passes through the middleware."
+  sources={{
+    light: '/img/middleware-wrapper-light.svg',
+    dark: '/img/middleware-wrapper-dark.svg',
+  }}
+/>
 
 ## Usage
 
