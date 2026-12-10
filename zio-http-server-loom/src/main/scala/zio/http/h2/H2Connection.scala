@@ -6,6 +6,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.LockSupport
 
 import scala.util.control.NonFatal
 
@@ -178,17 +179,41 @@ final class H2Connection(
    * enforced window never grows ahead of what the peer was told.
    */
   def writeWindowUpdate(streamId: Int, increment: Int): Boolean = {
-    if (increment <= 0) return false
-    if (closed.get() || control.isGoingAway) return false
-    if (!isStreamReceiving(streamId)) return false
+    val (streamWritten, _) = writeWindowUpdates(streamId, increment, connectionIncrement = 0)
+    streamWritten
+  }
+
+  /**
+   * Writes the per-stream and connection credit owed by **one dequeue batch**
+   * under a single lock acquisition and a single flush. Returns which of the
+   * two frames reached the wire (`streamWritten`, `connectionWritten`).
+   *
+   * This is the batch shape of [[writeWindowUpdate]]: a read loop that drains
+   * several DATA frames computes one increment per level and emits both credit
+   * frames together, so a peer cannot buy one WINDOW_UPDATE (and one flush) per
+   * DATA frame it sends. Each frame is guarded exactly like the single-frame
+   * variant - non-positive increment, draining/closed connection, and a
+   * per-stream phase gate that refuses credit for a stream that is gone or no
+   * longer receiving.
+   */
+  def writeWindowUpdates(streamId: Int, streamIncrement: Int, connectionIncrement: Int): (Boolean, Boolean) = {
+    if (streamIncrement <= 0 && connectionIncrement <= 0) return (false, false)
+    var streamWritten     = false
+    var connectionWritten = false
     writeLock.synchronized {
-      if (increment <= 0 || closed.get() || control.isGoingAway || !isStreamReceiving(streamId)) false
-      else {
-        output.write(FrameCodec.encode(WindowUpdate(streamId, increment)).toArray)
-        output.flush()
-        true
+      if (!closed.get() && !control.isGoingAway) {
+        if (streamIncrement > 0 && isStreamReceiving(streamId)) {
+          output.write(FrameCodec.encode(WindowUpdate(streamId, streamIncrement)).toArray)
+          streamWritten = true
+        }
+        if (connectionIncrement > 0) {
+          output.write(FrameCodec.encode(WindowUpdate(0, connectionIncrement)).toArray)
+          connectionWritten = true
+        }
+        if (streamWritten || connectionWritten) output.flush()
       }
     }
+    (streamWritten, connectionWritten)
   }
 
   /**
@@ -839,10 +864,80 @@ final class H2Connection(
   private def flushOutput(): Unit =
     writeLock.synchronized(output.flush())
 
-  private def offerInbound(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Unit =
-    toUnit(stream.offerInbound(frame)).foreach(error =>
-      throw protocolError("Failed to deliver frame to stream " + stream.id + ": " + error),
-    )
+  /**
+   * Offers one inbound frame to its stream, with **bounded backpressure** on a
+   * full queue instead of a connection-fatal error.
+   *
+   * The mux inbound queue is bounded by *frame count*, while flow control is
+   * bounded by *bytes*: a peer may legally spend its whole 64 KiB window on
+   * 65536 one-byte DATA frames, which is 256 times the queue depth. Failing the
+   * connection on `QueueFull` therefore lets the peer's framing choice - not a
+   * protocol violation - tear down every stream on the connection.
+   *
+   * The reader waits for the stream's own consumer to make room (spin briefly,
+   * then park). The wait is bounded by
+   * [[H2Connection.InboundQueueOfferTimeoutMs]]; a stream whose handler still
+   * has not drained is reset with `ENHANCE_YOUR_CALM` (RFC 9113 section 11.2,
+   * excessive load), which is a per-stream outcome: siblings and the connection
+   * survive, and receive memory stays bounded by the queue plus one frame. The
+   * frame is accounted as dequeued either way, so the connection receive window
+   * is never shrunk by a frame that was dropped instead of delivered.
+   */
+  private def offerInbound(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Unit = {
+    var error = offerError(stream.offerInbound(frame))
+    if (error eq null) return
+    if (!error.isInstanceOf[MuxError.QueueFull])
+      throw protocolError("Failed to deliver frame to stream " + stream.id + ": " + error)
+
+    val deadline = System.nanoTime() + H2Connection.InboundQueueOfferTimeoutNanos
+    var attempt  = 0
+    // Retry only while the queue is the reason and the stream is still there:
+    // a stream that closed mid-wait is a plain drop, never a connection error.
+    while (error ne null) {
+      val queueFull = error.isInstanceOf[MuxError.QueueFull]
+      if (!queueFull || stream.isClosed) {
+        accountUndelivered(frame)
+        return
+      }
+      if (System.nanoTime() >= deadline) {
+        // The handler is not draining: shed this stream, never the connection.
+        accountUndelivered(frame)
+        sendReset(stream.id, H2Error.Code.ENHANCE_YOUR_CALM)
+        return
+      }
+      attempt += 1
+      if (attempt <= H2Connection.InboundQueueSpinAttempts) Thread.onSpinWait()
+      else LockSupport.parkNanos(H2Connection.InboundQueueParkNanos)
+      error = offerError(stream.offerInbound(frame))
+    }
+  }
+
+  /**
+   * Accounts a charged frame that will never be delivered: the bytes left the
+   * wire and the receive window, so they must be credited back rather than
+   * leaking window. A stream still registered pools them at stream level (its
+   * teardown moves them to the connection pool); an already-removed stream
+   * pools them at the connection level immediately.
+   */
+  private def accountUndelivered(frame: H2Frame): Unit =
+    frame match {
+      case data: Data =>
+        flowController.onDataDequeued(data.streamId, FlowController.paddedLength(data))
+        val increment = flowController.takeConnectionCredit()
+        if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
+      case _          => ()
+    }
+
+  /**
+   * Non-allocating `MuxError` probe for the union `Unit | MuxError` that
+   * `MuxStream.offerInbound` returns: `null` means the frame was queued.
+   */
+  private def offerError(result: Any): MuxError =
+    result match {
+      case error: MuxError       => error
+      case Left(error: MuxError) => error
+      case _                     => null
+    }
 
   private def isNewClientStream(streamId: Int): Boolean =
     mux.get(streamId).isEmpty && streamId > 0
@@ -871,6 +966,26 @@ private object H2Connection {
    * open site does not widen to a bare `Any` in its declared signature.
    */
   private type MuxOpenResult = Any
+
+  /**
+   * Bound on how long the reader waits for space in one stream's inbound queue
+   * before it sheds that stream (RST_STREAM `ENHANCE_YOUR_CALM`) instead of
+   * failing the connection. A peer that fragments a legal body into tiny DATA
+   * frames can exceed the mux queue depth (256 messages) while staying well
+   * inside its byte window; the consumer normally drains within microseconds,
+   * so this bound only fires for a handler that has stopped reading.
+   */
+  val InboundQueueOfferTimeoutMs: Long            = 5000L
+  private val InboundQueueOfferTimeoutNanos: Long = TimeUnit.MILLISECONDS.toNanos(InboundQueueOfferTimeoutMs)
+
+  /**
+   * Spin attempts before the reader parks; keeps the common burst case
+   * syscall-free.
+   */
+  private val InboundQueueSpinAttempts: Int = 1024
+
+  /** Park slice between offer retries once spinning is exhausted. */
+  private val InboundQueueParkNanos: Long = 20000L
 
   /**
    * Builds the SETTINGS payload to advertise from a single [[Http2Config]]
@@ -975,14 +1090,6 @@ private object H2Connection {
       case Left(error: MuxError)      => throw protocolError("Mux open failed: " + error)
       case error: MuxError            => throw protocolError("Mux open failed: " + error)
       case other                      => throw protocolError("Unexpected mux open result: " + other)
-    }
-
-  private def toUnit(result: Any): Option[MuxError] =
-    result match {
-      case Right(_)              => None
-      case Left(error: MuxError) => Some(error)
-      case error: MuxError       => Some(error)
-      case _                     => None
     }
 
   private def closeQuietly(resource: AutoCloseable): Unit =
