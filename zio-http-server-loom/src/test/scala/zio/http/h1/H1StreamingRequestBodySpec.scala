@@ -226,6 +226,59 @@ object H1StreamingRequestBodySpec extends ZIOSpecDefault {
           }
         }
       },
+      test("a route-level limit rejects a declared body at the head with 413") {
+        val route = Route(
+          RoutePattern(Method.POST, "/limited"),
+          handler { (req: Request) => responseAsResult(Response.text(countBody(req).toString)) },
+        ).streamBody(8L)
+        withStreamServer(Routes(route)) { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH1Client(port)
+            try {
+              client.sendRaw("POST /limited HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\n\r\n")
+              val response = client.readResponse()
+              val closed   = client.readByte()
+              assertTrue(response.status == 413, closed == -1)
+            } finally client.close()
+          }
+        }
+      },
+      test("a route-level limit stops a chunked body at the crossing chunk with 413") {
+        val route = Route(
+          RoutePattern(Method.POST, "/limited"),
+          handler { (req: Request) => responseAsResult(Response.text(countBody(req).toString)) },
+        ).streamBody(8L)
+        withStreamServer(Routes(route)) { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH1Client(port)
+            try {
+              client.sendRaw(
+                "POST /limited HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                  "4\r\nabcd\r\n4\r\nefgh\r\n4\r\nijkl\r\n0\r\n\r\n",
+              )
+              val response = client.readResponse()
+              assertTrue(response.status == 413)
+            } finally client.close()
+          }
+        }
+      },
+      test("a body within the route-level limit is served") {
+        val route = Route(
+          RoutePattern(Method.POST, "/limited"),
+          handler { (req: Request) => responseAsResult(Response.text(countBody(req).toString)) },
+        ).streamBody(8L)
+        withStreamServer(Routes(route)) { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH1Client(port)
+            try {
+              client.sendRaw("POST /limited HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+              client.sendRaw("8\r\nabcdefgh\r\n0\r\n\r\n")
+              val response = client.readResponse()
+              assertTrue(response.status == 200, response.bodyText == "8")
+            } finally client.close()
+          }
+        }
+      },
       test("Stream reports an unknown body length while Buffer keeps it known") {
         val routes = Routes(
           Route(

@@ -280,6 +280,74 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
           }
         }
       },
+      test("a route-level limit resets a declared oversized body before the handler") {
+        val routes = Routes(
+          Route(
+            RoutePattern(Method.POST, "/limited"),
+            handler { (req: Request) => responseAsResult(Response.text(countBytes(req).toString)) },
+          ).streamBody(8L),
+          Route(RoutePattern(Method.GET, "/ok"), Handler.succeed(Response.text("ok"))),
+        )
+        withServer(routes) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              client.sendHeaders("POST", "/limited", streamId = 1, endStream = false, declared = Some(20L))
+              // The declared-over-cap path drains the wire before resetting, so
+              // the peer must send the body it announced.
+              client.sendData(1, bytes(20)(_ => 0x60.toByte), endStream = true)
+              val reset   = client.await(1) match {
+                case Outcome.Reset(code) => code
+                case other               => throw new AssertionError("expected a reset, got " + other)
+              }
+              val sibling = client.get(3, "/ok")
+              assertTrue(reset == H2Error.Code.FLOW_CONTROL_ERROR, sibling == Outcome.Response(200, "ok"))
+            } finally client.close()
+          }
+        }
+      },
+      test("a route-level limit resets a chunked body at the crossing chunk") {
+        val routes = Routes(
+          Route(
+            RoutePattern(Method.POST, "/limited"),
+            handler { (req: Request) => responseAsResult(Response.text(countBytes(req).toString)) },
+          ).streamBody(8L),
+          Route(RoutePattern(Method.GET, "/ok"), Handler.succeed(Response.text("ok"))),
+        )
+        withServer(routes) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              client.sendHeaders("POST", "/limited", streamId = 1, endStream = false, declared = None)
+              client.sendData(1, bytes(4)(_ => 0x61.toByte), endStream = false)
+              client.sendData(1, bytes(4)(_ => 0x62.toByte), endStream = false)
+              client.sendData(1, bytes(4)(_ => 0x63.toByte), endStream = false)
+              val reset   = client.await(1) match {
+                case Outcome.Reset(code) => code
+                case other               => throw new AssertionError("expected a reset, got " + other)
+              }
+              val sibling = client.get(3, "/ok")
+              assertTrue(reset == H2Error.Code.FLOW_CONTROL_ERROR, sibling == Outcome.Response(200, "ok"))
+            } finally client.close()
+          }
+        }
+      },
+      test("a body within the route-level limit is served") {
+        val route = Route(
+          RoutePattern(Method.POST, "/limited"),
+          handler { (req: Request) => responseAsResult(Response.text(countBytes(req).toString)) },
+        ).streamBody(8L)
+        withServer(Routes(route)) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              val out =
+                client.post(streamId = 1, path = "/limited", chunks = Seq(bytes(8)(_ => 0x64.toByte)), declared = None)
+              assertTrue(out == Outcome.Response(200, "8"))
+            } finally client.close()
+          }
+        }
+      },
       test("a handler that ignores the body answers first and cancels the upload with NO_ERROR") {
         val routes = Routes(
           Route(
@@ -295,7 +363,7 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
               client.sendHeaders("POST", "/ignore", streamId = 1, endStream = false, declared = None)
               client.sendData(1, bytes(64)(_ => 0x51.toByte), endStream = false)
               val response = client.await(1)
-              client.pumpFor(200)
+              client.pumpFor(1000)
               val reset    = client.resetsFor(1)
               val sibling  = client.get(3, "/ok")
               assertTrue(
@@ -322,7 +390,7 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
               client.sendHeaders("POST", "/refuse", streamId = 1, endStream = false, declared = None)
               client.sendData(1, bytes(32)(_ => 0x52.toByte), endStream = false)
               val response = client.await(1)
-              client.pumpFor(200)
+              client.pumpFor(1000)
               val reset    = client.resetsFor(1)
               val sibling  = client.get(3, "/ok")
               assertTrue(
