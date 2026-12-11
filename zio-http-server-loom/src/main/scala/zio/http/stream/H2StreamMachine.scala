@@ -61,7 +61,7 @@ private[http] final class H2StreamMachine(private[stream] val config: H2StreamCo
       sendWindow = config.sendWindow,
       connectionSendWindow = config.connectionSendWindow,
       receiveWindow = config.receiveWindow,
-      declaredLength = None,
+      declaredLength = Long.MinValue,
       bodyBytes = 0L,
       draining = false,
       failure = None,
@@ -125,18 +125,18 @@ private[http] final class H2StreamMachine(private[stream] val config: H2StreamCo
   private def onHeaders(
     state: H2State,
     endStream: Boolean,
-    declaredLength: Option[Long],
+    declaredLength: Long,
   ): Transition[H2State, Out] =
     if (state.phase != Phase.Idle)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "HEADERS on a stream that already has headers")
-    else if (declaredLength.contains(-1L))
+    else if (declaredLength == -1L)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "conflicting or malformed content-length")
-    else if (declaredLength.exists(_ > config.maxBodyBytes))
+    else if (declaredLength != Long.MinValue && declaredLength > config.maxBodyBytes)
       fail(state, H2Error.Code.FLOW_CONTROL_ERROR, ErrorScope.Stream, "declared body exceeds maxRequestBodySize")
-    else if (endStream && declaredLength.exists(_ != 0L))
+    else if (endStream && declaredLength != Long.MinValue && declaredLength != 0L)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "END_STREAM with a non-zero content-length")
     else {
-      val next = state.copy(declaredLength = declaredLength.filter(_ >= 0L))
+      val next = state.copy(declaredLength = if (declaredLength < 0L) Long.MinValue else declaredLength)
       if (endStream) Transition(next.copy(phase = remoteEndPhase(state)), List(Out.EndStream))
       else Transition(next.copy(phase = Phase.Open), Nil)
     }
@@ -163,7 +163,7 @@ private[http] final class H2StreamMachine(private[stream] val config: H2StreamCo
           receiveWindow = window,
           phase = if (endStream) remoteEndPhase(state) else state.phase,
         )
-      if (endStream && state.declaredLength.exists(_ != received))
+      if (endStream && state.declaredLength >= 0L && state.declaredLength != received)
         fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "content-length does not match the received body")
       else {
         val out =
@@ -185,7 +185,7 @@ private[http] final class H2StreamMachine(private[stream] val config: H2StreamCo
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "trailers on a non-open stream")
     else if (!endStream)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "trailers must carry END_STREAM")
-    else if (state.declaredLength.exists(_ != state.bodyBytes))
+    else if (state.declaredLength >= 0L && state.declaredLength != state.bodyBytes)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "content-length does not match the received body")
     else Transition(state.copy(phase = remoteEndPhase(state)), List(Out.EndStream))
 

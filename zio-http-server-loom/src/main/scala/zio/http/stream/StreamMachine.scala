@@ -115,6 +115,9 @@ private[http] object H1State {
 /**
  * H2 state: RFC 9113 section 5.1 phase plus per-stream and connection send
  * windows and an optional receive window (see [[H2StreamConfig]]).
+ *
+ * `declaredLength` uses `Long.MinValue` for "absent": no Content-Length header,
+ * or one that does not apply to this stream.
  */
 private[http] final case class H2State(
   phase: Phase,
@@ -122,7 +125,7 @@ private[http] final case class H2State(
   private[stream] sendWindow: Long,
   private[stream] connectionSendWindow: Long,
   receiveWindow: Long,
-  private[stream] declaredLength: Option[Long],
+  private[stream] declaredLength: Long,
   bodyBytes: Long,
   private[stream] draining: Boolean,
   failure: Option[StreamError],
@@ -145,8 +148,11 @@ private[http] object In {
   /** H1 request head: the machine resolves Content-Length/chunked itself. */
   final case class H1Head(method: String, headers: H1Headers) extends In
 
-  /** H2 request HEADERS, after HPACK decoding. */
-  final case class H2Headers(endStream: Boolean, declaredLength: Option[Long]) extends In
+  /**
+   * H2 request HEADERS, after HPACK decoding. `declaredLength` uses
+   * `Long.MinValue` for "absent" and `-1L` for "conflicting/malformed".
+   */
+  final case class H2Headers(endStream: Boolean, declaredLength: Long) extends In
 
   /** Body bytes, already de-framed by the codec (CL slice or one chunk). */
   final case class Data(bytes: Int, endStream: Boolean = false) extends In

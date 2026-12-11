@@ -111,7 +111,11 @@ private[h2] final class H2StreamLifecycle private (val streamId: Int, machine: H
       case _                        => Transition(state, Nil)
     }
 
-  def onHeaders(endStream: Boolean, declaredLength: Option[Long] = None): Transition[H2State, Out] =
+  /**
+   * `declaredLength` uses `Long.MinValue` for "absent" and `-1L` for
+   * "conflicting/malformed".
+   */
+  def onHeaders(endStream: Boolean, declaredLength: Long = Long.MinValue): Transition[H2State, Out] =
     feed(In.H2Headers(endStream, declaredLength))
 
   def onTrailers(endStream: Boolean): Transition[H2State, Out] =

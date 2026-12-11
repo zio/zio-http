@@ -55,7 +55,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
     suite("H2StreamMachineSpec")(
       suite("RFC 9113 stream states")(
         test("HEADERS without END_STREAM opens the stream") {
-          val (state, out) = run(List(In.H2Headers(endStream = false, declaredLength = Some(5L))))
+          val (state, out) = run(List(In.H2Headers(endStream = false, declaredLength = 5L)))
           assertTrue(
             state.phase == Phase.Open,
             out.isEmpty,
@@ -63,7 +63,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           )
         },
         test("HEADERS with END_STREAM half-closes the remote side") {
-          val (state, out) = run(List(In.H2Headers(endStream = true, declaredLength = None)))
+          val (state, out) = run(List(In.H2Headers(endStream = true, declaredLength = Long.MinValue)))
           assertTrue(
             state.phase == Phase.HalfClosedRemote,
             out == List(Out.EndStream),
@@ -73,7 +73,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("DATA with END_STREAM half-closes the remote side") {
           val (state, out) =
-            run(List(In.H2Headers(endStream = false, declaredLength = Some(5L)), In.Data(5, endStream = true)))
+            run(List(In.H2Headers(endStream = false, declaredLength = 5L), In.Data(5, endStream = true)))
           assertTrue(
             state.phase == Phase.HalfClosedRemote,
             state.bodyBytes == 5L,
@@ -82,13 +82,15 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("onLocalEnd after the remote end closes both halves") {
           val machine = new H2StreamMachine(open)
-          val remote  = machine.onFrame(machine.initial, In.H2Headers(endStream = true, declaredLength = None)).state
+          val remote  =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = true, declaredLength = Long.MinValue)).state
           val local   = machine.onLocalEnd(remote)
           assertTrue(local.state.phase == Phase.Closed, machine.isClosed(local.state), local.out.isEmpty)
         },
         test("onLocalEnd first yields half-closed(local), then peer END_STREAM closes") {
           val machine = new H2StreamMachine(open)
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val local   = machine.onLocalEnd(headers).state
           val closed  =
             machine.onFrame(local, In.Data(0, endStream = true)).state
@@ -101,7 +103,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("DATA after END_STREAM is STREAM_CLOSED") {
           val (state, out) =
-            run(List(In.H2Headers(endStream = true, declaredLength = None), In.Data(1, endStream = false)))
+            run(List(In.H2Headers(endStream = true, declaredLength = Long.MinValue), In.Data(1, endStream = false)))
           assertTrue(
             state.phase == Phase.Failed,
             code(state).contains(H2Error.Code.STREAM_CLOSED),
@@ -112,12 +114,12 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
       suite("content-length rules")(
         test("a matching content-length is accepted") {
           val (state, out) =
-            run(List(In.H2Headers(endStream = false, declaredLength = Some(3L)), In.Data(3, endStream = true)))
+            run(List(In.H2Headers(endStream = false, declaredLength = 3L), In.Data(3, endStream = true)))
           assertTrue(state.phase == Phase.HalfClosedRemote, out == List(Out.Deliver(3), Out.EndStream))
         },
         test("a content-length mismatch resets with PROTOCOL_ERROR") {
           val (state, out) =
-            run(List(In.H2Headers(endStream = false, declaredLength = Some(5L)), In.Data(4, endStream = true)))
+            run(List(In.H2Headers(endStream = false, declaredLength = 5L), In.Data(4, endStream = true)))
           assertTrue(
             state.phase == Phase.Failed,
             code(state).contains(H2Error.Code.PROTOCOL_ERROR),
@@ -125,16 +127,27 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           )
         },
         test("END_STREAM with a non-zero content-length resets with PROTOCOL_ERROR") {
-          val (state, _) = run(List(In.H2Headers(endStream = true, declaredLength = Some(3L))))
+          val (state, _) = run(List(In.H2Headers(endStream = true, declaredLength = 3L)))
           assertTrue(code(state).contains(H2Error.Code.PROTOCOL_ERROR))
         },
         test("a conflicting duplicate content-length resets with PROTOCOL_ERROR") {
-          val (state, _) = run(List(In.H2Headers(endStream = false, declaredLength = Some(-1L))))
+          val (state, _) = run(List(In.H2Headers(endStream = false, declaredLength = -1L)))
           assertTrue(code(state).contains(H2Error.Code.PROTOCOL_ERROR))
+        },
+        test("a negative content-length with END_STREAM resets with PROTOCOL_ERROR") {
+          val (state, _) = run(List(In.H2Headers(endStream = true, declaredLength = -5L)))
+          assertTrue(
+            code(state).contains(H2Error.Code.PROTOCOL_ERROR),
+            state.failure.exists(_.message == "END_STREAM with a non-zero content-length"),
+          )
+        },
+        test("a negative content-length without END_STREAM is treated as absent") {
+          val (state, _) = run(List(In.H2Headers(endStream = false, declaredLength = -5L)))
+          assertTrue(state.failure.isEmpty, state.declaredLength == Long.MinValue)
         },
         test("a declared body over maxRequestBodySize resets with FLOW_CONTROL_ERROR") {
           val machine      = new H2StreamMachine(capped)
-          val (state, out) = run(List(In.H2Headers(endStream = false, declaredLength = Some(11L))), machine)
+          val (state, out) = run(List(In.H2Headers(endStream = false, declaredLength = 11L)), machine)
           assertTrue(
             code(state).contains(H2Error.Code.FLOW_CONTROL_ERROR),
             out == List(Out.ResetStream(H2Error.Code.FLOW_CONTROL_ERROR)),
@@ -143,7 +156,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         test("received bytes over maxRequestBodySize reset with FLOW_CONTROL_ERROR") {
           val (state, _) =
             run(
-              List(In.H2Headers(endStream = false, declaredLength = None), In.Data(11)),
+              List(In.H2Headers(endStream = false, declaredLength = Long.MinValue), In.Data(11)),
               new H2StreamMachine(capped),
             )
           assertTrue(code(state).contains(H2Error.Code.FLOW_CONTROL_ERROR))
@@ -154,7 +167,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           val machine = new H2StreamMachine(
             open.copy(receiveWindow = 10L, autoWindowUpdate = false),
           )
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val after   = machine.onFrame(headers, In.Data(10)).state
           val failed  = machine.onFrame(after, In.Data(1))
           assertTrue(
@@ -169,7 +183,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           val machine = new H2StreamMachine(
             open.copy(receiveWindow = 10L, autoWindowUpdate = true),
           )
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val result  = machine.onFrame(headers, In.Data(10))
           assertTrue(
             result.state.receiveWindow == 10L,
@@ -179,7 +194,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("send demand is zero at window exhaustion and recovers on WINDOW_UPDATE") {
           val machine = new H2StreamMachine(open.copy(sendWindow = 0L))
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val updated = machine.onFrame(headers, In.WindowUpdate(100))
           assertTrue(
             machine.sendDemand(headers) == 0,
@@ -188,12 +204,14 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("connection-level window exhaustion also blocks sends") {
           val machine = new H2StreamMachine(open.copy(connectionSendWindow = 0L))
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           assertTrue(machine.sendDemand(headers) == 0)
         },
         test("a stream window past 2^31-1 is a stream FLOW_CONTROL_ERROR") {
           val machine = new H2StreamMachine(open)
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val result  = machine.onFrame(headers, In.WindowUpdate(Int.MaxValue))
           assertTrue(
             code(result.state).contains(H2Error.Code.FLOW_CONTROL_ERROR),
@@ -202,7 +220,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("a connection window past 2^31-1 is a connection error with GOAWAY") {
           val machine = new H2StreamMachine(open)
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val result  = machine.onFrame(headers, In.WindowUpdate(Int.MaxValue, connectionLevel = true))
           assertTrue(
             code(result.state).contains(H2Error.Code.FLOW_CONTROL_ERROR),
@@ -212,7 +231,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("a non-positive WINDOW_UPDATE is a connection PROTOCOL_ERROR") {
           val machine = new H2StreamMachine(open)
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val result  = machine.onFrame(headers, In.WindowUpdate(0))
           assertTrue(code(result.state).contains(H2Error.Code.PROTOCOL_ERROR))
         },
@@ -222,7 +242,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           val (state, out) =
             run(
               List(
-                In.H2Headers(endStream = false, declaredLength = Some(3L)),
+                In.H2Headers(endStream = false, declaredLength = 3L),
                 In.Data(3),
                 In.H2Trailers(endStream = true),
               ),
@@ -231,7 +251,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("trailing HEADERS without END_STREAM reset with PROTOCOL_ERROR") {
           val (state, _) =
-            run(List(In.H2Headers(endStream = false, declaredLength = None), In.H2Trailers(endStream = false)))
+            run(List(In.H2Headers(endStream = false, declaredLength = Long.MinValue), In.H2Trailers(endStream = false)))
           assertTrue(code(state).contains(H2Error.Code.PROTOCOL_ERROR))
         },
         test("trailers on an idle stream reset with PROTOCOL_ERROR") {
@@ -240,7 +260,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("trailers after the peer's END_STREAM reset with STREAM_CLOSED, not PROTOCOL_ERROR") {
           val (state, _) =
-            run(List(In.H2Headers(endStream = true, declaredLength = Some(0L)), In.H2Trailers(endStream = true)))
+            run(List(In.H2Headers(endStream = true, declaredLength = 0L), In.H2Trailers(endStream = true)))
           assertTrue(
             state.phase == Phase.Failed,
             code(state).contains(H2Error.Code.STREAM_CLOSED),
@@ -251,7 +271,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
       suite("abort, EOF and GOAWAY")(
         test("a peer RST_STREAM closes quietly and sends no echo") {
           val (state, out) =
-            run(List(In.H2Headers(endStream = false, declaredLength = None), In.Data(2), In.Abort))
+            run(List(In.H2Headers(endStream = false, declaredLength = Long.MinValue), In.Data(2), In.Abort))
           assertTrue(
             state.phase == Phase.Closed,
             state.failure.isEmpty,
@@ -260,12 +280,13 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("EOF mid-body closes quietly") {
           val (state, _) =
-            run(List(In.H2Headers(endStream = false, declaredLength = None), In.Data(2), In.Eof))
+            run(List(In.H2Headers(endStream = false, declaredLength = Long.MinValue), In.Data(2), In.Eof))
           assertTrue(state.phase == Phase.Closed, state.failure.isEmpty)
         },
         test("GOAWAY covering this stream keeps it draining until EOF") {
           val machine  = new H2StreamMachine(open)
-          val headers  = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers  =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val draining = machine.onFrame(headers, In.GoAway(1))
           val closed   = machine.onFrame(draining.state, In.Eof)
           assertTrue(
@@ -277,7 +298,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
         },
         test("GOAWAY below this stream id refuses it with REFUSED_STREAM") {
           val machine = new H2StreamMachine(open)
-          val headers = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
+          val headers =
+            machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
           val result  = machine.onFrame(headers, In.GoAway(0))
           assertTrue(
             result.state.phase == Phase.Failed,
@@ -289,7 +311,7 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           val machine = new H2StreamMachine(open)
           val closed  = machine.onFrame(machine.initial, In.Abort).state
           val results = List[In](
-            In.H2Headers(endStream = false, declaredLength = None),
+            In.H2Headers(endStream = false, declaredLength = Long.MinValue),
             In.Data(1, endStream = true),
             In.H2Trailers(endStream = true),
             In.WindowUpdate(1),
@@ -324,8 +346,8 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           val (state, _) =
             run(
               List(
-                In.H2Headers(endStream = false, declaredLength = None),
-                In.H2Headers(endStream = true, declaredLength = None),
+                In.H2Headers(endStream = false, declaredLength = Long.MinValue),
+                In.H2Headers(endStream = true, declaredLength = Long.MinValue),
               ),
             )
           assertTrue(code(state).contains(H2Error.Code.PROTOCOL_ERROR))

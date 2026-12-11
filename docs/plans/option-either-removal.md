@@ -488,6 +488,58 @@ That is −64…−88 B per request, i.e. the 2–4 wrapper objects the plan pre
 (~120 B) minus the `HeadAccepted`/`Deliver` instances that remain. `h1Codec`
 stays at 248 tests and `serverLoom` at 692 (4 pre-existing ignored).
 
+## Wave 4 as built
+
+`Option[Long]` declared length became a primitive with three meanings, and
+`openStream` lost its `Option`:
+
+* Sentinel contract, documented at each declaration: `Long.MinValue` = **absent**,
+  `-1L` = **present but conflicting/malformed** (already the tree's conflict
+  value), `>= 0L` = the declared length.
+* Sites: `H2State.declaredLength`, `In.H2Headers`, `H2StreamLifecycle.onHeaders`,
+  `H2Transport.declaredContentLength`, `readRequestBody`, `checkEmptyBodyLength`,
+  `checkReceivedLength`, `buildResponseHeaders` (whose `contentLength` uses `-1L`
+  for "unknown"), and `H2Connection.openStream` (now `MuxStream | Null`).
+* The machine checks now say "present" as `declaredLength != Long.MinValue`
+  rather than `>= 0L`. That distinction is load-bearing: a peer can legally send
+  `Content-Length: -5`, which the old `Some(-5L)` rejected with
+  `"END_STREAM with a non-zero content-length"`; `>= 0L` would have silently
+  accepted it. Two regression tests pin both the rejection and the
+  without-END_STREAM normalisation.
+* `H2Transport.declaredContentLength` grew one guard for the one parsed value
+  that collides with the absent sentinel (`-9223372036854775808`): it is treated
+  as malformed (`-1L`) and rejected exactly as before.
+
+Deliberately not changed: `StreamError.h1Error`/`h2Code`/`h2Scope` (terminal
+error path — one allocation per failed stream, `Option[H2Error.Code]` would box
+the `AnyVal` in a union anyway, and its live consumer is `H1MachineSink`, which
+wave 3 owns); `H2Connection.localSettings` and `settingsFor(maxHeaderListSize)`
+(published signatures, startup-only); `PendingHeaders.priority` (one `Some` per
+HEADERS that actually carries priority, and the field is the public model's
+`Headers.priority` anyway).
+
+### Allocation
+
+There is no end-to-end H2 harness, and the machine types are
+`private[h2]`/`private[stream]`, so no benchmark in `zio-http-benchmarks` can
+reach this path — the numbers here are a per-request object count, not a JMH
+measurement:
+
+| removed per H2 request | objects |
+|---|---:|
+| `declaredContentLength`: `Option` + `Some` + boxed `Long` | 3 |
+| `openStream`: `Some(stream)` per accepted stream | 1 |
+| **total with a Content-Length header** | **~4** |
+
+Remaining on the same path (out of scope): `toLongOption` per
+`Content-Length` value, `response.body.length: Option[Long]`, and
+`H2State.failure: Option[StreamError]` on the error path.
+
+### Tests
+
+`serverLoom` 694 pass (692 + the 2 new sentinel regression tests), 4 pre-existing
+ignored; `h2Codec` and `clientJava` compile.
+
 ## Status
 
 - [x] Inventory + classification
@@ -497,5 +549,5 @@ stays at 248 tests and `serverLoom` at 692 (4 pre-existing ignored).
 - [x] Wave 1 commit + bookmark `api-unions-v4-wave1` pushed to `fork`
 - [x] Wave 2 (H2 codec frame path)
 - [x] Wave 3 (body-sink decision protocol)
-- [ ] Wave 4 (H2 engine stream tables)
+- [x] Wave 4 (H2 engine stream tables)
 - [ ] Wave 5 (client-java pool / body input)

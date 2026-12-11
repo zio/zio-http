@@ -41,7 +41,7 @@ object StreamMachineModelSpec extends ZIOSpecDefault {
   private val allEvents: List[In] =
     List(
       In.H1Head("POST", h1Headers),
-      In.H2Headers(endStream = false, declaredLength = None),
+      In.H2Headers(endStream = false, declaredLength = Long.MinValue),
       In.Data(1),
       In.Data(1, endStream = true),
       In.ChunkSize(1),
@@ -76,9 +76,10 @@ object StreamMachineModelSpec extends ZIOSpecDefault {
   }
 
   private def h2Reachable: List[H2State] = {
-    val machine   = new H2StreamMachine(H2StreamConfig(streamId = 1))
-    val opened    = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = None)).state
-    val remoteEnd = machine.onFrame(machine.initial, In.H2Headers(endStream = true, declaredLength = None)).state
+    val machine = new H2StreamMachine(H2StreamConfig(streamId = 1))
+    val opened = machine.onFrame(machine.initial, In.H2Headers(endStream = false, declaredLength = Long.MinValue)).state
+    val remoteEnd =
+      machine.onFrame(machine.initial, In.H2Headers(endStream = true, declaredLength = Long.MinValue)).state
     val localEnd  = machine.onLocalEnd(opened).state
     List(
       machine.initial,
@@ -216,7 +217,7 @@ object StreamMachineModelSpec extends ZIOSpecDefault {
       test("any split of an H2 body reaches the same terminal state") {
         val machine = new H2StreamMachine(H2StreamConfig(streamId = 1))
         check(Gen.int(0, 200)) { total =>
-          val head     = In.H2Headers(endStream = total == 0, declaredLength = Some(total.toLong))
+          val head     = In.H2Headers(endStream = total == 0, declaredLength = total.toLong)
           val whole    =
             runH2(machine, List(head) ++ (if (total == 0) Nil else List(In.Data(total, endStream = true))))
           val splitEvs =
