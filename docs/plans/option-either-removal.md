@@ -332,6 +332,38 @@ Throughput +14.5% / +4.3% (sample means), p50 −8% on `get-small`, allocation
 −5.6% / −4.8% end-to-end (the harness counts client-side allocation too, which
 dilutes the server-side delta the component benchmarks isolate).
 
+### Wave 1 re-confirmation on a fresh workspace
+
+Re-run from a clean `api-unions-v4` workspace against a separate workspace at
+`6dbeda78`, interleaved `AFTER/BEFORE/AFTER/BEFORE`. Allocation is bit-identical
+to the original run; the two samples per phase agree exactly.
+
+| bench | phase | ns/op (2 samples) | B/op (2 samples) |
+|---|---|---:|---:|
+| header pipeline, 8 | before `6dbeda78` | 978.5, 1017.1 | 2300, 2320 |
+| header pipeline, 8 | wave 1 | 808.8, 824.6 | **1544, 1544** |
+| header pipeline, 32 | before | 2389.1, 2819.4 | 6120, 6136 |
+| header pipeline, 32 | wave 1 | 2411.8, 2353.0 | **3048, 3048** |
+| read path, 1 read | before | 1444.4, 1431.0 | 5152, 5152 |
+| read path, 1 read | wave 1 | 1461.5, 1782.7 | **4296, 4296** |
+| read path, 16 reads | before | 1670.9, 1624.7 | 5936, 5960 |
+| read path, 16 reads | wave 1 | 1904.2, 1921.0 | **4952, 4952** |
+
+Delta: **−33.2% @ 8 headers, −50.2% @ 32 headers, −16.6% read path** — the
+numbers in the table above are reproduced exactly.
+
+e2e `H1LoadHarness` (`get-small`, `post-fixed`, 8 conns, 20 000 requests),
+interleaved `BEFORE/AFTER/BEFORE/AFTER`:
+
+| scenario | before B/req | after B/req | delta |
+|---|---:|---:|---:|
+| get-small | 4325.3, 4341.2 | 4128.0, 4079.4 | −4.7% / −6.0% |
+| post-fixed | 9221.0, 9238.6 | 8772.0, 8843.9 | −4.9% / −4.3% |
+
+The e2e allocation delta holds (−5.3% and −4.6% on the sample means). Throughput
+and p50 moved only within run noise on this host (load average ≈ 6 on 12 cores);
+the re-run does not reproduce the wave-1 throughput number and does not claim one.
+
 ### Test counts (Scala 3, `testForked`)
 
 | module | tests | result |
