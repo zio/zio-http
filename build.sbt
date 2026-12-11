@@ -470,7 +470,7 @@ lazy val sbtZioHttpGrpc = (project in file("sbt-zio-http-grpc"))
     libraryDependencies ++= Seq(
       "com.thesamet.scalapb" %% "compilerplugin"  % "0.11.21",
       "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.21" % "protobuf",
-      "com.google.protobuf"   % "protobuf-java"   % "4.36.2"  % "protobuf",
+      "com.google.protobuf"   % "protobuf-java"   % "4.37.0"  % "protobuf",
     ),
   )
   .settings(
@@ -494,7 +494,7 @@ lazy val sbtZioHttpGrpcTests = (project in file("sbt-zio-http-grpc-tests"))
     libraryDependencies ++= Seq(
       `zio-test-sbt`,
       `zio-test`,
-      "com.google.protobuf"   % "protobuf-java"   % "4.36.2"  % "protobuf",
+      "com.google.protobuf"   % "protobuf-java"   % "4.37.0"  % "protobuf",
       "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.21" % "protobuf",
     ),
     Compile / run / fork := true,
