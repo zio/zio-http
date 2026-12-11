@@ -21,10 +21,13 @@ import zio.http.h2.H2Error
 /**
  * Per-stream H2 configuration.
  *
- * `receiveWindow` defaults to `Long.MaxValue` on purpose: today's `H2Transport`
- * never applies an inbound flow-control window (the `FlowController` is
- * send-only), so the default preserves wire behaviour. Setting a finite window
- * plus `autoWindowUpdate` opts into RFC 9113 sections 6.9/6.9.1 receiving.
+ * The machine's `receiveWindow` defaults to `Long.MaxValue` because it is *not*
+ * the enforced inbound window: `FlowController` owns the receive windows and
+ * `H2Connection.writeWindowUpdates` is the only WINDOW_UPDATE emission site in
+ * production (see [[H2StreamLifecycle.open]]). A finite value plus
+ * `autoWindowUpdate` opts a standalone machine into RFC 9113 sections 6.9/6.9.1
+ * receiving; the transport itself never enables it, so the two accounting sites
+ * cannot double count.
  */
 private[http] final case class H2StreamConfig(
   streamId: Int,
@@ -172,7 +175,13 @@ private[http] final class H2StreamMachine(private[stream] val config: H2StreamCo
     }
 
   private def onTrailers(state: H2State, endStream: Boolean): Transition[H2State, Out] =
-    if (state.phase != Phase.Open && state.phase != Phase.HalfClosedLocal)
+    if (state.phase == Phase.HalfClosedRemote)
+      // RFC 9113 5.1: after the peer's END_STREAM only WINDOW_UPDATE,
+      // PRIORITY and RST_STREAM may arrive on the stream; any other frame is a
+      // stream error of type STREAM_CLOSED. DATA already answers this way, so
+      // the trailers path must not report PROTOCOL_ERROR for the same phase.
+      fail(state, H2Error.Code.STREAM_CLOSED, ErrorScope.Stream, "HEADERS after END_STREAM")
+    else if (state.phase != Phase.Open && state.phase != Phase.HalfClosedLocal)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "trailers on a non-open stream")
     else if (!endStream)
       fail(state, H2Error.Code.PROTOCOL_ERROR, ErrorScope.Stream, "trailers must carry END_STREAM")

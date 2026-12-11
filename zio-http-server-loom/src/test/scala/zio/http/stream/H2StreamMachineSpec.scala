@@ -238,6 +238,15 @@ object H2StreamMachineSpec extends ZIOSpecDefault {
           val (state, _) = run(List(In.H2Trailers(endStream = true)))
           assertTrue(code(state).contains(H2Error.Code.PROTOCOL_ERROR))
         },
+        test("trailers after the peer's END_STREAM reset with STREAM_CLOSED, not PROTOCOL_ERROR") {
+          val (state, _) =
+            run(List(In.H2Headers(endStream = true, declaredLength = Some(0L)), In.H2Trailers(endStream = true)))
+          assertTrue(
+            state.phase == Phase.Failed,
+            code(state).contains(H2Error.Code.STREAM_CLOSED),
+            state.failure.exists(_.h2Scope.contains(ErrorScope.Stream)),
+          )
+        },
       ),
       suite("abort, EOF and GOAWAY")(
         test("a peer RST_STREAM closes quietly and sends no echo") {
