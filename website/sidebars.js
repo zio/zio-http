@@ -56,6 +56,7 @@ const sidebars = {
           label: "Message Body",
           items: [
             "reference/body/body",
+            "reference/body/request-streaming",
             "reference/body/form",
             "reference/body/binary_codecs",
             "reference/body/template",
