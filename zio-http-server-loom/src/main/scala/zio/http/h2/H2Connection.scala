@@ -294,6 +294,12 @@ final class H2Connection(
       case Ping(true, _)              => ()
       case GoAway(lastStreamId, _, _) =>
         lastGoAwayStreamId = lastStreamId
+        // Record the peer's GOAWAY on every live stream: above the
+        // last-stream-id the stream can never be processed (REFUSED_STREAM), the
+        // rest keep draining. The wire consequence - no new streams, close the
+        // connection - stays in the connection; the machine only derives the
+        // per-stream phase.
+        recordGoAway(lastStreamId)
         closed.set(true)
       case wu: WindowUpdate           =>
         applyIncomingWindowUpdate(wu)
@@ -436,6 +442,14 @@ final class H2Connection(
         case headers: Headers => headers.endStream
         case _                => false
       }
+  }
+
+  /**
+   * Feeds an inbound GOAWAY to every live stream's machine (bookkeeping only).
+   */
+  private def recordGoAway(lastStreamId: Int): Unit = {
+    val iterator = streamLifecycles.values().iterator()
+    while (iterator.hasNext) iterator.next().onGoAway(lastStreamId)
   }
 
   /**
@@ -743,11 +757,28 @@ final class H2Connection(
   private def existingStream(streamId: Int): MuxStream[Int, H2Frame, H2Frame] =
     mux.get(streamId).getOrElse(throw protocolError("Unknown stream id: " + streamId))
 
+  /**
+   * Bookkeeping for the local half of a stream: the terminal frame (HEADERS or
+   * DATA carrying END_STREAM) is now on the wire, so the machine's local half
+   * closes exactly where the mux half-close happens. A locally written RST
+   * closes the stream quietly the same way a peer RST does.
+   *
+   * The half-close/close calls and the `activeStreams` removal stay here: the
+   * abort and single-RST guarantees are mux facts, and the machine only derives
+   * the phase from them.
+   */
   private def markLocalFrameWrite(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Unit = {
+    val lifecycle = streamLifecycles.get(stream.id)
     frame match {
-      case data: Data if data.endStream          => stream.halfClose()
-      case headers: Headers if headers.endStream => stream.halfClose()
-      case _: RstStream                          => stream.close()
+      case data: Data if data.endStream          =>
+        if (lifecycle != null) lifecycle.onLocalEnd()
+        stream.halfClose()
+      case headers: Headers if headers.endStream =>
+        if (lifecycle != null) lifecycle.onLocalEnd()
+        stream.halfClose()
+      case _: RstStream                          =>
+        if (lifecycle != null) lifecycle.onAbort()
+        stream.close()
       case _                                     => ()
     }
     if (stream.isClosed) {
