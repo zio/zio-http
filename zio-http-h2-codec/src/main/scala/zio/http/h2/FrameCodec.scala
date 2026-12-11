@@ -41,7 +41,10 @@ object FrameCodec {
         val streamId  = readInt31(bytes, 5)
         val payload   = bytes.slice(HeaderLength, HeaderLength + length)
         val rest      = bytes.drop(HeaderLength + length)
-        decodeFrame(frameType, flags, streamId, payload).map(_ -> rest)
+        decodeFrame(frameType, flags, streamId, payload) match {
+          case error: H2Error => Left(error)
+          case frame: H2Frame => Right((frame, rest))
+        }
       }
     }
 
@@ -84,7 +87,7 @@ object FrameCodec {
     encodeHeader(payload.length, frameType, flags, streamId) ++ payload
   }
 
-  private def decodeFrame(frameType: Int, flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
+  private def decodeFrame(frameType: Int, flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error =
     frameType match {
       case 0x0 => decodeData(flags, streamId, payload)
       case 0x1 => decodeHeaders(flags, streamId, payload)
@@ -96,24 +99,46 @@ object FrameCodec {
       case 0x7 => decodeGoAway(streamId, payload)
       case 0x8 => decodeWindowUpdate(streamId, payload)
       case 0x9 => decodeContinuation(flags, streamId, payload)
-      case _   => Left(ProtocolViolation("Unknown frame type: " + frameType))
+      case _   => ProtocolViolation("Unknown frame type: " + frameType)
     }
 
-  private def decodeData(flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _              <- requireNonZeroStream(streamId, "DATA")
-      dataAndPadding <- removePadding(payload, (flags & FlagPadded) != 0, "DATA")
-      (data, padLength) = dataAndPadding
-    } yield Data(streamId, data, (flags & FlagEndStream) != 0, padLength)
+  private def decodeData(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireNonZeroStream(streamId, "DATA")
+    if (streamError != null) return streamError
 
-  private def decodeHeaders(flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _                 <- requireNonZeroStream(streamId, "HEADERS")
-      contentAndPadding <- removePadding(payload, (flags & FlagPadded) != 0, "HEADERS")
-      (content, padLength) = contentAndPadding
-      priorityAndHeaderBlock <- splitPriority(content, (flags & FlagPriority) != 0, "HEADERS")
-      (priority, headerBlock) = priorityAndHeaderBlock
-    } yield Headers(
+    val padded   = (flags & FlagPadded) != 0
+    val padError = validatePadding(payload, padded, "DATA")
+    if (padError != null) return padError
+
+    if (padded) {
+      val padLength = unsigned(payload(0))
+      val content   = payload.drop(1)
+      Data(streamId, content.take(content.length - padLength), (flags & FlagEndStream) != 0, padLength)
+    } else Data(streamId, payload, (flags & FlagEndStream) != 0, 0)
+  }
+
+  private def decodeHeaders(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireNonZeroStream(streamId, "HEADERS")
+    if (streamError != null) return streamError
+
+    val padded   = (flags & FlagPadded) != 0
+    val padError = validatePadding(payload, padded, "HEADERS")
+    if (padError != null) return padError
+
+    val padLength = if (padded) unsigned(payload(0)) else 0
+    val content   =
+      if (padded) {
+        val unpadded = payload.drop(1)
+        unpadded.take(unpadded.length - padLength)
+      } else payload
+
+    val hasPriority   = (flags & FlagPriority) != 0
+    val priorityError = validatePrioritySegment(content, hasPriority, "HEADERS")
+    if (priorityError != null) return priorityError
+
+    val priority    = if (hasPriority) Some(decodePriorityValue(content.take(5))) else None
+    val headerBlock = if (hasPriority) content.drop(5) else content
+    Headers(
       streamId,
       headerBlock,
       (flags & FlagEndStream) != 0,
@@ -121,96 +146,135 @@ object FrameCodec {
       priority,
       padLength,
     )
-
-  private def decodePriority(streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _ <- requireNonZeroStream(streamId, "PRIORITY")
-      _ <- requirePayloadSize(payload, 5, "PRIORITY")
-      priority = decodePriorityValue(payload)
-    } yield Priority(streamId, priority.dependency, priority.weight, priority.exclusive)
-
-  private def decodeRstStream(streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _ <- requireNonZeroStream(streamId, "RST_STREAM")
-      _ <- requirePayloadSize(payload, 4, "RST_STREAM")
-    } yield RstStream(streamId, Code(readInt32(payload, 0)))
-
-  private def decodeSettings(flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _        <- requireStreamId(streamId == 0, "SETTINGS frames must use stream 0")
-      _        <- requireFrameCondition(
-        (flags & FlagAck) == 0 || payload.isEmpty,
-        "SETTINGS ack frames must have empty payload",
-      )
-      _        <- requireFrameCondition(payload.length % 6 == 0, "SETTINGS payload must be a multiple of 6 bytes")
-      settings <- decodeSettingsPayload(payload)
-    } yield Settings((flags & FlagAck) != 0, settings)
-
-  private def decodePushPromise(flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _                 <- requireNonZeroStream(streamId, "PUSH_PROMISE")
-      contentAndPadding <- removePadding(payload, (flags & FlagPadded) != 0, "PUSH_PROMISE")
-      (content, padLength) = contentAndPadding
-      _ <- requireFrameCondition(content.length >= 4, "PUSH_PROMISE payload must include a promised stream id")
-    } yield PushPromise(streamId, readInt31(content, 0), content.drop(4), (flags & FlagEndHeaders) != 0, padLength)
-
-  private def decodePing(flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _ <- requireStreamId(streamId == 0, "PING frames must use stream 0")
-      _ <- requirePayloadSize(payload, 8, "PING")
-    } yield Ping((flags & FlagAck) != 0, payload)
-
-  private def decodeGoAway(streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _ <- requireStreamId(streamId == 0, "GOAWAY frames must use stream 0")
-      _ <- requireFrameCondition(payload.length >= 8, "GOAWAY payload must be at least 8 bytes")
-    } yield GoAway(readInt31(payload, 0), Code(readInt32(payload, 4)), payload.drop(8))
-
-  private def decodeWindowUpdate(streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    for {
-      _ <- requirePayloadSize(payload, 4, "WINDOW_UPDATE")
-      increment = readInt31(payload, 0)
-      _ <- requireFrameCondition(increment > 0, "WINDOW_UPDATE increment must be positive")
-    } yield WindowUpdate(streamId, increment)
-
-  private def decodeContinuation(flags: Int, streamId: Int, payload: Chunk[Byte]): Either[H2Error, H2Frame] =
-    requireNonZeroStream(streamId, "CONTINUATION").map(_ =>
-      Continuation(streamId, payload, (flags & FlagEndHeaders) != 0),
-    )
-
-  private def decodeSettingsPayload(payload: Chunk[Byte]): Either[H2Error, List[Setting]] = {
-    val builder = List.newBuilder[Setting]
-    var offset  = 0
-    while (offset < payload.length) {
-      val id    = readUnsignedShort(payload, offset)
-      val value = readUnsignedInt(payload, offset + 2)
-      validateSetting(id, value) match {
-        case Left(error) => return Left(error)
-        case Right(_)    => builder += Setting(id, value)
-      }
-      offset += 6
-    }
-    Right(builder.result())
   }
 
-  private def validateSetting(id: Int, value: Long): Either[H2Error, Unit] =
+  private def decodePriority(streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireNonZeroStream(streamId, "PRIORITY")
+    if (streamError != null) return streamError
+    val sizeError   = requirePayloadSize(payload, 5, "PRIORITY")
+    if (sizeError != null) return sizeError
+
+    val priority = decodePriorityValue(payload)
+    Priority(streamId, priority.dependency, priority.weight, priority.exclusive)
+  }
+
+  private def decodeRstStream(streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireNonZeroStream(streamId, "RST_STREAM")
+    if (streamError != null) return streamError
+    val sizeError   = requirePayloadSize(payload, 4, "RST_STREAM")
+    if (sizeError != null) return sizeError
+
+    RstStream(streamId, Code(readInt32(payload, 0)))
+  }
+
+  private def decodeSettings(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError   = requireStreamId(streamId == 0, "SETTINGS frames must use stream 0")
+    if (streamError != null) return streamError
+    val ackError      = requireFrameCondition(
+      (flags & FlagAck) == 0 || payload.isEmpty,
+      "SETTINGS ack frames must have empty payload",
+    )
+    if (ackError != null) return ackError
+    val multipleError = requireFrameCondition(payload.length % 6 == 0, "SETTINGS payload must be a multiple of 6 bytes")
+    if (multipleError != null) return multipleError
+
+    val settings      = scala.collection.mutable.ListBuffer.empty[Setting]
+    val settingsError = decodeSettingsPayload(payload, settings)
+    if (settingsError != null) return settingsError
+    Settings((flags & FlagAck) != 0, settings.toList)
+  }
+
+  private def decodePushPromise(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireNonZeroStream(streamId, "PUSH_PROMISE")
+    if (streamError != null) return streamError
+
+    val padded   = (flags & FlagPadded) != 0
+    val padError = validatePadding(payload, padded, "PUSH_PROMISE")
+    if (padError != null) return padError
+
+    val padLength = if (padded) unsigned(payload(0)) else 0
+    val content   =
+      if (padded) {
+        val unpadded = payload.drop(1)
+        unpadded.take(unpadded.length - padLength)
+      } else payload
+
+    val lengthError =
+      requireFrameCondition(content.length >= 4, "PUSH_PROMISE payload must include a promised stream id")
+    if (lengthError != null) return lengthError
+
+    PushPromise(streamId, readInt31(content, 0), content.drop(4), (flags & FlagEndHeaders) != 0, padLength)
+  }
+
+  private def decodePing(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireStreamId(streamId == 0, "PING frames must use stream 0")
+    if (streamError != null) return streamError
+    val sizeError   = requirePayloadSize(payload, 8, "PING")
+    if (sizeError != null) return sizeError
+
+    Ping((flags & FlagAck) != 0, payload)
+  }
+
+  private def decodeGoAway(streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireStreamId(streamId == 0, "GOAWAY frames must use stream 0")
+    if (streamError != null) return streamError
+    val lengthError = requireFrameCondition(payload.length >= 8, "GOAWAY payload must be at least 8 bytes")
+    if (lengthError != null) return lengthError
+
+    GoAway(readInt31(payload, 0), Code(readInt32(payload, 4)), payload.drop(8))
+  }
+
+  private def decodeWindowUpdate(streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val sizeError = requirePayloadSize(payload, 4, "WINDOW_UPDATE")
+    if (sizeError != null) return sizeError
+
+    val increment  = readInt31(payload, 0)
+    val rangeError = requireFrameCondition(increment > 0, "WINDOW_UPDATE increment must be positive")
+    if (rangeError != null) return rangeError
+
+    WindowUpdate(streamId, increment)
+  }
+
+  private def decodeContinuation(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
+    val streamError = requireNonZeroStream(streamId, "CONTINUATION")
+    if (streamError != null) return streamError
+
+    Continuation(streamId, payload, (flags & FlagEndHeaders) != 0)
+  }
+
+  private def decodeSettingsPayload(
+    payload: Chunk[Byte],
+    settings: scala.collection.mutable.ListBuffer[Setting],
+  ): H2Error | Null = {
+    var offset = 0
+    while (offset < payload.length) {
+      val id         = readUnsignedShort(payload, offset)
+      val value      = readUnsignedInt(payload, offset + 2)
+      val settingErr = validateSetting(id, value)
+      if (settingErr != null) return settingErr
+      settings += Setting(id, value)
+      offset += 6
+    }
+    null
+  }
+
+  private def validateSetting(id: Int, value: Long): H2Error | Null =
     if (id == Setting.ENABLE_PUSH && value != 0L && value != 1L)
-      Left(ProtocolViolation("SETTINGS_ENABLE_PUSH must be 0 or 1"))
+      ProtocolViolation("SETTINGS_ENABLE_PUSH must be 0 or 1")
     else if (id == Setting.INITIAL_WINDOW_SIZE && value > Int.MaxValue.toLong)
-      Left(ProtocolViolation("SETTINGS_INITIAL_WINDOW_SIZE exceeds 31 bits"))
+      ProtocolViolation("SETTINGS_INITIAL_WINDOW_SIZE exceeds 31 bits")
     else if (
       id == Setting.MAX_FRAME_SIZE && (value < H2Settings.MinimumMaxFrameSize || value > H2Settings.MaximumMaxFrameSize)
-    ) Left(ProtocolViolation("SETTINGS_MAX_FRAME_SIZE is out of range"))
-    else Right(())
+    ) ProtocolViolation("SETTINGS_MAX_FRAME_SIZE is out of range")
+    else null
 
-  private def splitPriority(
+  private def validatePrioritySegment(
     content: Chunk[Byte],
     hasPriority: Boolean,
     frameName: String,
-  ): Either[H2Error, (Option[zio.http.h2.Priority], Chunk[Byte])] =
-    if (!hasPriority) Right((None, content))
-    else if (content.length < 5) Left(InvalidFrameSize(frameName + " priority segment must be 5 bytes"))
-    else Right((Some(decodePriorityValue(content.take(5))), content.drop(5)))
+  ): H2Error | Null =
+    if (!hasPriority || content.length >= 5) null
+    else InvalidFrameSize(frameName + " priority segment must be 5 bytes")
 
   private def decodePriorityValue(payload: Chunk[Byte]): zio.http.h2.Priority = {
     val dependencyBits = readInt32(payload, 0)
@@ -226,8 +290,8 @@ object FrameCodec {
   private def encodeSettings(settings: List[Setting]): Chunk[Byte] = {
     val builder = new ChunkBuilder.Byte
     settings.foreach { setting =>
-      validateSetting(setting.id, setting.value)
-        .fold(error => throw new IllegalArgumentException(error.toString), _ => ())
+      val settingError = validateSetting(setting.id, setting.value)
+      if (settingError != null) throw new IllegalArgumentException(settingError.toString)
       require(
         setting.value >= 0L && setting.value <= 0xffffffffL,
         "HTTP/2 settings values are 32-bit unsigned integers",
@@ -238,19 +302,11 @@ object FrameCodec {
     builder.result()
   }
 
-  private def removePadding(
-    payload: Chunk[Byte],
-    padded: Boolean,
-    frameName: String,
-  ): Either[H2Error, (Chunk[Byte], Int)] =
-    if (!padded) Right((payload, 0))
-    else if (payload.isEmpty) Left(InvalidFrameSize(frameName + " padded payload must include pad length"))
-    else {
-      val padLength = unsigned(payload(0))
-      val content   = payload.drop(1)
-      if (padLength > content.length) Left(InvalidPadding)
-      else Right((content.take(content.length - padLength), padLength))
-    }
+  private def validatePadding(payload: Chunk[Byte], padded: Boolean, frameName: String): H2Error | Null =
+    if (!padded) null
+    else if (payload.isEmpty) InvalidFrameSize(frameName + " padded payload must include pad length")
+    else if (unsigned(payload(0)) > payload.length - 1) InvalidPadding
+    else null
 
   private def addPadding(content: Chunk[Byte], padLength: Int): Chunk[Byte] = {
     require(padLength >= 0 && padLength <= 255, "HTTP/2 pad length must fit in one byte")
@@ -271,18 +327,18 @@ object FrameCodec {
     )
   }
 
-  private def requireNonZeroStream(streamId: Int, frameName: String): Either[H2Error, Unit] =
-    requireStreamId(streamId != 0, frameName + " frames must use a non-zero stream id")
+  private def requireNonZeroStream(streamId: Int, frameName: String): H2Error | Null =
+    if (streamId != 0) null else ProtocolViolation(frameName + " frames must use a non-zero stream id")
 
-  private def requirePayloadSize(payload: Chunk[Byte], size: Int, frameName: String): Either[H2Error, Unit] =
-    if (payload.length == size) Right(())
-    else Left(InvalidFrameSize(frameName + " payload must be exactly " + size + " bytes"))
+  private def requirePayloadSize(payload: Chunk[Byte], size: Int, frameName: String): H2Error | Null =
+    if (payload.length == size) null
+    else InvalidFrameSize(frameName + " payload must be exactly " + size + " bytes")
 
-  private def requireStreamId(condition: Boolean, message: String): Either[H2Error, Unit] =
+  private def requireStreamId(condition: Boolean, message: String): H2Error | Null =
     requireFrameCondition(condition, message)
 
-  private def requireFrameCondition(condition: Boolean, message: String): Either[H2Error, Unit] =
-    if (condition) Right(()) else Left(ProtocolViolation(message))
+  private def requireFrameCondition(condition: Boolean, message: String): H2Error | Null =
+    if (condition) null else ProtocolViolation(message)
 
   private def requirePriority(dependency: Int, weight: Int): Unit = {
     require((dependency & 0x80000000) == 0, "HTTP/2 stream dependencies are 31-bit values")

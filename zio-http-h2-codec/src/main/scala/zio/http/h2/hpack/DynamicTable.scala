@@ -36,9 +36,9 @@ final class DynamicTable(initialMaxSize: Int = 4096) {
     size0 = 0
   }
 
-  def get(index: Int): Option[HeaderField] = {
+  private[hpack] def get(index: Int): HeaderField | Null = {
     val zeroBased = index - 1
-    if (zeroBased >= 0 && zeroBased < entries.length) Some(entries(zeroBased)) else None
+    if (zeroBased >= 0 && zeroBased < entries.length) entries(zeroBased) else null
   }
 
   def indexOf(field: HeaderField): Int = {

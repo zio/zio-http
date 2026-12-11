@@ -16,10 +16,10 @@ object HpackInternalsSpec extends ZIOSpecDefault {
 
           val afterEviction =
             table.length == 1 &&
-              table.get(1).contains(secondEntry.copy(name = "x-two")) &&
+              table.get(1) == secondEntry.copy(name = "x-two") &&
               table.indexOfName("X-TWO") == 1 &&
               table.indexOf(firstEntry) == -1 &&
-              table.get(2).isEmpty
+              table.get(2) == null
 
           val tooLargeEntry = HeaderField("X-Too-Large", "x" * 128)
           table.add(tooLargeEntry)

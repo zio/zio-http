@@ -178,6 +178,13 @@ zio-http-server-loom/.../stream/StreamMachine.scala
 | `H1Encoder.encode*: Either[H1Error, Chunk[Byte]]` | keep for wave 1 | published; per-response, not per-header. Candidate for a later union wave with a compatibility note. |
 | `FrameCodec.decode: Either[H2Error, (H2Frame, Chunk[Byte])]` | keep for wave 1 | published H2 codec API; per-frame tuple is wave 3. |
 | `ClientTlsSupport` `Option` params/`resolveContext` | keep | published client config surface; cold. |
+| `FrameCodec.decode: Either[H2Error, (H2Frame, Chunk[Byte])]` | keep (wave 2) | published H2 codec entry point; the `Right` + tuple stay per frame. Wave 2 removes the *internal* per-check `Right(())`/tuple/padding wrappers and the eagerly built error strings inside the frame decoders. |
+| `Hpack.decode` / `HpackCodec.decode` / `HpackDecoder.decode: Either[String, List[HeaderField]]` | keep (wave 2) | published HPACK entry points; one `Either` + `List` per header block is the block's own data structure. The per-field `Either[String, (x, Int)]` helpers become `String | Null` + out-parameters. |
+| `IntegerCodec.decodeInt(Chunk|Array, offset, prefixBits): Either[String, (Int, Int)]` | keep (wave 2) | published helper with direct unit tests (`HpackInternalsSpec`). Wave 2 adds a package-private allocation-free overload; the `Either` overloads become thin wrappers over it. |
+| `StaticTable.get` / `DynamicTable.get` | **change** to `private[hpack] def get(index): HeaderField | Null` (wave 2) | only `zio.http.h2.hpack` uses them; keeping a public `Option` accessor would leave the per-indexed-field `Some` on the hot path. 4.0.0 is unreleased, and the `| Null` stays package-private per policy 5. |
+| `H2Connection.localSettings: Option[List[Setting]]` (wave 4) | keep | public constructor parameter, read once per connection into `effectiveLocalSettings`; a `Long`/`Null` sentinel would leak `| Null` into a published signature for zero measurable gain. |
+| `H2Exchange.bodyInput: Option[H2BodyInput]`, `popLiveLocked`, `streamTimeoutMs` (wave 5) | change internally | all three are `private[http]`; callers already used `.orNull`/`Option` matching. No published config type changes. |
+| `H1BodyDecision` list protocol (wave 3) | change internally | `private[h1]` SPI between the codec and the engine; the single-decision shape keeps `HeadAccepted`/`Trailers`/`Fail` and folds the trailing `End` into `last: Boolean`. The ordered-list contract was only ever observed by the decoder (which consumed at most one decision per event) and by two specs. |
 
 ## Waves
 
@@ -374,6 +381,69 @@ the re-run does not reproduce the wave-1 throughput number and does not claim on
 | core, endpoint | unchanged, not rebuilt | — |
 
 
+## Wave 2 as built
+
+One increment in `zio-http-h2-codec`. No published signature changed; the two
+package-private table accessors are recorded in "Compatibility decisions".
+
+### Decode side
+
+* `IntegerCodec` gained a reusable out-holder (`private[hpack] final class IntOut`
+  with `value`/`consumed`) and
+  `private[hpack] def decodeInt(bytes: Array[Byte], offset: Int, prefixBits: Int, out: IntOut): String | Null`.
+  The public `Either` overloads stay and are thin wrappers, so the integer
+  decode path allocates nothing on success and still returns the exact same
+  error strings (`HpackInternalsSpec` keeps asserting them).
+* `StaticTable.get` and `DynamicTable.get` became
+  `private[hpack] def get(index: Int): HeaderField | Null` — the per-indexed-field
+  `Some` is gone; both callers and the one spec live in `zio.http.h2.hpack`.
+* `HpackDecoder` keeps its published
+  `decode(Chunk): Either[String, List[HeaderField]]`, but the four per-field
+  helpers (`decodeIndexed`, `decodeLiteral`, `decodeStringLiteral`,
+  `resolveHeader`) now return `String | Null` and publish their results through
+  three scratch fields plus the reusable `IntOut`. The per-header
+  `Right` + `Tuple2` + `Some` are gone; `bytes.toArray`, the `ListBuffer`, the
+  per-literal `Arrays.copyOfRange` and the final `List` remain (those are the
+  block's own data structures, and the copy is zio-blocks-adjacent work).
+* `HpackEncoder.pendingMinSize` / `pendingFinalSize` became `Int` with `-1` as
+  "none"; `emitPendingTableSizeUpdates` writes the same one- or two-update
+  sequence without materialising a `List`.
+* `FrameCodec` now decodes through `H2Frame | H2Error` instead of nested
+  `Either`s: `decodeFrame`/`decodeXxx` return the union, and `decode` pattern-matches
+  it into the published `Either`. The requirement helpers return `H2Error | Null`
+  and — importantly — build their message **only on the failing branch**; before,
+  `frameName + " payload must be exactly " + size + " bytes"` and the non-zero-stream
+  message were concatenated on every frame. `removePadding`/`splitPriority` were
+  replaced by `validatePadding`/`validatePrioritySegment` (`H2Error | Null`) plus
+  local recomputation of the trim/pad length, so no `(Chunk, Int)` tuple is
+  allocated. `object FrameCodec` still has no mutable state.
+* One deviation from the wave plan: `decodeSettingsPayload` takes a
+  `ListBuffer[Setting]` out-parameter and returns `H2Error | Null` instead of
+  returning `List[Setting] | H2Error`, because Scala 3 does not narrow the union
+  complement and the alternative needed an unchecked cast.
+
+### Measurements
+
+New `H2CodecBenchmark` (same harness as the wave-1 benchmarks, `-prof gc`, on the
+wave-1 tip as "before" and the wave-2 tip as "after"):
+
+| arm | before B/op | after B/op | delta |
+|---|---:|---:|---:|
+| `hpack` — 16-field request block | 8768 | **6936** | **−20.9%** |
+| `frame-headers` — padded HEADERS + priority | 104 | **40** | **−61.5%** |
+| `frame-data` — DATA, 64-byte body | 104 | **12** | **−88.5%** |
+
+`hpack` is ~−114 B per decoded field. The remaining per-field cost is dominated
+by `bytes.toArray`, `Arrays.copyOfRange` per string literal, `new String`, and
+`DynamicTable.normalizeName` (which lowercases with a fresh `String`) — all
+outside this wave's scope.
+
+### Tests
+
+`h2Codec` 45 pass (0 ignored), `serverLoom` 692 pass (4 pre-existing ignored),
+`clientJava` compile and 83 tests unaffected, `benchmarks` compiles.
+
+
 ## Status
 
 - [x] Inventory + classification
@@ -381,7 +451,7 @@ the re-run does not reproduce the wave-1 throughput number and does not claim on
 - [x] Baseline benchmarks (JMH + e2e harness, baseline at `6dbeda78`)
 - [x] Wave 1 implementation + tests + benchmarks
 - [x] Wave 1 commit + bookmark `api-unions-v4-wave1` pushed to `fork`
-- [ ] Wave 2 (H2 codec frame path)
+- [x] Wave 2 (H2 codec frame path)
 - [ ] Wave 3 (body-sink decision protocol)
 - [ ] Wave 4 (H2 engine stream tables)
 - [ ] Wave 5 (client-java pool / body input)

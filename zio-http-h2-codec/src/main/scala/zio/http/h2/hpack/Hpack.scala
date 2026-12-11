@@ -28,14 +28,14 @@ final class HpackCodec(initialMaxTableSize: Int = 4096, maxAllowedTableSize: Int
 }
 
 final class HpackEncoder(initialMaxTableSize: Int = 4096) {
-  private val dynamicTable                  = new DynamicTable(initialMaxTableSize)
-  private var pendingMinSize: Option[Int]   = None
-  private var pendingFinalSize: Option[Int] = None
+  private val dynamicTable     = new DynamicTable(initialMaxTableSize)
+  private var pendingMinSize   = -1
+  private var pendingFinalSize = -1
 
   def setMaxTableSize(newMaxTableSize: Int): Unit = {
     dynamicTable.setMaxSize(newMaxTableSize)
-    pendingMinSize = Some(pendingMinSize.fold(newMaxTableSize)(math.min(_, newMaxTableSize)))
-    pendingFinalSize = Some(newMaxTableSize)
+    pendingMinSize = if (pendingMinSize < 0) newMaxTableSize else math.min(pendingMinSize, newMaxTableSize)
+    pendingFinalSize = newMaxTableSize
   }
 
   def encode(headers: List[HeaderField]): Chunk[Byte] = {
@@ -60,15 +60,14 @@ final class HpackEncoder(initialMaxTableSize: Int = 4096) {
   }
 
   private def emitPendingTableSizeUpdates(output: ByteArrayOutputStream): Unit = {
-    val sizes = (pendingMinSize, pendingFinalSize) match {
-      case (Some(minimum), Some(finalSize)) if minimum != finalSize => List(minimum, finalSize)
-      case (_, Some(finalSize))                                     => List(finalSize)
-      case _                                                        => Nil
+    val finalSize = pendingFinalSize
+    if (finalSize >= 0) {
+      val minimum = pendingMinSize
+      if (minimum >= 0 && minimum != finalSize) writePrefixedInteger(output, minimum, 5, 0x20)
+      writePrefixedInteger(output, finalSize, 5, 0x20)
     }
-
-    sizes.foreach(size => writePrefixedInteger(output, size, 5, 0x20))
-    pendingMinSize = None
-    pendingFinalSize = None
+    pendingMinSize = -1
+    pendingFinalSize = -1
   }
 
   private def encodeIndexed(output: ByteArrayOutputStream, index: Int): Unit =
@@ -128,7 +127,11 @@ final class HpackEncoder(initialMaxTableSize: Int = 4096) {
 }
 
 final class HpackDecoder(initialMaxTableSize: Int = 4096, maxAllowedTableSize: Int = 4096) {
-  private val dynamicTable = new DynamicTable(initialMaxTableSize)
+  private val dynamicTable               = new DynamicTable(initialMaxTableSize)
+  private val intOut                     = new IntegerCodec.IntOut
+  private var scratchHeader: HeaderField = null
+  private var scratchText: String        = null
+  private var scratchConsumed: Int       = 0
 
   def decode(bytes: Chunk[Byte]): Either[String, List[HeaderField]] = {
     val input   = bytes.toArray
@@ -140,58 +143,56 @@ final class HpackDecoder(initialMaxTableSize: Int = 4096, maxAllowedTableSize: I
       val current = input(offset) & 0xff
 
       if ((current & 0x80) != 0) {
-        decodeIndexed(input, offset) match {
-          case Left(error)               => return Left(error)
-          case Right((header, consumed)) =>
-            headers += header
-            offset += consumed
-            sawHead = true
-        }
+        val error = decodeIndexed(input, offset)
+        if (error != null) return Left(error)
+        headers += scratchHeader
+        offset += scratchConsumed
+        sawHead = true
       } else if ((current & 0x40) != 0) {
-        decodeLiteral(input, offset, 6, shouldIndex = true, sensitive = false) match {
-          case Left(error)               => return Left(error)
-          case Right((header, consumed)) =>
-            headers += header
-            dynamicTable.add(header.copy(sensitive = false))
-            offset += consumed
-            sawHead = true
-        }
+        val error  = decodeLiteral(input, offset, 6, shouldIndex = true, sensitive = false)
+        if (error != null) return Left(error)
+        val header = scratchHeader
+        headers += header
+        dynamicTable.add(header.copy(sensitive = false))
+        offset += scratchConsumed
+        sawHead = true
       } else if ((current & 0x20) != 0) {
         if (sawHead) return Left("HPACK dynamic table size update must appear before header fields in a block")
-        IntegerCodec.decodeInt(input, offset, 5) match {
-          case Left(error)                => return Left(error)
-          case Right((newSize, consumed)) =>
-            if (newSize > maxAllowedTableSize) return Left(s"HPACK dynamic table size update exceeds limit: $newSize")
-            dynamicTable.setMaxSize(newSize)
-            offset += consumed
-        }
+        val error   = IntegerCodec.decodeInt(input, offset, 5, intOut)
+        if (error != null) return Left(error)
+        val newSize = intOut.value
+        if (newSize > maxAllowedTableSize) return Left(s"HPACK dynamic table size update exceeds limit: $newSize")
+        dynamicTable.setMaxSize(newSize)
+        offset += intOut.consumed
       } else if ((current & 0x10) != 0) {
-        decodeLiteral(input, offset, 4, shouldIndex = false, sensitive = true) match {
-          case Left(error)               => return Left(error)
-          case Right((header, consumed)) =>
-            headers += header
-            offset += consumed
-            sawHead = true
-        }
+        val error = decodeLiteral(input, offset, 4, shouldIndex = false, sensitive = true)
+        if (error != null) return Left(error)
+        headers += scratchHeader
+        offset += scratchConsumed
+        sawHead = true
       } else {
-        decodeLiteral(input, offset, 4, shouldIndex = false, sensitive = false) match {
-          case Left(error)               => return Left(error)
-          case Right((header, consumed)) =>
-            headers += header
-            offset += consumed
-            sawHead = true
-        }
+        val error = decodeLiteral(input, offset, 4, shouldIndex = false, sensitive = false)
+        if (error != null) return Left(error)
+        headers += scratchHeader
+        offset += scratchConsumed
+        sawHead = true
       }
     }
 
     Right(headers.toList)
   }
 
-  private def decodeIndexed(input: Array[Byte], offset: Int): Either[String, (HeaderField, Int)] =
-    IntegerCodec.decodeInt(input, offset, 7).flatMap { case (index, consumed) =>
-      if (index == 0) Left("Indexed header field representation cannot use index 0")
-      else resolveHeader(index).map(header => (header, consumed))
-    }
+  private def decodeIndexed(input: Array[Byte], offset: Int): String | Null = {
+    val error       = IntegerCodec.decodeInt(input, offset, 7, intOut)
+    if (error != null) return error
+    val index       = intOut.value
+    val consumed    = intOut.consumed
+    if (index == 0) return "Indexed header field representation cannot use index 0"
+    val headerError = resolveHeader(index)
+    if (headerError != null) return headerError
+    scratchConsumed = consumed
+    null
+  }
 
   private def decodeLiteral(
     input: Array[Byte],
@@ -199,51 +200,72 @@ final class HpackDecoder(initialMaxTableSize: Int = 4096, maxAllowedTableSize: I
     prefixBits: Int,
     shouldIndex: Boolean,
     sensitive: Boolean,
-  ): Either[String, (HeaderField, Int)] = {
-    IntegerCodec.decodeInt(input, offset, prefixBits).flatMap { case (nameIndex, nameIndexBytes) =>
-      val nameStart                                 = offset + nameIndexBytes
-      val nameResult: Either[String, (String, Int)] =
-        if (nameIndex == 0) decodeStringLiteral(input, nameStart)
-        else resolveHeader(nameIndex).map(header => (header.name, 0))
+  ): String | Null = {
+    val nameIndexError = IntegerCodec.decodeInt(input, offset, prefixBits, intOut)
+    if (nameIndexError != null) return nameIndexError
+    val nameIndex      = intOut.value
+    val nameIndexBytes = intOut.consumed
+    val nameStart      = offset + nameIndexBytes
 
-      nameResult.flatMap { case (name, nameBytes) =>
-        val valueStart = nameStart + nameBytes
-        decodeStringLiteral(input, valueStart).map { case (value, valueBytes) =>
-          val normalized = HeaderField(DynamicTable.normalizeName(name), value, sensitive)
-          val consumed   = nameIndexBytes + nameBytes + valueBytes
-          (normalized, consumed)
-        }
+    val name: String =
+      if (nameIndex == 0) {
+        val nameError = decodeStringLiteral(input, nameStart)
+        if (nameError != null) return nameError
+        scratchText
+      } else {
+        val headerError = resolveHeader(nameIndex)
+        if (headerError != null) return headerError
+        scratchHeader.name
       }
-    }
+
+    val nameBytes  = if (nameIndex == 0) scratchConsumed else 0
+    val valueStart = nameStart + nameBytes
+    val valueError = decodeStringLiteral(input, valueStart)
+    if (valueError != null) return valueError
+    val value      = scratchText
+    val valueBytes = scratchConsumed
+
+    scratchHeader = HeaderField(DynamicTable.normalizeName(name), value, sensitive)
+    scratchConsumed = nameIndexBytes + nameBytes + valueBytes
+    null
   }
 
-  private def decodeStringLiteral(input: Array[Byte], offset: Int): Either[String, (String, Int)] = {
-    if (offset >= input.length) Left("Truncated HPACK string literal")
-    else {
-      val huffmanEncoded = (input(offset) & 0x80) != 0
-      IntegerCodec.decodeInt(input, offset, 7).flatMap { case (length, consumed) =>
-        val dataOffset = offset + consumed
-        val dataEnd    = dataOffset + length
+  private def decodeStringLiteral(input: Array[Byte], offset: Int): String | Null = {
+    if (offset >= input.length) return "Truncated HPACK string literal"
+    val huffmanEncoded = (input(offset) & 0x80) != 0
+    val lengthError    = IntegerCodec.decodeInt(input, offset, 7, intOut)
+    if (lengthError != null) return lengthError
+    val length         = intOut.value
+    val consumed       = intOut.consumed
+    val dataOffset     = offset + consumed
+    val dataEnd        = dataOffset + length
 
-        if (length < 0 || dataEnd > input.length) Left("Truncated HPACK string literal data")
-        else {
-          val data = java.util.Arrays.copyOfRange(input, dataOffset, dataEnd)
-          val text =
-            if (huffmanEncoded) HuffmanCodec.decode(Chunk.fromArray(data))
-            else Right(new String(data, StandardCharsets.UTF_8))
+    if (length < 0 || dataEnd > input.length) return "Truncated HPACK string literal data"
+    val data = java.util.Arrays.copyOfRange(input, dataOffset, dataEnd)
 
-          text.map(value => (value, consumed + length))
-        }
+    if (huffmanEncoded) {
+      HuffmanCodec.decode(Chunk.fromArray(data)) match {
+        case Left(error)  => return error
+        case Right(value) => scratchText = value
       }
-    }
+    } else scratchText = new String(data, StandardCharsets.UTF_8)
+
+    scratchConsumed = consumed + length
+    null
   }
 
-  private def resolveHeader(index: Int): Either[String, HeaderField] = {
-    if (index <= StaticTable.length) StaticTable.get(index).toRight(s"Invalid static table index: $index")
-    else {
+  private def resolveHeader(index: Int): String | Null = {
+    if (index <= StaticTable.length) {
+      val header = StaticTable.get(index)
+      if (header == null) return s"Invalid static table index: $index"
+      scratchHeader = header
+    } else {
       val dynamicIndex = index - StaticTable.length
-      dynamicTable.get(dynamicIndex).toRight(s"Invalid dynamic table index: $dynamicIndex (combined index $index)")
+      val header       = dynamicTable.get(dynamicIndex)
+      if (header == null) return s"Invalid dynamic table index: $dynamicIndex (combined index $index)"
+      scratchHeader = header
     }
+    null
   }
 }
 
