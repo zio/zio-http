@@ -501,7 +501,12 @@ final class H2Connection(
           case headers: Headers => headers.endStream
           case _                => false
         }
-    offerInbound(stream, frame)
+    val queued      = offerInbound(stream, frame)
+    // DATA that reached the stream queue is accounted for delivery. For a
+    // consumer-paced (streaming) stream the connection window is credited here
+    // instead of at the handler's pull, so one slow body cannot stall siblings;
+    // for every other stream the buffered dequeue path keeps crediting it.
+    if (queued) accountStreamingDelivery(frame)
     if (endedByPeer) {
       // Offer first, then close the remote half: `offerInbound` rejects a frame
       // once the mux stream is half-closed(remote), so the END_STREAM frame
@@ -966,9 +971,9 @@ final class H2Connection(
    * frame is accounted as dequeued either way, so the connection receive window
    * is never shrunk by a frame that was dropped instead of delivered.
    */
-  private def offerInbound(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Unit = {
+  private def offerInbound(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Boolean = {
     var error = offerError(stream.offerInbound(frame))
-    if (error eq null) return
+    if (error eq null) return true
     if (!error.isInstanceOf[MuxError.QueueFull])
       throw protocolError("Failed to deliver frame to stream " + stream.id + ": " + error)
 
@@ -980,20 +985,44 @@ final class H2Connection(
       val queueFull = error.isInstanceOf[MuxError.QueueFull]
       if (!queueFull || stream.isClosed) {
         accountUndelivered(frame)
-        return
+        return false
       }
       if (System.nanoTime() >= deadline) {
         // The handler is not draining: shed this stream, never the connection.
         accountUndelivered(frame)
         sendReset(stream.id, H2Error.Code.ENHANCE_YOUR_CALM)
-        return
+        return false
       }
       attempt += 1
       if (attempt <= H2Connection.InboundQueueSpinAttempts) Thread.onSpinWait()
       else LockSupport.parkNanos(H2Connection.InboundQueueParkNanos)
       error = offerError(stream.offerInbound(frame))
     }
+    true
   }
+
+  /**
+   * Credits the connection receive window for DATA that reached a stream's
+   * queue on a consumer-paced (streaming) stream, and remembers the bytes of a
+   * frame queued before the stream was marked streaming so the body cursor can
+   * claim them when it pulls (or the stream teardown credits them).
+   *
+   * Only the connection level is affected: the per-stream window stays
+   * consumer-paced on purpose (see `FlowController.markStreaming`). Buffered
+   * streams keep the existing dequeue-time accounting; the recorded bytes are
+   * never claimed for a stream that never becomes streaming.
+   */
+  private def accountStreamingDelivery(frame: H2Frame): Unit =
+    frame match {
+      case data: Data =>
+        val padded = FlowController.paddedLength(data)
+        if (flowController.isStreaming(data.streamId)) {
+          flowController.onStreamingDataArrived(padded)
+          val increment = flowController.takeConnectionCredit()
+          if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
+        } else flowController.onStreamingDataUncredited(data.streamId, padded)
+      case _          => ()
+    }
 
   /**
    * Accounts a charged frame that will never be delivered: the bytes left the

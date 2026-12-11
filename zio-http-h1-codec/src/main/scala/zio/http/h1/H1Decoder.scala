@@ -122,6 +122,32 @@ final class H1Decoder(
    */
   private var discardBody: Boolean = false
 
+  // ------------------------------------------------------- streamed request body
+  //
+  // A `BodyPolicy.Stream` head is not emitted as a request: the driver hands the
+  // handler a pull cursor and the body bytes are delivered one chunk at a time
+  // by [[pullBody]]. The same framing checks and the same [[H1BodySink]] events
+  // run as on the buffered path; only the retention differs (one chunk, never
+  // the whole body).
+
+  /** A Stream head completed and is waiting for the driver to dispatch it. */
+  private var streamHeadPending: Boolean = false
+
+  /** The current message's body is being pulled incrementally. */
+  private var streamBodyActive: Boolean = false
+
+  /** The next chunk produced by a streaming step, if any. */
+  private var streamChunk: Chunk[Byte] = null
+
+  /** The current message's streamed body reached its framing terminator. */
+  private var streamEnded: Boolean = false
+
+  /** Fatal body error recorded while streaming; replayed on every pull. */
+  private var streamFailure: H1Error = null
+
+  /** Bytes of the current message's streamed body handed to the driver. */
+  private var streamBodyBytes: Long = 0L
+
   // --------------------------------------------------- resumable response scan
 
   /** Which part of the response starting at `start` is being accumulated. */
@@ -349,22 +375,26 @@ final class H1Decoder(
               framing = resolved
               val policy = onHead(H1Head(method, target, currentHeaders, resolved, expectContinue))
               discardBody = policy == BodyPolicy.Discard
-              resolved match {
-                case H1BodyFraming.Empty         =>
-                  emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
-                  Right(true)
-                case H1BodyFraming.Fixed(length) =>
-                  bodyLength = length
-                  bodyStart = lineStart
-                  reqState = H1Decoder.BodyFixed
-                  trace.record(H1Trace.State.BodyFixed, H1Trace.Event.Body, lineStart)
-                  Right(true)
-                case H1BodyFraming.Chunked       =>
-                  bodyBuffer.clear()
-                  reqState = H1Decoder.ChunkSize
-                  trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Body, lineStart)
-                  Right(true)
-              }
+              if (policy == BodyPolicy.Stream && hasStreamableBody(resolved)) {
+                beginStreamingMessage(resolved)
+                Right(false)
+              } else
+                resolved match {
+                  case H1BodyFraming.Empty         =>
+                    emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
+                    Right(true)
+                  case H1BodyFraming.Fixed(length) =>
+                    bodyLength = length
+                    bodyStart = lineStart
+                    reqState = H1Decoder.BodyFixed
+                    trace.record(H1Trace.State.BodyFixed, H1Trace.Event.Body, lineStart)
+                    Right(true)
+                  case H1BodyFraming.Chunked       =>
+                    bodyBuffer.clear()
+                    reqState = H1Decoder.ChunkSize
+                    trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Body, lineStart)
+                    Right(true)
+                }
           }
         }
     }
@@ -501,6 +531,248 @@ final class H1Decoder(
               Right(true)
           }
     }
+  }
+
+  // -------------------------------------------------- streamed request bodies
+
+  /** True when a `Stream` head is complete and waiting to be dispatched. */
+  private[h1] def pendingStreamingHead: Boolean = streamHeadPending
+
+  /**
+   * Consumes the pending `Stream` head marker. Called by the driver exactly
+   * once per streamed request, right before it dispatches the handler.
+   */
+  private[h1] def takeStreamingHead(): Boolean =
+    if (streamHeadPending) {
+      streamHeadPending = false
+      true
+    } else false
+
+  /**
+   * Pulls the next streamed body chunk. One call advances the existing request
+   * state machine until it either produces a body chunk, reaches the framing
+   * terminator, or runs out of buffered bytes (`NeedMore`). The caller supplies
+   * more bytes with [[feedStreamingBody]] and pulls again.
+   *
+   * The chunk is the de-framed payload: an exact fixed-length slice, or one
+   * complete chunk payload (the CRLF terminator was already verified). The
+   * sink's verification and byte accounting run exactly as on the buffered
+   * path.
+   */
+  private[h1] def pullBody(): H1Decoder.BodyPull = {
+    if (streamFailure != null) return H1Decoder.BodyPull.Failed(streamFailure)
+    if (streamEnded) return H1Decoder.BodyPull.End
+    if (streamChunk != null) {
+      val chunk = streamChunk
+      streamChunk = null
+      return H1Decoder.BodyPull.Data(chunk)
+    }
+    var result: H1Decoder.BodyPull = null
+    while (result == null) {
+      val step: Either[H1Error, Boolean] =
+        reqState match {
+          case H1Decoder.BodyFixed    => stepBodyFixedStreaming()
+          case H1Decoder.ChunkSize    => stepChunkSize()
+          case H1Decoder.ChunkData    => stepChunkDataStreaming()
+          case H1Decoder.ChunkTrailer => stepChunkTrailerStreaming()
+          case _                      => Left(H1Error.InvalidMessage("no streamed request body is active"))
+        }
+      step match {
+        case Left(error)  =>
+          streamFailure = error
+          streamEnded = true
+          streamBodyActive = false
+          poison(error)
+          result = H1Decoder.BodyPull.Failed(error)
+        case Right(moved) =>
+          if (streamChunk != null) {
+            val chunk = streamChunk
+            streamChunk = null
+            result = H1Decoder.BodyPull.Data(chunk)
+          } else if (streamEnded || !streamBodyActive) result = H1Decoder.BodyPull.End
+          else if (!moved) result = H1Decoder.BodyPull.NeedMore
+      }
+    }
+    result
+  }
+
+  /**
+   * Appends bytes read from the socket to the streamed body's buffer. Nothing
+   * is parsed here; [[pullBody]] drives the state machine. Consumed bytes are
+   * compacted away first, so the retained window is the unconsumed tail, not
+   * the body size.
+   */
+  private[h1] def feedStreamingBody(bytes: Array[Byte], offset: Int, length: Int): Either[H1Error, Unit] =
+    if (poisonedFlag) Left(H1Error.DecoderPoisoned())
+    else {
+      compactRequestBuffer()
+      append(bytes, offset, length)
+      if (end - start > limits.maxUndecodedBytes) {
+        val error = H1Error.RetentionOverflow()
+        streamFailure = error
+        streamEnded = true
+        streamBodyActive = false
+        poison(error)
+        Left(error)
+      } else Right(())
+    }
+
+  private def hasStreamableBody(framing: H1BodyFraming): Boolean =
+    framing match {
+      case H1BodyFraming.Empty     => false
+      case H1BodyFraming.Fixed(0L) => false
+      case H1BodyFraming.Fixed(_)  => true
+      case H1BodyFraming.Chunked   => true
+    }
+
+  /**
+   * Arms the current message for incremental pulls instead of request emission.
+   * `start` moves past the head so compaction can drop it, while every cursor
+   * (`lineStart`, `scanFrom`, `bodyStart`) keeps pointing at the first body
+   * byte.
+   */
+  private def beginStreamingMessage(framing: H1BodyFraming): Unit = {
+    streamHeadPending = true
+    streamBodyActive = true
+    streamChunk = null
+    streamEnded = false
+    streamFailure = null
+    streamBodyBytes = 0L
+    start = lineStart
+    bodyStart = lineStart
+    framing match {
+      case H1BodyFraming.Fixed(length) =>
+        bodyLength = length
+        reqState = H1Decoder.BodyFixed
+        trace.record(H1Trace.State.BodyFixed, H1Trace.Event.Body, lineStart)
+      case H1BodyFraming.Chunked       =>
+        bodyBuffer.clear()
+        trailerFields.clear()
+        trailerSectionBytes = 0
+        reqState = H1Decoder.ChunkSize
+        trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Body, lineStart)
+      case _                           => ()
+    }
+  }
+
+  /**
+   * One fixed-length streaming step: hand out the buffered prefix of the body,
+   * bounded by the declared remaining length. The slice is exactly the body
+   * bytes; the next step starts where it ended.
+   */
+  private def stepBodyFixedStreaming(): Either[H1Error, Boolean] = {
+    val available = end - bodyStart
+    if (available <= 0) Right(false)
+    else {
+      val remaining = bodyLength - streamBodyBytes
+      if (remaining <= 0L) {
+        finishStreamingBody()
+        Right(true)
+      } else {
+        val size      = math.min(remaining, available.toLong).toInt
+        val decisions = bodySink.onEvent(H1BodyEvent.Data(size))
+        firstFailure(decisions) match {
+          case Some(error) => Left(error)
+          case None        =>
+            streamChunk = copyChunk(bodyStart, size)
+            streamBodyBytes += size
+            bodyStart += size
+            start = bodyStart
+            lineStart = bodyStart
+            scanFrom = bodyStart
+            if (streamBodyBytes == bodyLength) finishStreamingBody()
+            Right(true)
+        }
+      }
+    }
+  }
+
+  /**
+   * One chunked streaming step: a complete chunk payload is handed out, exactly
+   * like the buffered path's `stepChunkData` but without appending to
+   * `bodyBuffer`. The CRLF terminator is verified before the sink is asked
+   * about the data.
+   */
+  private def stepChunkDataStreaming(): Either[H1Error, Boolean] = {
+    val needed = chunkRemaining + 2L
+    if ((end - dataStart).toLong < needed) Right(false)
+    else {
+      val dataEnd = dataStart + chunkRemaining.toInt
+      if (buffer(dataEnd) != CR || buffer(dataEnd + 1) != LF)
+        Left(H1Error.InvalidMessage("chunk data terminator must be CRLF"))
+      else {
+        val data    = bodySink.onEvent(H1BodyEvent.Data(chunkRemaining.toInt))
+        val dataErr = firstFailure(data)
+        if (dataErr.isDefined) Left(dataErr.get)
+        else {
+          val chunkEndErr = firstFailure(bodySink.onEvent(H1BodyEvent.ChunkEnd))
+          if (chunkEndErr.isDefined) Left(chunkEndErr.get)
+          else {
+            streamChunk = copyChunk(dataStart, chunkRemaining.toInt)
+            streamBodyBytes += chunkRemaining
+            scannedBytesCount += chunkRemaining + 2L
+            lineStart = dataEnd + 2
+            scanFrom = dataEnd + 2
+            start = lineStart
+            reqState = H1Decoder.ChunkSize
+            trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Chunk, dataEnd + 2)
+            Right(true)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * The streamed chunked body's trailer section. Trailers are validated by the
+   * sink and dropped (as for buffered bodies in v4); an empty line ends the
+   * body.
+   */
+  private def stepChunkTrailerStreaming(): Either[H1Error, Boolean] = {
+    val bound = limits.maxTrailerSectionBytes - trailerSectionBytes - 2
+    scanLine(scanFrom, lineStart, bound, H1Error.TrailerSectionTooLarge("trailer section exceeds the bound")) match {
+      case H1Decoder.LineBlocked(resume)                       =>
+        scanFrom = resume
+        Right(false)
+      case H1Decoder.LineFailed(error)                         => Left(error)
+      case H1Decoder.LineFound(contentStart, contentEnd, next) =>
+        if (contentStart == contentEnd) {
+          val parsed    = trailerFields.toList
+          val decisions = bodySink.onEvent(H1BodyEvent.EndWithTrailers(parsed, trailerSectionBytes))
+          firstFailure(decisions) match {
+            case Some(error) => Left(error)
+            case None        =>
+              // Trailers are dropped for streamed bodies: the handler contract
+              // has no trailer view (same as buffered v4 bodies).
+              start = next
+              lineStart = next
+              scanFrom = next
+              finishStreamingBody()
+              Right(true)
+          }
+        } else
+          parseHeaderField(latin1(contentStart, contentEnd)) match {
+            case Left(error)  => Left(error)
+            case Right(field) =>
+              trailerSectionBytes += (contentEnd - contentStart) + 2
+              trailerFields += field
+              lineStart = next
+              scanFrom = next
+              Right(true)
+          }
+    }
+  }
+
+  /**
+   * Ends the current streamed message: the next pull reports `End` and the
+   * normal request state machine is ready for the next message on the
+   * connection.
+   */
+  private def finishStreamingBody(): Unit = {
+    streamEnded = true
+    streamBodyActive = false
+    start = math.max(start, lineStart)
+    resetMessage()
   }
 
   // ---------------------------------------------------------- response states
@@ -1211,4 +1483,18 @@ private[h1] object H1Decoder {
   final case class LineBlocked(resume: Int)                                 extends LineResult
   final case class LineFound(contentStart: Int, contentEnd: Int, next: Int) extends LineResult
   final case class LineFailed(error: H1Error)                               extends LineResult
+
+  /**
+   * Result of one [[H1Decoder.pullBody]] call for a streamed request body.
+   * `Data` is one de-framed chunk, `End` is the framing terminator, `NeedMore`
+   * means the buffer holds no complete unit yet, and `Failed` is the terminal
+   * body error (also replayable on later pulls).
+   */
+  sealed trait BodyPull
+  object BodyPull {
+    final case class Data(chunk: Chunk[Byte]) extends BodyPull
+    case object End                           extends BodyPull
+    case object NeedMore                      extends BodyPull
+    final case class Failed(error: H1Error)   extends BodyPull
+  }
 }
