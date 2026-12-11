@@ -178,19 +178,7 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
         }
       },
       test("a peer abort while the handler is reading closes only that stream") {
-        val routes = Routes(
-          Route(
-            RoutePattern(Method.POST, "/abort"),
-            handler { (req: Request) =>
-              // The pull fails on the peer's RST; the defect is mapped by the
-              // engine and the stream is already gone.
-              countBytes(req)
-              responseAsResult(Response.text("unreachable"))
-            },
-          ).streamBody,
-          Route(RoutePattern(Method.GET, "/ok"), Handler.succeed(Response.text("ok"))),
-        )
-        withServer(routes) { port =>
+        withServer(abortRoutes) { port =>
           ZIO.attemptBlocking {
             val client = new StreamClient(port)
             try {
@@ -200,6 +188,23 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
               val sibling = client.get(3, "/ok")
               assertTrue(sibling == Outcome.Response(200, "ok"), client.goAway.isEmpty)
             } finally client.close()
+          }
+        }
+      },
+      test("socket EOF mid-body closes the connection without taking the server down") {
+        withServer(abortRoutes) { port =>
+          ZIO.attemptBlocking {
+            val first   = new StreamClient(port)
+            try {
+              first.sendHeaders("POST", "/abort", streamId = 1, endStream = false, declared = None)
+              first.sendData(1, bytes(100)(_ => 0x45.toByte), endStream = false)
+            } finally first.close()
+            // The server must still accept and serve new connections.
+            val second  = new StreamClient(port)
+            val outcome =
+              try second.get(1, "/ok")
+              finally second.close()
+            assertTrue(outcome == Outcome.Response(200, "ok"))
           }
         }
       },
@@ -316,6 +321,20 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
           responseAsResult(Response.text(countBytes(req).toString))
         },
       ).streamBody,
+    )
+
+  private def abortRoutes: Routes[Any] =
+    Routes(
+      Route(
+        RoutePattern(Method.POST, "/abort"),
+        handler { (req: Request) =>
+          // The pull fails on the peer's RST/EOF; the defect is mapped by the
+          // engine and the stream is already gone.
+          countBytes(req)
+          responseAsResult(Response.text("unreachable"))
+        },
+      ).streamBody,
+      Route(RoutePattern(Method.GET, "/ok"), Handler.succeed(Response.text("ok"))),
     )
 
   private def countBytes(req: Request): Long = {

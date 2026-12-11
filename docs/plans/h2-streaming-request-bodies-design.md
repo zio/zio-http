@@ -182,6 +182,11 @@ unchanged; a stream handler never receives an over-cap byte.
 3. A Stream route on H1 currently buffers (documented); H1 streaming is its own
    increment on the same route switch.
 4. Rollback is removing `.streamBody`; no wire change for Buffer routes.
+5. A Stream handler must consume what it needs before returning: the engine
+   drains the unread remainder (retaining nothing) before writing the response,
+   so the live request body cannot be passed through to the response body. This
+   keeps the handler-completes-after-body invariant that Buffer routes already
+   have; an echo should copy the bytes it read into a materialized response.
 
 ## First increment (this stack)
 
