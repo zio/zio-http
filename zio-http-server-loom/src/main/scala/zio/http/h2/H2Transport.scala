@@ -11,6 +11,7 @@ import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerPr
 
 import zio.http.h2.H2Frame.{Data, Headers, WindowUpdate}
 import zio.http.h2.hpack.{HeaderField, HpackCodec}
+import zio.http.body.BodySource
 import zio.http.h1.BodyPolicy
 import zio.http.{
   BindAddress,
@@ -196,14 +197,14 @@ final class H2Transport[Ctx](
           )
         } else null
 
-      val body     =
+      val body       =
         if (requestFrame.endStream) {
           checkEmptyBodyLength(stream, connection, decoded.declaredLength)
           Body.empty
         } else if (cursor != null) Body.fromStream(cursor.toStream)
         else
           Body.fromChunk(readRequestBody(stream, connection, flowController, decoded.declaredLength, deadline))
-      val request  = requestFrom(decoded, body)
+      val request    = requestFrom(decoded, body)
       // The buffered body is complete here; a streamed body completes when its
       // cursor reaches END_STREAM (or the drain below gives up), which is what
       // cancels the time-to-complete timer and its RST.
@@ -211,13 +212,17 @@ final class H2Transport[Ctx](
         if (bodyDone != null) bodyDone.set(true)
         if (bodyTimer != null) bodyTimer.cancel(true)
       }
-      val response =
+      // A typed handler consumes the live source; a legacy handler consumes
+      // `request.body` (the same cursor, wrapped as a stream).
+      val bodySource =
+        if (cursor != null) BodySource.fromPull(() => cursor.next()) else null
+      val response   =
         try {
           if (decision == null) instrumentRequest(request)
-          else if (!connector.requestTelemetry) dispatch.dispatch(request, decision)
+          else if (!connector.requestTelemetry) dispatch.dispatch(request, decision, bodySource)
           else
             dispatch.instrumentResponse(request, protocolName, () => activeConnectionCount.get())(
-              dispatch.dispatch(request, decision),
+              dispatch.dispatch(request, decision, bodySource),
             )
         } finally {
           // A handler that ignored or partially read the body still leaves the

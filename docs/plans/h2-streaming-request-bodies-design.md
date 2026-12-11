@@ -228,10 +228,31 @@ gains a pull seam instead of a second read path:
   knows a body is pending), and pipelined requests after a streamed body are
   decoded from the leftover buffer before another socket read.
 
+## Typed request/body API (additive)
+
+`zio.http.body` now ships the typed surface from the body-api spike, without
+touching `Handler`, `Request`, `Response` or `Routes` signatures:
+
+- `TypedRequest[HasBody | Bodyless]` with an explicit body state. A body-carrying
+  handler returns `BodyResult`, which can only be produced by a `Drained` token
+  (`cursor.readAll()`/`cursor.text(limit)`/`cursor.drain()`) or by
+  `request.discard(response)`. `respond` is only available on `Bodyless` and on
+  the `Drained` token; the gates are unsatisfiable implicits, so an inferred
+  helper cannot bypass them.
+- `BodyCursor` is one-shot: `next(): Read`, `readAll()`, `text(limit)`,
+  `drain()`. A body-read failure is a `BodyReadException`
+  (`BodyLimitExceeded` -> 413, other -> 400), never a value, and the typed
+  adapter maps it to a response instead of a defect-handler 500.
+- `handler(typed)` works through the existing `ToHandler` conversions. The
+  resulting `Handler` is the private `Handler.TypedBody` shape: the engine
+  pattern matches it and hands it its live `BodySource`. On buffered routes (or
+  non-streaming engines) `TypedBody.handle` falls back to the materialised
+  request body, so a typed handler is always runnable.
+- Typed handlers pair with `.streamBody` on the route for true early rejection;
+  without it the body is already buffered and `discard` has no wire effect.
+
 ## Follow-ups (not this stack)
 
-- Typed request/cursor API (`TypedRequest[HasBody]`, `Cursor`, `Drained`) from
-  `docs/plans/body-api-design.md`; route `handler(typedHandler)` adapter.
 - Response-first early rejection + `RST(NO_ERROR)` instead of drain-on-dispose.
 - Request trailers surfaced to the handler (needs a `Request` model change).
 - A public way to express per-route limits without `Route` metadata growth.
