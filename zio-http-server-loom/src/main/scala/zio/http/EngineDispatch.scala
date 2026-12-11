@@ -209,7 +209,11 @@ private[http] final class EngineDispatch[Ctx](
   private def invokeHandler(route: Route[Ctx], request: Request, vars: Any, scope: Scope): Any =
     try route.handler.handle(request, context, vars, scope)
     catch {
-      case throwable: Throwable =>
+      // A live body's read failure is an engine-level outcome (413/400, or a
+      // dead connection), not a handler defect: the engine maps it itself. It
+      // must not be swallowed into a 500 response.
+      case bodyFailure: EngineDispatch.BodyReadFailure => throw bodyFailure
+      case throwable: Throwable                        =>
         try defectHandler.handleDefect(request, throwable)
         catch {
           case _: Throwable => Response.internalServerError
@@ -237,6 +241,14 @@ private[http] final class EngineDispatch[Ctx](
 }
 
 private[http] object EngineDispatch {
+
+  /**
+   * A request-body read that failed while the handler was running. Engines map
+   * it to their protocol's terminal answer (413 for a limit, 400 for malformed
+   * framing, close-only for a vanished peer); [[invokeHandler]] rethrows it so
+   * it never becomes a defect-handler 500.
+   */
+  private[http] trait BodyReadFailure extends Throwable
 
   private[http] def buildRouteTree[Ctx](routes: Routes[Ctx]): RouteTree[Route[Ctx]] =
     routes.routes.foldLeft(RouteTree.empty[Route[Ctx]]) { (tree, route) =>
