@@ -19,6 +19,7 @@ package zio.http
 import zio.blocks.context.Context
 import zio.blocks.scope.Scope
 import zio.http.ResultType._
+import zio.http.body.BodySource
 
 sealed trait Handler[-Ctx, -Vars] { self =>
 
@@ -51,6 +52,19 @@ object Handler {
     f: (Request, Context[Ctx], Vars, Scope) => Response | Halt,
   ): Handler[Ctx, Vars] =
     Extracted(f)
+
+  /**
+   * A handler built from a typed request function. It is the only handler shape
+   * that can receive an engine-supplied live body source: the engine pattern
+   * matches [[TypedBody]] and invokes it with its protocol cursor instead of
+   * `handle`. On a buffered route (or an engine that does not supply a source)
+   * `handle` falls back to the already-materialised request body, so a typed
+   * handler is never un-runnable.
+   */
+  private[http] def typedBody(
+    f: (Request, Context[Any], Any, Scope, BodySource) => Response | Halt,
+  ): Handler[Any, Any] =
+    TypedBody(f)
 
   private[http] final case class Succeed(response: Response) extends Handler[Any, Any] {
     override def handle(
@@ -93,5 +107,17 @@ object Handler {
       scope: Scope,
     ): Response | Halt =
       f(request, context, vars, scope)
+  }
+
+  private[http] final case class TypedBody(
+    f: (Request, Context[Any], Any, Scope, BodySource) => Response | Halt,
+  ) extends Handler[Any, Any] {
+    override def handle(
+      request: Request,
+      context: Context[Any],
+      vars: Any,
+      scope: Scope,
+    ): Response | Halt =
+      f(request, context, vars, scope, BodySource.fromBody(request.body))
   }
 }

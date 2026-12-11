@@ -15,6 +15,7 @@ import zio.test.TestAspect.sequential
 import zio.test._
 
 import zio.http.ResultType._
+import zio.http.body.{BodyResult, HasBody, TypedRequest}
 import zio.http.h2.H2Frame._
 import zio.http.h2.hpack.{HeaderField, HpackDecoder, HpackEncoder}
 import zio.http.{
@@ -275,6 +276,26 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
                 first == Outcome.Response(200, "30000"),
                 second == Outcome.Response(200, "20"),
               )
+            } finally client.close()
+          }
+        }
+      },
+      test("a typed HasBody handler reads the live body through the engine source") {
+        val typedHandler: TypedRequest[HasBody] => BodyResult =
+          req => {
+            val (drained, bytes) = req.cursor.readAll()
+            drained.respond(Response.text(Status.Ok, bytes.length.toString))
+          }
+        val routes                                            = Routes(
+          Route(RoutePattern(Method.POST, "/typed"), handler(typedHandler)).streamBody,
+        )
+        withServer(routes) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              val body = bytes(7000)(i => (i % 200).toByte)
+              val out  = client.post(streamId = 1, path = "/typed", chunks = Seq(body), declared = None)
+              assertTrue(out == Outcome.Response(200, "7000"))
             } finally client.close()
           }
         }

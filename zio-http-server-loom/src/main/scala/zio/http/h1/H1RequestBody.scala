@@ -1,13 +1,11 @@
 package zio.http.h1
 
-import java.io.IOException
-
 import scala.util.control.NonFatal
 
 import zio.blocks.chunk.Chunk
 import zio.blocks.streams.Stream
 
-import zio.http.EngineDispatch
+import zio.http.body.{BodyLimitExceeded, BodyReadException}
 
 /**
  * One HTTP/1.1 request body, pulled one de-framed chunk at a time.
@@ -55,9 +53,7 @@ private[h1] final class H1RequestBody(
         case H1Decoder.BodyPull.Data(chunk) =>
           read += chunk.length.toLong
           if (read > maxBytes) {
-            val error = new H1RequestBody.LimitExceeded(
-              "HTTP/1.1 request body exceeded the route streaming limit of " + maxBytes + " bytes",
-            )
+            val error = new H1RequestBody.LimitExceeded(maxBytes)
             failure = error
             ended = true
             throw error
@@ -73,7 +69,7 @@ private[h1] final class H1RequestBody(
             throw error
           }
         case H1Decoder.BodyPull.Failed(err) =>
-          val mapped = H1RequestBody.mapFailure(err)
+          val mapped = mapFailure(err)
           failure = mapped
           ended = true
           throw mapped
@@ -93,6 +89,12 @@ private[h1] final class H1RequestBody(
       null
     } catch {
       case NonFatal(error) => error
+    }
+
+  private def mapFailure(error: H1Error): Throwable =
+    error match {
+      case _: H1Error.BodyTooLarge => new H1RequestBody.LimitExceeded(maxBytes)
+      case other                   => new H1RequestBody.Malformed(other)
     }
 
   /** The body as a one-shot `Stream` of bytes for `Body.fromStream`. */
@@ -126,20 +128,12 @@ private[h1] final class H1RequestBody(
 private[h1] object H1RequestBody {
 
   /** A request body crossed a body limit (route streaming limit or the cap). */
-  final class LimitExceeded(message: String) extends IOException(message) with EngineDispatch.BodyReadFailure
+  class LimitExceeded(limit: Long) extends BodyLimitExceeded(limit)
 
   /** The body framing was invalid (the decoder is poisoned). */
   final class Malformed(val error: H1Error)
-      extends IOException("HTTP/1.1 request body is malformed: " + error.message)
-      with EngineDispatch.BodyReadFailure
+      extends BodyReadException("HTTP/1.1 request body is malformed: " + error.message)
 
   /** The peer disconnected (or the connection closed) before the body ended. */
-  final class Aborted(reason: String) extends IOException(reason) with EngineDispatch.BodyReadFailure
-
-  private[h1] def mapFailure(error: H1Error): Throwable =
-    error match {
-      case tooLarge: H1Error.BodyTooLarge =>
-        new LimitExceeded("HTTP/1.1 request body exceeded the body cap: " + tooLarge.message)
-      case other                          => new Malformed(other)
-    }
+  final class Aborted(reason: String) extends BodyReadException(reason)
 }

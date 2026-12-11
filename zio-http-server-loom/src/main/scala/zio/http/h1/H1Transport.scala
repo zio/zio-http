@@ -18,6 +18,7 @@ import zio.blocks.chunk.Chunk
 import zio.blocks.context.Context
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider}
 
+import zio.http.body.BodySource
 import zio.http.h2.{PeerInfo, TcpListener}
 
 import zio.http.h1.BodyPolicy
@@ -581,11 +582,14 @@ final class H1Transport[Ctx](
               body,
               outcome.head.version,
             )
+          // A typed handler consumes the live source; a legacy handler consumes
+          // `request.body` (the same cursor, wrapped as a stream).
+          val source       = BodySource.fromPull(() => cursor.next())
           val response     =
-            if (!connector.requestTelemetry) dispatch.dispatch(request, outcome.decision)
+            if (!connector.requestTelemetry) dispatch.dispatch(request, outcome.decision, source)
             else
               dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
-                dispatch.dispatch(request, outcome.decision),
+                dispatch.dispatch(request, outcome.decision, source),
               )
           val drainFailure = cursor.drain()
           if (drainFailure != null) respondStreamFailure(method, drainFailure, output)
