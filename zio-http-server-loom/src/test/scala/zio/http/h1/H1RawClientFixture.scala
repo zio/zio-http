@@ -115,6 +115,9 @@ object H1RawClientFixture {
     /** Reads one byte; returns -1 on clean server close. */
     def readByte(): Int = in.read()
 
+    /** Reads one raw CRLF-terminated line (interim responses are head-only). */
+    def readHeadLine(): String = readLine()
+
     def close(): Unit = socket.close()
 
     private def readChunked(): Chunk[Byte] = {

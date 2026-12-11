@@ -34,8 +34,7 @@ import java.util.concurrent.TimeUnit
  * reset the stream; windows are untouched.
  *
  * Receive side: the connection window
- * ([[FlowController.ConnectionReceiveWindow]], announced with a
- * connection-level WINDOW_UPDATE at setup) and each stream's advertised
+ * ([[FlowController.ConnectionReceiveWindow]]) and each stream's advertised
  * `INITIAL_WINDOW_SIZE` are charged on arrival ([[onDataReceived]]) and
  * credited back when the transport dequeues the bytes ([[onDataDequeued]]) -
  * never when a handler looks at the body, so a slow handler cannot stall an
@@ -132,15 +131,33 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   }
 
   /**
+   * DATA that was rejected at the stream level (a frame past the stream's
+   * receive window). The frame is charged to both windows by [[onDataReceived]]
+   * before the verdict, so the connection-level bytes are already spent; this
+   * true-up records them as consumed and puts them in the connection credit
+   * pool. Without it every stream-level RST leaks connection window credit
+   * until an unrelated frame trips `connectionExceeded`/GOAWAY.
+   */
+  def onRejectedData(paddedLength: Int): Unit = {
+    if (paddedLength <= 0) return
+    totalDequeued.addAndGet(paddedLength.toLong)
+    connectionCreditPool.addAndGet(paddedLength.toLong)
+  }
+
+  /**
    * DATA that was drained instead of delivered (the stream was reset or already
    * closed). Only the connection window applies; the bytes are consumed by the
    * drain, so they are credited back to the connection pool immediately.
+   * Returns the charge verdict: a non-compliant peer can still overrun the
+   * connection window with DATA for a stream that no longer exists, and that
+   * must fail the connection (RFC 9113 section 6.9.1).
    */
-  def onOrphanDataReceived(paddedLength: Int): Unit = {
-    if (paddedLength <= 0) return
+  def onOrphanDataReceived(paddedLength: Int): FlowController.ReceiveOutcome = {
+    if (paddedLength <= 0) return FlowController.ReceiveOutcome.Allowed
+    val connectionOk = FlowController.charge(connectionReceiveValue, paddedLength)
     totalDequeued.addAndGet(paddedLength.toLong)
-    FlowController.charge(connectionReceiveValue, paddedLength)
-    connectionCreditPool.addAndGet(paddedLength.toLong)
+    if (connectionOk) connectionCreditPool.addAndGet(paddedLength.toLong)
+    new FlowController.ReceiveOutcome(streamExceeded = false, connectionExceeded = !connectionOk)
   }
 
   /**

@@ -205,7 +205,12 @@ final class H1Transport[Ctx](
             // response: Respond(status) then CloseConnection. A decoder-level
             // (byte-syntax) failure has no machine Out, so the same status
             // mapping is derived from the error value.
-            applyTerminalOut(bodySink.out, error, output)
+            // The machine's *current* failure is the authority for the terminal
+            // response: a decoder-syntax error leaves the machine with no
+            // failure, so the codec error decides. Reading the status from
+            // `bodySink.out` instead would depend on the last non-abort event
+            // and could leak a previous message's Respond through Abort.
+            applyTerminalOut(bodySink.failure, error, output)
             alive = false
           // A head-time rejection that closes never waits for the body: answer
           // now (the client may not have sent it, e.g. after `Expect`).
@@ -409,18 +414,17 @@ final class H1Transport[Ctx](
     })
 
   /**
-   * Applies the machine's terminal `Out` list in order: `Respond(status)`
-   * writes the one error response, `CloseConnection` ends the turn, and any
-   * read-side effect (`EndStream`, `Trailers`) needs no wire action - request
-   * trailers are validated and then dropped, as before.
+   * Writes the one terminal error response for a malformed message: the
+   * machine's current failure decides the status (417/413/400), else the codec
+   * error's own mapping. The method always ends the turn, so `CloseConnection`
+   * from the machine needs no separate wire action.
    */
-  private def applyTerminalOut(effects: List[Out], fallback: H1Error, output: OutputStream): Unit = {
-    var status = H1MachineSink.statusOf(fallback)
-    effects.foreach {
-      case Out.Respond(code)   => status = code
-      case Out.CloseConnection => ()
-      case _                   => ()
-    }
+  private def applyTerminalOut(
+    machineFailure: Option[H1Error],
+    fallback: H1Error,
+    output: OutputStream,
+  ): Unit = {
+    val status = H1MachineSink.statusOf(machineFailure.getOrElse(fallback))
     writeError(output, status, H1Transport.reasonFor(status))
   }
 

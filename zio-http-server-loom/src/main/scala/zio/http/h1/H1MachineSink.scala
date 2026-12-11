@@ -49,6 +49,9 @@ private[h1] final class H1MachineSink(
       // An abort is the decoder's terminal notification: keep the effects of
       // the event that decided the message (Respond/CloseConnection) intact.
       case H1BodyEvent.Abort(_) => ()
+      // Every head starts a new message: replacing (never appending to) the
+      // previous message's effects is the invariant `H1Transport` relies on.
+      case _: H1BodyEvent.Head  => lastEffects = transition.out
       case _                    => lastEffects = transition.out
     }
     H1MachineSink.toDecisions(event, transition)

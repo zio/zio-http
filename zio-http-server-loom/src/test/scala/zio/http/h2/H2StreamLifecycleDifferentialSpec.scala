@@ -47,12 +47,16 @@ object H2StreamLifecycleDifferentialSpec extends ZIOSpecDefault {
 
   private val corpus: List[(String, List[Event])] =
     List(
-      "HEADERS with END_STREAM"                 -> List(Head(endStream = true)),
-      "HEADERS then DATA with END_STREAM"       -> List(Open, Body(5, endStream = true)),
-      "HEADERS then DATA then trailing HEADERS" -> List(Open, Body(3, endStream = false), Trailers(endStream = true)),
-      "HEADERS with END_STREAM then peer RST"   -> List(Head(endStream = true), PeerRst),
-      "HEADERS, partial DATA then peer RST"     -> List(Open, Body(2, endStream = false), PeerRst),
-      "zero-length DATA with END_STREAM"        -> List(Open, Body(0, endStream = true)),
+      "HEADERS with END_STREAM"                  -> List(Head(endStream = true)),
+      // A frame after the peer's END_STREAM: the machine must fail closed with
+      // STREAM_CLOSED, never deliver it or take the connection down.
+      "HEADERS with END_STREAM then extra DATA"  -> List(Head(endStream = true), Body(4, endStream = false)),
+      "HEADERS then DATA with END_STREAM"        -> List(Open, Body(5, endStream = true)),
+      "HEADERS, DATA(endStream) then extra DATA" -> List(Open, Body(5, endStream = true), Body(4, endStream = false)),
+      "HEADERS then DATA then trailing HEADERS"  -> List(Open, Body(3, endStream = false), Trailers(endStream = true)),
+      "HEADERS with END_STREAM then peer RST"    -> List(Head(endStream = true), PeerRst),
+      "HEADERS, partial DATA then peer RST"      -> List(Open, Body(2, endStream = false), PeerRst),
+      "zero-length DATA with END_STREAM"         -> List(Open, Body(0, endStream = true)),
     )
 
   /**
@@ -81,11 +85,18 @@ object H2StreamLifecycleDifferentialSpec extends ZIOSpecDefault {
       }
 
     private def deliver(frame: H2Frame): Unit = {
-      val ended = lifecycle.onInbound(frame)
-      stream.offerInbound(frame)
-      if (ended) {
-        stream.signalRemoteClose()
-        peerEnded = true
+      val transition = lifecycle.onInboundTransition(frame)
+      if (transition.out.exists(_.isInstanceOf[Out.ResetStream])) {
+        // Production resets the stream from the machine's Out.ResetStream and
+        // never queues the frame; mirror that here so the mux observables stay
+        // comparable (the illegal frame closed the stream, it did not vanish).
+        stream.close()
+      } else {
+        stream.offerInbound(frame)
+        if (transition.out.contains(Out.EndStream)) {
+          stream.signalRemoteClose()
+          peerEnded = true
+        }
       }
     }
   }
