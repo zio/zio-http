@@ -174,20 +174,27 @@ final class H2Transport[Ctx](
         if (dispatch.hasStreamingBodyRoutes) dispatch.decideHead(decoded.head) else null
       val streaming    =
         decision != null && !requestFrame.endStream && H2Transport.isStreamingPolicy(decision)
+      // The route may narrow the connector cap for a streamed body; the
+      // effective limit is the smaller of the two. `decision` is null when no
+      // route streams (the common buffered-only server), so the lookup is
+      // guarded rather than evaluated unconditionally.
+      val bodyLimit    =
+        if (decision == null) connector.maxRequestBodySize
+        else math.min(connector.maxRequestBodySize, H2Transport.streamBodyLimit(decision))
       val deadline     = bodyDeadlineNanos(streamStartNanos)
 
       val cursor =
         if (streaming) {
           // A declared body over the cap is rejected before the handler runs,
           // exactly like the buffered path (drain, then RST, no handler).
-          validateDeclaredLength(stream, connection, flowController, decoded.declaredLength, deadline)
+          validateDeclaredLength(stream, connection, flowController, decoded.declaredLength, deadline, bodyLimit)
           flowController.markStreaming(stream.id)
           flowController.claimStreamingConnectionCredit(stream.id)
           emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = false)
           new H2RequestBody(
             streamId = stream.id,
             declaredLength = decoded.declaredLength,
-            maxBytes = connector.maxRequestBodySize,
+            maxBytes = bodyLimit,
             flowController = flowController,
             pullFrame = () => awaitFrame(stream, connection, deadline),
             reset = code => resetStream(stream, connection, code),
@@ -643,8 +650,8 @@ final class H2Transport[Ctx](
     flowController: FlowController,
     declaredLength: Option[Long],
     deadlineNanos: Long,
-  ): Unit = {
-    val maxBytes = connector.maxRequestBodySize
+    maxBytes: Long,
+  ): Unit =
     declaredLength.foreach { declared =>
       if (declared > maxBytes) {
         // Declared over the cap: drain the wire (retaining nothing) so the
@@ -657,7 +664,6 @@ final class H2Transport[Ctx](
         throw H2Transport.RequestBodyLengthMismatch(stream.id, declared, 0L)
       }
     }
-  }
 
   /**
    * Reads the request body DATA stream incrementally against the
@@ -680,8 +686,8 @@ final class H2Transport[Ctx](
     declaredLength: Option[Long],
     deadlineNanos: Long,
   ): Chunk[Byte] = {
-    validateDeclaredLength(stream, connection, flowController, declaredLength, deadlineNanos)
     val maxBytes = connector.maxRequestBodySize
+    validateDeclaredLength(stream, connection, flowController, declaredLength, deadlineNanos, maxBytes)
 
     val builder  = Chunk.newBuilder[Byte]
     var received = 0L
@@ -1153,6 +1159,13 @@ object H2Transport {
     declaredLength: Option[Long],
     proxy: EngineDispatch.ResolvedProxy,
   )
+
+  /** The route-level stream body limit, or `Long.MaxValue` when unset. */
+  private[http] def streamBodyLimit(decision: HeadDecision[?]): Long =
+    decision match {
+      case HeadDecision.Serve(route, _, _) => route.bodyLimit.getOrElse(Long.MaxValue)
+      case HeadDecision.Reject(_, _, _)    => Long.MaxValue
+    }
 
   /** True when a head decision routed to a route that opted into streaming. */
   private[http] def isStreamingPolicy(decision: HeadDecision[?]): Boolean =

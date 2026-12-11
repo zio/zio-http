@@ -570,8 +570,17 @@ final class H1Transport[Ctx](
       sendPendingContinue(outcome, output)
       outcome.decision match {
         case HeadDecision.Serve(route, _, _)         =>
-          val cursor       =
-            new H1RequestBody(decoder, () => readMoreBody(decoder, input, readBuffer), connector.maxRequestBodySize)
+          val limit        = math.min(connector.maxRequestBodySize, route.bodyLimit.getOrElse(Long.MaxValue))
+          // A declared body over the route limit is decided at the head, before
+          // the handler, exactly like the connector cap. The body is not read;
+          // the connection closes with the 413.
+          outcome.h1head.framing match {
+            case H1BodyFraming.Fixed(length) if length > limit =>
+              H1ResponseWriter.writeError(output, 413, "Payload Too Large")
+              return false
+            case _                                             => ()
+          }
+          val cursor       = new H1RequestBody(decoder, () => readMoreBody(decoder, input, readBuffer), limit)
           val body         = Body.fromStream(cursor.toStream)
           val proxy        = dispatch.resolveProxy(outcome.head.headers, peer, peerTrusted)
           val request      =

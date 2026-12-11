@@ -21,6 +21,7 @@ final class Route[-Ctx] private (
   val pattern: RoutePattern[Any],
   val handler: Handler[Ctx, Any],
   private[http] val bodyMode: Route.BodyMode,
+  private[http] val bodyLimit: Option[Long],
 ) {
 
   /**
@@ -30,12 +31,29 @@ final class Route[-Ctx] private (
    *
    * The handler contract is unchanged (`Handler.handle` still receives a
    * `Request`); only `Request.body` becomes lazy and one-shot, and its `length`
-   * is unknown. Engines that cannot stream a body yet (HTTP/1.1 in v4) keep
-   * buffering, so opting in is safe but has no effect there.
+   * is unknown. Both HTTP/1.1 and HTTP/2 honour the opt-in.
    *
-   * Defaults to [[Route.BodyMode.Buffer]] when not called.
+   * Defaults to [[Route.BodyMode.Buffer]] when not called, and the body limit
+   * stays the connector's `maxRequestBodySize`.
    */
-  def streamBody: Route[Ctx] = new Route(pattern, handler, Route.BodyMode.Stream)
+  def streamBody: Route[Ctx] = new Route(pattern, handler, Route.BodyMode.Stream, bodyLimit)
+
+  /**
+   * Opts this route into streaming with a route-level body limit of `maxBytes`,
+   * which may be smaller (never larger) than the connector's
+   * `maxRequestBodySize`.
+   *
+   * The limit is enforced while the body is read, exactly like the connector
+   * cap: a declared `Content-Length` over it is rejected before the handler on
+   * HTTP/1.1 (413) and reset before the handler on HTTP/2
+   * (`RST_STREAM(FLOW_CONTROL_ERROR)`); a chunked/undeclared body is stopped at
+   * the crossing byte by the body cursor. Exceeding the route limit never hands
+   * the handler an over-limit chunk.
+   */
+  def streamBody(maxBytes: Long): Route[Ctx] = {
+    require(maxBytes > 0L, "streamBody body limit must be positive")
+    new Route(pattern, handler, Route.BodyMode.Stream, Some(maxBytes))
+  }
 
   override def toString: String = s"Route(${pattern})"
 }
@@ -70,5 +88,6 @@ object Route {
       p.asInstanceOf[RoutePattern[Any]],
       h.asInstanceOf[Handler[Ctx, Any]],
       BodyMode.Buffer,
+      None,
     )
 }

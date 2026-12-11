@@ -253,11 +253,28 @@ touching `Handler`, `Request`, `Response` or `Routes` signatures:
 - Typed handlers pair with `.streamBody` on the route for true early rejection;
   without it the body is already buffered and `discard` has no wire effect.
 
+## Per-route streaming limits
+
+`Route#streamBody(maxBytes)` sets a route-level limit; the plain `streamBody`
+keeps the connector's `maxRequestBodySize`. `Route` grows one additive,
+defaulted field (`bodyLimit: Option[Long]`, `private[http]`); `Routes`, `Handler`,
+`Request` and `Response` are untouched, and `Route(pattern, handler)` keeps its
+exact call shape. The effective limit is `min(connector cap, route limit)`:
+
+- HTTP/1.1: a declared `Content-Length` over the limit is answered `413` at the
+  head, before the handler, and the connection closes; a chunked/undeclared body
+  is stopped by the cursor at the first chunk whose cumulative bytes cross the
+  limit, also `413`. The handler never sees an over-limit chunk.
+- HTTP/2: a declared over-limit body is drained (so the reset cannot race
+  trailing DATA) and reset with `RST_STREAM(FLOW_CONTROL_ERROR)` before the
+  handler, exactly like the connector cap; a chunked body resets at the crossing
+  frame. The connection survives for siblings.
+- A limit applies only to a `Stream` route; buffered routes keep the connector
+  cap and the head-time materialisation.
+
 ## Follow-ups (not this stack)
 
-- Response-first early rejection + `RST(NO_ERROR)` instead of drain-on-dispose.
 - Request trailers surfaced to the handler (needs a `Request` model change).
-- A public way to express per-route limits without `Route` metadata growth.
 
 ## Test plan
 
