@@ -1,6 +1,5 @@
 package zio.http.h1
 
-import zio.http.h1.{H1BodyDecision, H1BodyEvent, H1BodySink, H1Error}
 import zio.http.stream.{H1State, H1StreamMachine, In, Out, Phase, StreamError, Transition}
 
 /**
