@@ -104,9 +104,10 @@ handler terminal read -> cursor.next()
   contract).
 - `demand` for a pull is bounded by the frame the peer already sent. The receive
   window, not the handler, is what tells the peer to stop.
-- The cursor prefetches only what the mux already holds for the stream (bounded
-  by the 256-frame queue and by the 64 KiB stream window), then stops. No
-  look-ahead thread.
+- The cursor polls only what the mux already holds at the pull (`receive()` is
+  a non-blocking poll) and parks the handler's virtual thread when the queue is
+  empty. There is no look-ahead thread and no per-chunk fiber or virtual
+  thread; `Body.fromStream` wraps the cursor in one `Stream.fromIterator`.
 
 ## Backpressure: credit at pull, connection kept alive
 
@@ -116,7 +117,7 @@ The enforced receive windows stay in `FlowController`; the send site stays
 | bytes | credited when | why |
 |---|---|---|
 | per-stream window | when the handler pulls the frame (`onStreamingDataPulled`) | a slow consumer stops the peer at its advertised 64 KiB instead of filling the 256-frame mux queue; no RST is needed |
-| connection window | when the frame is queued for a stream already marked streaming (`onStreamingDataArrived`), or claimed at the cursor's prefetch/pull for frames queued before the mark | one slow stream must not drain the shared connection window and stall siblings |
+| connection window | when the frame is queued for a stream already marked streaming (`onStreamingDataArrived`), or claimed at the cursor's first pull for frames queued before the mark | one slow stream must not drain the shared connection window and stall siblings |
 
 Consequences:
 
@@ -186,8 +187,8 @@ unchanged; a stream handler never receives an over-cap byte.
 
 - `Route.BodyMode` + `Route#streamBody` (additive).
 - `EngineDispatch` policy mapping.
-- `H2RequestBody` pull cursor: prefetch, cap/length checks, trailers,
-  abort/timeout, one-shot `Body.fromStream` adapter.
+- `H2RequestBody` one-shot pull cursor: cap/length checks, trailers,
+  abort/timeout, single `Stream.fromIterator` adapter for `Body.fromStream`.
 - `FlowController`: streaming flag, connection-at-arrival credit, uncredited
   pre-mark counter, stream-at-pull credit, release true-up.
 - `H2Connection`: `offerInbound` reports queued/dropped; DATA queued for a

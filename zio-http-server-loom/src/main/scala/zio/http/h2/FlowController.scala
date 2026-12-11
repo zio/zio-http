@@ -16,7 +16,7 @@
 
 package zio.http.h2
 
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.concurrent.locks.{Condition, ReentrantLock}
 import java.util.concurrent.TimeUnit
 
@@ -139,6 +139,79 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
     connectionCreditPool.addAndGet(paddedLength.toLong)
     val state = streamStates.get(streamId)
     if (state.ne(null)) state.credit.addAndGet(paddedLength.toLong)
+  }
+
+  // ---------------------------------------------------------------- streaming
+  // A streamed request body is consumer-paced on purpose: the per-stream
+  // receive window is only credited when the handler pulls a frame, so a slow
+  // consumer stops the peer at its advertised window instead of growing the
+  // inbound queue. The *connection* window is not consumer-paced, because one
+  // slow stream must never starve its siblings: it is credited when the frame
+  // is queued for an already-marked streaming stream. Frames queued before the
+  // mark are tracked in `uncredited` and moved to the connection pool when the
+  // cursor first pulls (or when the stream is released), so every byte is
+  // credited exactly once.
+
+  /**
+   * Marks `streamId` as consumer-paced. Idempotent; a stream that is already
+   * gone is simply not marked.
+   */
+  def markStreaming(streamId: Int): Unit = {
+    val state = streamStates.get(streamId)
+    if (state.ne(null)) state.streaming.set(true)
+  }
+
+  /** True once [[markStreaming]] has been called for a live `streamId`. */
+  def isStreaming(streamId: Int): Boolean = {
+    val state = streamStates.get(streamId)
+    state.ne(null) && state.streaming.get()
+  }
+
+  /**
+   * Connection-level credit for one DATA frame queued on an already-marked
+   * streaming stream: the bytes have left the wire and sit in the stream's
+   * bounded inbound queue, so the shared window must not wait for a consumer.
+   */
+  def onStreamingDataArrived(paddedLength: Int): Unit =
+    if (paddedLength > 0) connectionCreditPool.addAndGet(paddedLength.toLong)
+
+  /**
+   * Records DATA queued before its stream was marked streaming: those bytes
+   * were not connection-credited at arrival, so the body cursor moves them to
+   * the connection pool when it pulls them (or the teardown does).
+   */
+  def onStreamingDataUncredited(streamId: Int, paddedLength: Int): Unit = {
+    if (paddedLength <= 0) return
+    val state = streamStates.get(streamId)
+    if (state.ne(null)) state.uncredited.addAndGet(paddedLength.toLong)
+  }
+
+  /**
+   * Moves every byte queued before the streaming mark into the connection
+   * credit pool. Called when the cursor is created (the mark is already set)
+   * and again on each pull, so a frame that raced the mark is not missed.
+   */
+  def claimStreamingConnectionCredit(streamId: Int): Unit = {
+    val state = streamStates.get(streamId)
+    if (state.ne(null)) {
+      val pending = state.uncredited.getAndSet(0L)
+      if (pending > 0L) connectionCreditPool.addAndGet(pending)
+    }
+  }
+
+  /**
+   * Records one frame the streaming consumer pulled from the mux queue. The
+   * stream-level credit becomes due here - this is the demand signal - while
+   * connection credit was already granted at queuing time. `allowStreamCredit`
+   * is false for the terminal frame: no per-stream WINDOW_UPDATE may follow the
+   * peer's END_STREAM.
+   */
+  def onStreamingDataPulled(streamId: Int, paddedLength: Int, allowStreamCredit: Boolean): Unit = {
+    if (paddedLength <= 0) return
+    totalDequeued.addAndGet(paddedLength.toLong)
+    claimStreamingConnectionCredit(streamId)
+    val state = streamStates.get(streamId)
+    if (state.ne(null) && allowStreamCredit) state.credit.addAndGet(paddedLength.toLong)
   }
 
   /**
@@ -335,6 +408,12 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
       if (state.ne(null)) {
         state.updated.signalAll()
         state.credit.set(0L)
+        // Bytes queued before the streaming mark were never connection-credited;
+        // the stream is going away, so credit them now instead of leaking them.
+        if (state.streaming.get()) {
+          val uncredited = state.uncredited.getAndSet(0L)
+          if (uncredited > 0L) connectionCreditPool.addAndGet(uncredited)
+        }
       }
       connectionUpdated.signalAll()
     } finally lock.unlock()
@@ -478,5 +557,11 @@ object FlowController {
     val window: AtomicInteger        = new AtomicInteger(initialWindow)
     val receiveWindow: AtomicInteger = new AtomicInteger(initialWindow)
     val credit: AtomicLong           = new AtomicLong(0L)
+
+    /** Consumer-paced receive credit (see [[markStreaming]]). */
+    val streaming: AtomicBoolean = new AtomicBoolean(false)
+
+    /** DATA queued before the streaming mark, awaiting connection credit. */
+    val uncredited: AtomicLong = new AtomicLong(0L)
   }
 }
