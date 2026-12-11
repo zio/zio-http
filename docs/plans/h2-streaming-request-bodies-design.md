@@ -1,0 +1,225 @@
+# H2 streaming request bodies (design, increment 1)
+
+Status: design + first production slice. Base `v4.x` `6dbeda78`. Worktree
+`zio-http-streaming-v4` (jj `streaming-v4`).
+Issue: `docs/plans/issues/h2-streaming-request-bodies.md`.
+Parent: `docs/plans/stream-machine-design.md`.
+
+## Objective
+
+Hand an H2 request body to a handler while the peer is still sending it, with
+bounded receive memory and no change to the synchronous `Handler` contract.
+`Buffer` and `Discard` stay the default and keep their current
+materialize-before-dispatch semantics.
+
+## Hard constraint (STOP condition)
+
+The slice must not change `Handler`, `Request`, `Response` or `Routes` public
+signatures. It does not:
+
+- `Handler.handle(request, context, vars, scope)` is untouched. A streamed body
+  is still `Request.body: Body`; it is a lazily pulled `Body` instead of a
+  chunk-backed one.
+- `Request`/`Response` gain no field.
+- `Routes` gains no member.
+- `Route` gains one additive, defaulted body-mode field plus one opt-in method
+  (`Route(...)` keeps its exact call shape). That is the route-level switch; see
+  below.
+
+If a future step needs a *typed* live-body API (`TypedRequest[HasBody]`,
+`BodyCursor`), it is a new API surface, not a signature change to the existing
+four types. It is not part of this slice; the prototype in
+`zio-http-bodyapi-058` remains the reviewed shape for that follow-up.
+
+## Route-level body mode
+
+```scala
+// zio-http-core
+final class Route[-Ctx] private (
+  val pattern: RoutePattern[Any],
+  val handler: Handler[Ctx, Any],
+  private[http] val bodyMode: Route.BodyMode,
+) {
+  /** Opt this route into a live, incrementally pulled request body. */
+  def streamBody: Route[Ctx]
+}
+
+object Route {
+  sealed trait BodyMode
+  object BodyMode {
+    case object Buffer extends BodyMode // default: read before dispatch
+    case object Stream extends BodyMode // do not read before dispatch
+  }
+}
+```
+
+- `Route(pattern, handler)` is unchanged and yields `Buffer`.
+- `Route(pattern, handler).streamBody` opts in. One extra word on the route
+  line; no adapter name, no handler wrapper.
+- `EngineDispatch.decideHead` maps `Buffer -> BodyPolicy.Buffer`,
+  `Stream -> BodyPolicy.Stream`. The existing `HeadDecision.Serve` already
+  carries a `BodyPolicy`, so no dispatch type changes.
+- `Discard` is not a route mode: it is the engine's choice for rejects.
+- H1 keeps treating `BodyPolicy.Stream` as `Buffer` (documented in
+  `H1Model.BodyPolicy`): H1 streaming is a separate increment. A Stream route on
+  an H1C connector therefore buffers exactly as today.
+
+Why not infer from the handler type: the synchronous contract has no
+observable "will read" signal, and treating every route as streaming would move
+the head-time 413 to a mid-read defect and break drain/keep-alive assumptions
+for legacy handlers. Opt-in keeps `Buffer`/`Discard` the default.
+
+## Handler-visible shape
+
+On a `Stream` route the handler receives a normal `Request` whose `body` is
+`Body.fromStream(...)` over a one-shot pull cursor:
+
+- `body.length` is `None` (the wire length is not known without reading); the
+  declared length remains available as the `content-length` header.
+- `body.toStream.runForeach` / `runCollect` / `toChunk` / `text` work. A
+  blocking terminal parks the stream's virtual thread in the cursor until the
+  next DATA frame, which is allowed: the handler already owns that thread.
+- The stream is one-shot: a second read after `End` returns nothing. Buffer
+  bodies stay re-runnable. Documented migration caveat.
+- `Expect: 100-continue` does not exist in H2; no interim is emitted.
+
+A typed `BodyCursor` (the `body-api` prototype) is the ergonomic follow-up. It
+needs a new API type and is deliberately not forced through `Handler`.
+
+## Pull/demand contract
+
+One pull = one DATA frame payload:
+
+```
+handler terminal read -> cursor.next()
+  pop a prefetched frame, else poll the mux queue, else park ~1ms (existing awaitFrame shape)
+  DATA: cap check, length check, deliver Chunk; on END_STREAM -> End
+  HEADERS (trailers): must be END_STREAM -> End; names dropped (unchanged)
+  WINDOW_UPDATE: ignored (send-window traffic is not body data)
+  mux error (peer RST/close): terminal read failure
+```
+
+- Demand is one frame. There is no fiber, queue or callback per chunk; the
+  handler's own virtual thread is the only consumer (the mux single-consumer
+  contract).
+- `demand` for a pull is bounded by the frame the peer already sent. The receive
+  window, not the handler, is what tells the peer to stop.
+- The cursor prefetches only what the mux already holds for the stream (bounded
+  by the 256-frame queue and by the 64 KiB stream window), then stops. No
+  look-ahead thread.
+
+## Backpressure: credit at pull, connection kept alive
+
+The enforced receive windows stay in `FlowController`; the send site stays
+`H2Connection.writeWindowUpdates`. The split for a `Stream` stream is:
+
+| bytes | credited when | why |
+|---|---|---|
+| per-stream window | when the handler pulls the frame (`onStreamingDataPulled`) | a slow consumer stops the peer at its advertised 64 KiB instead of filling the 256-frame mux queue; no RST is needed |
+| connection window | when the frame is queued for a stream already marked streaming (`onStreamingDataArrived`), or claimed at the cursor's prefetch/pull for frames queued before the mark | one slow stream must not drain the shared connection window and stall siblings |
+
+Consequences:
+
+- Retained receive memory for one streaming request is bounded by the stream
+  window (default 65535 bytes) plus at most one frame, independent of body size.
+  The queue bound (256 frames) is never approached by bytes: the window is
+  smaller than 256 × 1-byte frames only for a pathological trickle, and the
+  existing `offerInbound` shed remains a last resort for a handler that never
+  pulls.
+- The peer sees a normal, legal window stall and completes when it pulls; no
+  `RST_STREAM` is produced by slow consumption.
+- Siblings keep receiving because connection credit is not consumer-paced.
+- Marking is a volatile per-stream flag. The cursor marks the stream, then drains
+  whatever the mux already queued before invoking the handler. A frame that the
+  reader queued before the mark but that the cursor did not drain is counted as
+  "uncredited"; the cursor claims it (connection level) on the next pull or when
+  the stream is released. No byte is credited twice: it is either credited at
+  arrival or claimed from the uncredited counter, never both.
+- `Buffer`/`Discard` never set the flag and never read the counter, so their
+  byte-for-byte credit accounting is unchanged.
+
+## 413 / Expect / trailers under streaming
+
+| case | Buffer today | Stream |
+|---|---|---|
+| declared `content-length` over `maxRequestBodySize` | drain, then `RST(FLOW_CONTROL_ERROR)` before handler | same; decided at the head, before the handler |
+| malformed/conflicting `content-length` (`-1`) | `RST(PROTOCOL_ERROR)` | same |
+| body crosses the cap mid-stream | `RST(FLOW_CONTROL_ERROR)` at the crossing byte, bytes never retained | identical: the cursor checks before returning the chunk |
+| declared vs received mismatch at END_STREAM | `RST(PROTOCOL_ERROR)` | identical |
+| trailing HEADERS | must carry END_STREAM; names dropped | identical; a frame without END_STREAM is reset by `H2StreamMachine` before it reaches the queue |
+| `Expect: 100-continue` | not an H2 concept | not an H2 concept |
+
+`413` as a response remains an H1 concept. H2's cap contract is the reset code,
+unchanged; a stream handler never receives an over-cap byte.
+
+## Abort, RST, deadline, drain
+
+- Peer `RST_STREAM`: the mux closes; a blocked/future pull observes the terminal
+  mux error and the read fails. No echo RST is written (unchanged machine rule).
+- EOF / connection shutdown: same terminal mux error path; the handler read
+  fails, the stream/connection teardown is unchanged.
+- Body time-to-complete (`bodyTimeoutMs`) stays armed until the cursor reaches
+  `End`, not merely until dispatch starts, so a dripped body is still reset with
+  `CANCEL`. The per-pull deadline check in `awaitFrame` is reused.
+- Request timer (`requestTimeoutMs`) is unchanged: it covers handler + body and
+  resets with `CANCEL`.
+- Drain on dispose: after the handler returns (or throws), an unfinished cursor
+  is drained with retention dropped before the response/turn completes. That
+  preserves today's keep-alive/framing invariant for handlers that ignore or
+  partially read the body. A future response-first + `RST(NO_ERROR)` policy is a
+  behavioural optimisation, not required for correctness; it is listed as
+  follow-up.
+- `RST` codes are byte-identical: cap `FLOW_CONTROL_ERROR`, length
+  `PROTOCOL_ERROR`, body timeout/timer `CANCEL`, queue shed
+  `ENHANCE_YOUR_CALM` (last resort only).
+
+## Migration
+
+1. Nothing changes unless a route calls `.streamBody`.
+2. Default routes keep: read before dispatch, `body.length` known for
+   chunk-backed bodies, head-time cap/413 behavior, discard-on-reject.
+3. A Stream route on H1 currently buffers (documented); H1 streaming is its own
+   increment on the same route switch.
+4. Rollback is removing `.streamBody`; no wire change for Buffer routes.
+
+## First increment (this stack)
+
+- `Route.BodyMode` + `Route#streamBody` (additive).
+- `EngineDispatch` policy mapping.
+- `H2RequestBody` pull cursor: prefetch, cap/length checks, trailers,
+  abort/timeout, one-shot `Body.fromStream` adapter.
+- `FlowController`: streaming flag, connection-at-arrival credit, uncredited
+  pre-mark counter, stream-at-pull credit, release true-up.
+- `H2Connection`: `offerInbound` reports queued/dropped; DATA queued for a
+  streaming stream credits the connection window immediately.
+- `H2Transport`: head decision before body read; Stream route builds the cursor
+  body; drain on dispose; all Buffer/Discard code paths untouched.
+- Tests and allocation evidence (see the evidence doc).
+
+## Follow-ups (not this stack)
+
+- Typed request/cursor API (`TypedRequest[HasBody]`, `Cursor`, `Drained`) from
+  `docs/plans/body-api-design.md`; route `handler(typedHandler)` adapter.
+- H1 streaming through the same route mode and `H1MachineSink` demand.
+- Response-first early rejection + `RST(NO_ERROR)` instead of drain-on-dispose.
+- Request trailers surfaced to the handler (needs a `Request` model change).
+- A public way to express per-route limits without `Route` metadata growth.
+
+## Test plan
+
+New `H2StreamingRequestBodySpec`:
+
+1. chunk-boundary invariance (one DATA frame vs many).
+2. first bytes reach the handler before the last frame (handler-side latch).
+3. slow consumer: peer window stops, no RST, sibling stream completes.
+4. oversize cap mid-stream: `RST(FLOW_CONTROL_ERROR)` at the crossing byte,
+   connection survives.
+5. abort/EOF while a handler is reading.
+6. trailers end the stream; names are dropped; bad trailers reset.
+7. connection remains usable after a streamed body (next stream).
+8. Buffer routes keep a materialized body (`length` known) and Stream routes
+   report `length == None`.
+
+Frozen suites re-run unchanged: `H2BodyBoundSpec`, `H2HardeningMatrixSpec`,
+`StreamingEdgeSpec`, `H2ConnectionSpec`, `H2TransportCoverageSpec`,
+`H1RequestSmugglingSpec`, `H1TransportLimitsSpec`.
