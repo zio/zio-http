@@ -61,11 +61,25 @@ private[http] final class EngineDispatch[Ctx](
     else {
       val route = matched.get
       route.pattern.decode(head.method, head.url.path) match {
-        case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
+        case Right(vars) => HeadDecision.Serve(route, vars, bodyPolicyFor(route))
         case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
       }
     }
   }
+
+  /**
+   * True when at least one route opted into [[Route.BodyMode.Stream]]. Engines
+   * use it to skip the head decision entirely (and keep their exact existing
+   * read path) for the common buffer-only server.
+   */
+  def hasStreamingBodyRoutes: Boolean =
+    routes.routes.exists(_.bodyMode == Route.BodyMode.Stream)
+
+  private def bodyPolicyFor(route: Route[Ctx]): BodyPolicy =
+    route.bodyMode match {
+      case Route.BodyMode.Stream => BodyPolicy.Stream
+      case _                     => BodyPolicy.Buffer
+    }
 
   /**
    * Runs a head decision against the (possibly empty) body. `Serve` invokes the

@@ -20,11 +20,45 @@ import zio.blocks.endpoint.RoutePattern
 final class Route[-Ctx] private (
   val pattern: RoutePattern[Any],
   val handler: Handler[Ctx, Any],
+  private[http] val bodyMode: Route.BodyMode,
 ) {
+
+  /**
+   * Opts this route into a live request body: the engine routes from the
+   * request head and hands the handler a body that is pulled as the peer's DATA
+   * arrives, instead of materialising the whole body first.
+   *
+   * The handler contract is unchanged (`Handler.handle` still receives a
+   * `Request`); only `Request.body` becomes lazy and one-shot, and its `length`
+   * is unknown. Engines that cannot stream a body yet (HTTP/1.1 in v4) keep
+   * buffering, so opting in is safe but has no effect there.
+   *
+   * Defaults to [[Route.BodyMode.Buffer]] when not called.
+   */
+  def streamBody: Route[Ctx] = new Route(pattern, handler, Route.BodyMode.Stream)
+
   override def toString: String = s"Route(${pattern})"
 }
 
 object Route {
+
+  /**
+   * How an engine treats this route's request body.
+   *
+   *   - [[BodyMode.Buffer]] (default): read the framed body before dispatch, as
+   *     today. Head-time limits (declared `content-length` over the cap) apply.
+   *   - [[BodyMode.Stream]]: route from the head and hand the handler a live
+   *     body that is pulled incrementally. The receive window bounds memory and
+   *     the cap is enforced per frame while the handler reads.
+   *
+   * `Discard` is not a route mode: the engine chooses it for rejected heads.
+   */
+  sealed trait BodyMode
+  object BodyMode {
+    case object Buffer extends BodyMode
+    case object Stream extends BodyMode
+  }
+
   def apply[Ctx, V](p: RoutePattern[V], h: Handler[Ctx, V]): Route[Ctx] =
     // SAFETY: `V` is only used to connect the compile-time route pattern
     // extraction type with the compile-time handler input type. Once a Route is
@@ -35,5 +69,6 @@ object Route {
     new Route(
       p.asInstanceOf[RoutePattern[Any]],
       h.asInstanceOf[Handler[Ctx, Any]],
+      BodyMode.Buffer,
     )
 }
