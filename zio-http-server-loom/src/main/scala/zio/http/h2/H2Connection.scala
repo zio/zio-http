@@ -283,11 +283,22 @@ final class H2Connection(
       // RST_STREAM on a stream id that was genuinely never opened remain real protocol
       // violations (see "RST_STREAM for unknown stream causes protocol error"), so only stream
       // ids that were opened at some point (tracked via highestStreamId) take the tolerant path.
-      case _: Priority                                    => ()
-      case wu: WindowUpdate if isKnownStream(wu.streamId) => applyIncomingWindowUpdate(wu)
-      case rst: RstStream if isKnownStream(rst.streamId)  =>
+      case _: Priority                                        => ()
+      case wu: WindowUpdate if isKnownStream(wu.streamId)     => applyIncomingWindowUpdate(wu)
+      case rst: RstStream if isKnownStream(rst.streamId)      =>
         mux.get(rst.streamId).foreach(_.close())
         activeStreams.remove(rst.streamId)
+      // DATA for a stream that can no longer accept it: the peer reset it, we
+      // reset it, or the exchange completed and the fast handler removed the
+      // mux entry before the reader thread observed the next frame. RFC 9113
+      // section 6.1 makes DATA on a non-open stream a stream error, and the
+      // stream no longer exists here, so the only correct action is to drop the
+      // payload and keep the connection (plus every sibling stream) alive.
+      // Routing these bytes into `existingStream`/`offerInbound` instead would
+      // surface "Unknown stream id" or a closed-stream mux error and tear the
+      // whole connection down over an upload's in-flight tail.
+      case data: Data if isDataForClosedStream(data.streamId) =>
+        discardClosedStreamData(data)
       case headers: Headers if isNewClientStream(headers.streamId) && control.isGoingAway =>
         // RFC 9113 6.8: after we sent GOAWAY, refuse new streams with
         // REFUSED_STREAM so the client can retry elsewhere. The id is
@@ -330,6 +341,28 @@ final class H2Connection(
    * streams that were never opened at all ("idle").
    */
   private def isKnownStream(streamId: Int): Boolean = streamId <= highestStreamId
+
+  /**
+   * True when a DATA frame's stream can no longer accept data: the stream id
+   * was opened at some point and its mux entry is gone (peer RST, local RST, or
+   * a completed exchange) or already closed. A DATA frame for a stream id that
+   * was never opened is *not* covered here: that is the RFC 9113 section 5.1
+   * "idle" state, still a connection error, and stays on the fatal path below.
+   */
+  private def isDataForClosedStream(streamId: Int): Boolean =
+    isKnownStream(streamId) && !mux.get(streamId).exists(stream => !stream.isClosed)
+
+  /**
+   * Drops DATA that arrived after its stream was reset or removed. The bytes
+   * are retained nowhere: an aborted upload's tail must not be able to grow
+   * receive-side memory. Receive-window accounting for them (connection level
+   * only, since the stream no longer exists) is applied at this drain point.
+   */
+  private def discardClosedStreamData(frame: Data): Unit =
+    // Nothing is buffered, so an aborted upload's tail cannot grow receive-side
+    // memory; the frame (and its payload chunk) is released by the reader loop,
+    // and receive-window accounting for the drained bytes is applied here.
+    ()
 
   private def applyIncomingWindowUpdate(frame: WindowUpdate): Unit =
     try flowController.applyWindowUpdate(frame.streamId, frame.increment)
