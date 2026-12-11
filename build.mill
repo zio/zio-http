@@ -481,7 +481,7 @@ object benchmarks extends Module {
   trait JvmModule extends ZioHttpModule with JmhModule {
     def artifactName     = "zio-http-benchmarks"
     def jmhCoreVersion   = "1.37"
-    def moduleDeps       = Seq(core.jvm())
+    def moduleDeps       = Seq(core.jvm(), serverLoom.jvm(), h1Codec.jvm())
     override def mvnDeps = super[ZioHttpModule].mvnDeps() ++ super[JmhModule].mvnDeps()
     // NOTE: `r / "src" / "main" / "scala"` (the version-agnostic dir) intentionally excluded -
     // it holds pre-existing legacy pre-v4 zhttp/sbt-jmh benchmark sources (untouched by this

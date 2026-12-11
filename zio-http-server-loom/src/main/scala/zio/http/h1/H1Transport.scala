@@ -5,7 +5,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 import scala.util.control.NonFatal
@@ -64,10 +68,13 @@ import zio.http.{
  *     `Expect` as `417`, unknown or CONNECT methods as `501`) with the
  *     connection closed.
  *
- * Deadlines use one-shot virtual-thread sleeps cancelled on completion (the
- * same pattern as `H2ConnectionControl` timers): `requestTimeoutMs` bounds a
- * whole request, `idleTimeout` bounds inter-request keep-alive waits. On expiry
- * the streams close, which unblocks the turn's read or write and ends the
+ * Deadlines are scheduled on one shared daemon timer (the same pattern as
+ * `H2ConnectionControl` timers): `requestTimeoutMs` bounds a whole request,
+ * `idleTimeout` bounds inter-request keep-alive waits. Both schedule a task on
+ * a single [[java.util.concurrent.ScheduledThreadPoolExecutor]] and cancel it
+ * when the turn ends, so a healthy request costs O(1) heap for its scheduled
+ * task instead of a dedicated virtual thread pinned to a sleep. On expiry the
+ * streams close, which unblocks the turn's read or write and ends the
  * connection; there is no concurrent error write, so a racing response can
  * never interleave with it. No monitor `synchronized` blocks and no sleep
  * polling sit on the read/write hot paths.
@@ -600,27 +607,47 @@ object H1Transport {
     }
 
   /**
-   * One-shot virtual-thread deadline: sleeps once, fires once, dies on cancel.
-   * Never a poll loop; healthy turns pay one interrupt. Non-positive disables.
+   * One-shot deadline on the shared timer. The task fires once at `timeoutMs`;
+   * cancelling it removes the task from the delay queue
+   * (`removeOnCancelPolicy`), so a completed turn leaves nothing behind.
+   * Non-positive disables.
    */
   private[h1] def armDeadline(timeoutMs: Long, onExpire: () => Unit): () => Unit =
     if (timeoutMs <= 0L) () => ()
     else {
-      val live   = new AtomicBoolean(true)
-      val thread = Thread
-        .ofVirtual()
-        .name("zio-http-h1-deadline")
-        .start(new Runnable {
-          def run(): Unit =
-            try {
-              Thread.sleep(timeoutMs)
-              if (live.compareAndSet(true, false)) onExpire()
-            } catch {
-              case _: InterruptedException => ()
-            }
-        })
-      () => if (live.compareAndSet(true, false)) thread.interrupt()
+      val future = scheduler.schedule(
+        new Runnable {
+          def run(): Unit = onExpire()
+        },
+        timeoutMs,
+        TimeUnit.MILLISECONDS,
+      )
+      () => {
+        future.cancel(false)
+        ()
+      }
     }
+
+  /**
+   * Shared deadline timer: one daemon platform thread services every request
+   * and idle deadline, so arming costs a queued task instead of a virtual
+   * thread parked in `Thread.sleep` until the turn ends. Cancelled tasks are
+   * removed from the delay queue immediately.
+   */
+  private val scheduler: ScheduledThreadPoolExecutor = {
+    val factory: ThreadFactory = new ThreadFactory {
+      private val counter                = new AtomicInteger(0)
+      def newThread(r: Runnable): Thread = {
+        val thread = new Thread(r, "zio-http-h1-timer-" + counter.incrementAndGet())
+        thread.setDaemon(true)
+        thread
+      }
+    }
+    val executor               = new ScheduledThreadPoolExecutor(1, factory)
+    executor.setRemoveOnCancelPolicy(true)
+    executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+    executor
+  }
 
   /**
    * Strips engine-owned framing headers so the wire framing is derived exactly
