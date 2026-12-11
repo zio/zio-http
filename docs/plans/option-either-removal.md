@@ -444,6 +444,50 @@ outside this wave's scope.
 `clientJava` compile and 83 tests unaffected, `benchmarks` compiles.
 
 
+## Wave 3 as built
+
+The ordered-decision contract did not survive contact with the decoder: a survey
+of all seven `bodySink.onEvent` sites showed the decoder consumes **at most one**
+decision per event and only reads `Fail` (absorbing), `HeadAccepted` and
+`Trailers`. `Deliver`, `End`, `Continue` and `Continue100` were never read
+(`100-continue` is applied from `bodySink.out` by `H1Transport`). So the SPI now
+returns one decision; the information the list carried is preserved by folding
+the trailing `End` into the payload case.
+
+* `H1BodyDecision` cases: `Continue`, `HeadAccepted(framing, expectContinue)`,
+  `Deliver(bytes, last)`, `Trailers(trailers, last)`, `End`, `Fail(error)`.
+  `Continue100` is deleted (`HeadAccepted.expectContinue` already carried it).
+* `H1BodySink.onEvent: H1BodyDecision` (single value); `Assembling.validateTrailers`
+  and `validateExpect` return `H1Error | Null` (the expect verdict lands in an
+  `expectContinue` field, reset per head).
+* `H1Decoder`: `firstFailure` is deleted. The head/trailer sites match
+  `Fail`/`HeadAccepted`/`Trailers` directly, the data/chunk sites match `Fail`
+  only. The trailers site materialises `H1Headers.Empty` without an `Option`.
+* `H1MachineSink.toDecisions` → `toDecision`, with precedence
+  **Fail → HeadAccepted → Trailers → Deliver → End → Continue**, computed by one
+  allocation-free `while` scan of `transition.out` (the `ListBuffer` + `result()`
+  are gone). This reproduces exactly what the old `firstFailure` +
+  `collectFirst` pair saw, including the "Respond without a failure yields no
+  decision" corner (`Continue` → the decoder's existing
+  `InvalidMessage("body sink did not resolve the request framing")`).
+* Both spec files were rewritten to the single-decision shape (26 assertions in
+  `H1BodySinkEventsSpec`, 9 in `H1MachineSinkAdapterSpec`); no scenario was
+  dropped. Two assertions that used `Continue100`/`End` decisions now assert on
+  `sink.out`, which is the production channel `H1Transport` actually reads.
+
+### Measurements
+
+| bench | before (wave 1) | after (wave 3) | delta |
+|---|---:|---:|---:|
+| `H1HeaderPipelineBenchmark`, 8 headers | 1544 | **1456** | −5.7% |
+| `H1HeaderPipelineBenchmark`, 32 headers | 3048 | **2984** | −2.1% |
+| `H1ReadBenchmark`, 1 read | 4296 | **4208** | −2.0% |
+| `H1ReadBenchmark`, 16 reads | 4952 | **4888** | −1.3% |
+
+That is −64…−88 B per request, i.e. the 2–4 wrapper objects the plan predicted
+(~120 B) minus the `HeadAccepted`/`Deliver` instances that remain. `h1Codec`
+stays at 248 tests and `serverLoom` at 692 (4 pre-existing ignored).
+
 ## Status
 
 - [x] Inventory + classification
@@ -452,6 +496,6 @@ outside this wave's scope.
 - [x] Wave 1 implementation + tests + benchmarks
 - [x] Wave 1 commit + bookmark `api-unions-v4-wave1` pushed to `fork`
 - [x] Wave 2 (H2 codec frame path)
-- [ ] Wave 3 (body-sink decision protocol)
+- [x] Wave 3 (body-sink decision protocol)
 - [ ] Wave 4 (H2 engine stream tables)
 - [ ] Wave 5 (client-java pool / body input)
