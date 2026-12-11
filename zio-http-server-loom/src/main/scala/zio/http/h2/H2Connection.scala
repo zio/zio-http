@@ -14,6 +14,7 @@ import zio.blocks.mux.{Mux, MuxError, MuxStream}
 
 import zio.http.Http2Config
 import zio.http.h2.hpack.{HeaderField, HpackCodec}
+import zio.http.stream.Out
 
 final class H2Connection(
   input: InputStream,
@@ -53,6 +54,12 @@ final class H2Connection(
   )
   private val closed                                = new AtomicBoolean(false)
   private val activeStreams                         = new ConcurrentHashMap[Int, MuxStream[Int, H2Frame, H2Frame]]()
+  // Per-stream derived lifecycle (RFC 9113 5.1 phases), one entry per entry in
+  // `activeStreams`: registered when the stream opens and removed wherever the
+  // stream is forgotten. The machine never decides wire output here - the
+  // connection keeps every protocol authority - it supplies the stream's
+  // derived phase (initial-vs-trailer HEADERS, peer END_STREAM, local end).
+  private val streamLifecycles                      = new ConcurrentHashMap[Int, H2StreamLifecycle]()
   private val activeHandlers                        = ConcurrentHashMap.newKeySet[Thread]()
   private val decodedRequestHeaders                 = new ConcurrentHashMap[Int, List[HeaderField]]()
   private val writeLock                             = new Object
@@ -297,7 +304,13 @@ final class H2Connection(
   private def deliverRequestHeaders(headers: Headers, onStream: MuxStream[Int, H2Frame, H2Frame] => Unit): Unit = {
     // Always decode (advances the shared decoder's table in wire order), but store only the
     // first HEADERS on a stream: a later HEADERS is trailers and must not overwrite the request.
-    val isInitialRequestHeaders = isNewClientStream(headers.streamId)
+    // The stream's lifecycle decides which one this is: once its machine has seen the head the
+    // stream is no longer idle, so every later HEADERS is trailers (RFC 9113 8.1). A block that
+    // arrives before the stream is registered (the one that is about to open it) is initial by
+    // the same rule the mux applied before the machine existed.
+    val lifecycle               = streamLifecycles.get(headers.streamId)
+    val isInitialRequestHeaders =
+      if (lifecycle == null) isNewClientStream(headers.streamId) else lifecycle.isIdle
     hpackCodec.decode(headers.headerBlock) match {
       case Right(fields) =>
         if (isInitialRequestHeaders) {
@@ -332,6 +345,10 @@ final class H2Connection(
       case _: Priority                                        => ()
       case wu: WindowUpdate if isKnownStream(wu.streamId)     => applyIncomingWindowUpdate(wu)
       case rst: RstStream if isKnownStream(rst.streamId)      =>
+        // Peer abort: the machine closes that stream quietly (no echo RST is
+        // owed), then the mux entry and the bookkeeping go with it.
+        val lifecycle = streamLifecycles.remove(rst.streamId)
+        if (lifecycle != null) lifecycle.onAbort()
         mux.get(rst.streamId).foreach(_.close())
         activeStreams.remove(rst.streamId)
       // DATA for a stream that can no longer accept it: the peer reset it, we
@@ -381,18 +398,44 @@ final class H2Connection(
       case _                                                       => existingStream(frame.streamId)
     }
 
-    frame match {
-      case data: Data if data.endStream          =>
-        offerInbound(stream, frame)
-        stream.signalRemoteClose()
-        if (stream.isClosed) activeStreams.remove(frame.streamId)
-      case headers: Headers if headers.endStream =>
-        offerInbound(stream, frame)
-        stream.signalRemoteClose()
-        if (stream.isClosed) activeStreams.remove(frame.streamId)
-      case _                                     =>
-        offerInbound(stream, frame)
+    // The machine is the stream's single inbound feeder, and it is fed before
+    // the frame reaches the mux queue: the connection's reader thread is the
+    // only inbound caller, so the derived phase can never observe a frame the
+    // handler has not dequeued yet, and the handler can never dequeue a frame
+    // the phase does not account for. The transition's `Out.EndStream` is what
+    // ends the peer's half - not the raw frame flag re-inspected here.
+    val endedByPeer = feedInbound(frame)
+    offerInbound(stream, frame)
+    if (endedByPeer) {
+      // Offer first, then close the remote half: `offerInbound` rejects a frame
+      // once the mux stream is half-closed(remote), so the END_STREAM frame
+      // itself must still be delivered before the half-close is signalled.
+      stream.signalRemoteClose()
+      if (stream.isClosed) {
+        activeStreams.remove(frame.streamId)
+        streamLifecycles.remove(frame.streamId)
+      }
     }
+  }
+
+  /**
+   * Feeds one inbound frame to the stream's lifecycle and reports whether the
+   * peer's half is now ended (`Out.EndStream` in the transition), which is the
+   * connection's only cue to `signalRemoteClose`.
+   *
+   * A stream whose lifecycle is missing falls back to the frame's own
+   * END_STREAM flag: the machine is derived bookkeeping, never a new reason for
+   * a legal frame to be dropped.
+   */
+  private def feedInbound(frame: H2Frame): Boolean = {
+    val lifecycle = streamLifecycles.get(frame.streamId)
+    if (lifecycle != null) lifecycle.onInbound(frame)
+    else
+      frame match {
+        case data: Data       => data.endStream
+        case headers: Headers => headers.endStream
+        case _                => false
+      }
   }
 
   /**
@@ -486,6 +529,7 @@ final class H2Connection(
       case _: NoSuchElementException => ()
     }
     activeStreams.remove(streamId)
+    streamLifecycles.remove(streamId)
     decodedRequestHeaders.remove(streamId)
   }
 
@@ -572,6 +616,7 @@ final class H2Connection(
     pendingHeaders = null
     resetPendingStreamId = streamId
     activeStreams.remove(streamId)
+    streamLifecycles.remove(streamId)
     if (streamId > highestStreamId) highestStreamId = streamId
     true
   }
@@ -661,6 +706,7 @@ final class H2Connection(
         highestStreamId = streamId
         flowController.registerStream(streamId)
         activeStreams.put(streamId, stream)
+        streamLifecycles.put(streamId, H2StreamLifecycle.open(streamId))
 
         // Registered before start so the GOAWAY drain never observes a fully
         // idle connection while a handler is still spawning: an entry present
@@ -677,6 +723,7 @@ final class H2Connection(
               if (!completed) {
                 if (!stream.isClosed) stream.close()
                 activeStreams.remove(streamId)
+                streamLifecycles.remove(streamId)
               }
               activeHandlers.remove(Thread.currentThread())
             }
@@ -703,7 +750,10 @@ final class H2Connection(
       case _: RstStream                          => stream.close()
       case _                                     => ()
     }
-    if (stream.isClosed) activeStreams.remove(stream.id)
+    if (stream.isClosed) {
+      activeStreams.remove(stream.id)
+      streamLifecycles.remove(stream.id)
+    }
   }
 
   private def readConnectionPreface(): Unit = {
