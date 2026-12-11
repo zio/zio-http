@@ -192,6 +192,43 @@ object MultipartSpec extends ZIOHttpSpec {
           )
         }
       },
+      test("content type expectation matches a multipart request with a boundary") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .header(HeaderCodec.contentType(MediaType.multipart.`form-data`))
+            .in[String]("title")
+            .in[String]("author")
+            .out[String]
+            .implementPurely { case (title, author) => s"$title/$author" }
+
+        val form = Form(
+          FormField.simpleField("title", "The Title"),
+          FormField.simpleField("author", "John Doe"),
+        )
+
+        for {
+          boundary <- Boundary.randomUUID
+          result   <- endpoint.toRoutes
+            .runZIO(
+              Request
+                .post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary))
+                .addHeader(Header.ContentType(MediaType.multipart.`form-data`, Some(boundary))),
+            )
+            .exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          body == "\"The Title/John Doe\"",
+        )
+      },
       test("multipart input/output roundtrip check") {
         check(Gen.chunkOfBounded(2, 8)(formField)) { rawFields =>
           // Ensure all effective field names (used by both the endpoint codec and the
