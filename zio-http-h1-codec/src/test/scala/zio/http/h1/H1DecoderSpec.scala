@@ -300,6 +300,41 @@ object H1DecoderSpec extends ZIOSpecDefault {
 
           assertTrue(failed.isEmpty && emitted.length == 1 && emitted.head.target == "/one")
         },
+        test("decodes a slice feed identically as one 8 KB read and as 1-byte reads") {
+          val bytes = "POST /slice HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\nhello world"
+            .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)
+
+          val singleRead = {
+            val decoder = new H1Decoder()
+            val buffer  = new Array[Byte](8192)
+            System.arraycopy(bytes, 0, buffer, 0, bytes.length)
+            decoder.feed(buffer, 0, bytes.length)
+          }
+
+          val oneByteReads = {
+            val decoder = new H1Decoder()
+            val buffer  = new Array[Byte](1)
+            var emitted = List.empty[H1Request]
+            var failed  = Option.empty[H1Error]
+            var index   = 0
+            while (index < bytes.length && failed.isEmpty) {
+              buffer(0) = bytes(index)
+              decoder.feed(buffer, 0, 1) match {
+                case Right(msgs) => emitted = emitted ++ msgs
+                case Left(error) => failed = Some(error)
+              }
+              index += 1
+            }
+            failed.toLeft(emitted)
+          }
+
+          assertTrue(
+            singleRead == oneByteReads &&
+              singleRead.exists(_.length == 1) &&
+              singleRead.exists(_.head.target == "/slice") &&
+              singleRead.exists(_.head.body == wire("hello world")),
+          )
+        },
       ),
       suite("Expect: 100-continue hook")(
         test("fires the hook once for a fixed-length body") {

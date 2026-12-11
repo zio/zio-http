@@ -175,18 +175,22 @@ final class H1Transport[Ctx](
     // `Connector.maxRequestBodySize` but fits retention may receive the
     // interim 100 and then a terminal 413 — a legal interim response followed
     // by the final status and close.
-    val decoder = new H1Decoder(
+    val decoder    = new H1Decoder(
       limits,
       _ => {
         output.write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
         output.flush()
       },
     )
-    var alive   = true
+    // One adaptive read buffer per connection, reused across keep-alive
+    // requests: small for the common case, grown while a message needs more
+    // bytes, then released once the connection is caught up.
+    val readBuffer = new H1Transport.ReadBuffer()
+    var alive      = true
     while (alive) {
       val cancelRequest = newRequestGuard(input, output)
       try {
-        readOneRequest(decoder, input) match {
+        readOneRequest(decoder, input, readBuffer) match {
           case H1Transport.InboundClosed             => alive = false
           case H1Transport.InboundMalformed(error)   =>
             writeError(output, H1Transport.statusFor(error), H1Transport.reasonFor(error))
@@ -234,24 +238,37 @@ final class H1Transport[Ctx](
     )
   }
 
-  private def readOneRequest(decoder: H1Decoder, input: InputStream): H1Transport.Inbound = {
-    val buf                          = new Array[Byte](8192)
+  /**
+   * Reads until one request is decoded, feeding socket bytes straight into the
+   * decoder's slice entry point. The read array belongs to the connection: it
+   * is reused across requests, doubles while a read fills it and the message is
+   * still incomplete (up to [[H1Transport.ReadBuffer.MaxSize]]), and is
+   * released back toward its initial size after the turn.
+   */
+  private def readOneRequest(
+    decoder: H1Decoder,
+    input: InputStream,
+    readBuffer: H1Transport.ReadBuffer,
+  ): H1Transport.Inbound = {
     var outcome: H1Transport.Inbound = null
     while (outcome == null) {
-      val n =
+      val buf = readBuffer.current
+      val n   =
         try input.read(buf, 0, buf.length)
         catch {
           case NonFatal(_) => -2
         }
       if (n < 0) outcome = H1Transport.InboundClosed
       else if (n > 0) {
-        decoder.feed(Chunk.fromArray(java.util.Arrays.copyOf(buf, n))) match {
+        val filled = n == buf.length
+        decoder.feed(buf, 0, n) match {
           case Left(error)     => outcome = H1Transport.InboundMalformed(error)
-          case Right(Nil)      => ()
+          case Right(Nil)      => if (filled) readBuffer.grow()
           case Right(requests) => outcome = H1Transport.InboundRequests(requests)
         }
       }
     }
+    readBuffer.release(decoder.bufferedBytes)
     outcome
   }
 
@@ -570,6 +587,51 @@ object H1Transport {
   private[h1] final case class InboundMalformed(error: H1Error) extends Inbound
 
   private[h1] final case class InboundRequests(requests: List[H1Request]) extends Inbound
+
+  /**
+   * Per-connection socket read buffer. Starts small, doubles while a partial
+   * message keeps filling it, and is capped at [[ReadBuffer.MaxSize]].
+   *
+   * After a turn a grown array is released back toward `InitialSize`, but never
+   * below the bytes the decoder still holds for the next message: a pipelined
+   * partial request keeps the room it already needs instead of forcing the next
+   * turn to grow again immediately. `current` is the array to pass to
+   * `InputStream.read` and to [[H1Decoder.feed]]'s slice overload.
+   */
+  private[h1] final class ReadBuffer(
+    val initialSize: Int = ReadBuffer.InitialSize,
+    val maxSize: Int = ReadBuffer.MaxSize,
+  ) {
+    require(initialSize > 0 && initialSize <= maxSize, s"invalid read buffer sizes: $initialSize..$maxSize")
+
+    private var bytes: Array[Byte] = new Array[Byte](initialSize)
+
+    def current: Array[Byte] = bytes
+
+    def length: Int = bytes.length
+
+    /**
+     * Doubles the buffer after a read filled it while the message is
+     * incomplete.
+     */
+    def grow(): Unit =
+      if (bytes.length < maxSize) bytes = new Array[Byte](math.min(bytes.length * 2, maxSize))
+
+    /**
+     * Releases a grown buffer after a request, keeping at least `pendingBytes`
+     * of room.
+     */
+    def release(pendingBytes: Int): Unit =
+      if (bytes.length > initialSize) {
+        val floor = math.max(initialSize, math.min(bytes.length, pendingBytes))
+        if (floor < bytes.length) bytes = new Array[Byte](floor)
+      }
+  }
+
+  private[h1] object ReadBuffer {
+    val InitialSize: Int = 1024
+    val MaxSize: Int     = 65536
+  }
 
   /**
    * Per-turn deadline state: `expired` trips when the guard fires, `cancel`
