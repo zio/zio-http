@@ -280,6 +280,60 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
           }
         }
       },
+      test("a handler that ignores the body answers first and cancels the upload with NO_ERROR") {
+        val routes = Routes(
+          Route(
+            RoutePattern(Method.POST, "/ignore"),
+            handler { (_: Request) => responseAsResult(Response.text("ignored")) },
+          ).streamBody,
+          Route(RoutePattern(Method.GET, "/ok"), Handler.succeed(Response.text("ok"))),
+        )
+        withServer(routes) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              client.sendHeaders("POST", "/ignore", streamId = 1, endStream = false, declared = None)
+              client.sendData(1, bytes(64)(_ => 0x51.toByte), endStream = false)
+              val response = client.await(1)
+              client.pumpFor(200)
+              val reset    = client.resetsFor(1)
+              val sibling  = client.get(3, "/ok")
+              assertTrue(
+                response == Outcome.Response(200, "ignored"),
+                reset.contains(H2Error.Code.NO_ERROR),
+                sibling == Outcome.Response(200, "ok"),
+              )
+            } finally client.close()
+          }
+        }
+      },
+      test("a typed discard answers first and cancels the upload with NO_ERROR") {
+        val routes = Routes(
+          Route(
+            RoutePattern(Method.POST, "/refuse"),
+            handler((req: TypedRequest[HasBody]) => req.discard(Response.text(Status.BadRequest, "refused"))),
+          ).streamBody,
+          Route(RoutePattern(Method.GET, "/ok"), Handler.succeed(Response.text("ok"))),
+        )
+        withServer(routes) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              client.sendHeaders("POST", "/refuse", streamId = 1, endStream = false, declared = None)
+              client.sendData(1, bytes(32)(_ => 0x52.toByte), endStream = false)
+              val response = client.await(1)
+              client.pumpFor(200)
+              val reset    = client.resetsFor(1)
+              val sibling  = client.get(3, "/ok")
+              assertTrue(
+                response == Outcome.Response(400, "refused"),
+                reset.contains(H2Error.Code.NO_ERROR),
+                sibling == Outcome.Response(200, "ok"),
+              )
+            } finally client.close()
+          }
+        }
+      },
       test("a typed HasBody handler reads the live body through the engine source") {
         val typedHandler: TypedRequest[HasBody] => BodyResult =
           req => {

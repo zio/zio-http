@@ -164,12 +164,14 @@ unchanged; a stream handler never receives an over-cap byte.
   `CANCEL`. The per-pull deadline check in `awaitFrame` is reused.
 - Request timer (`requestTimeoutMs`) is unchanged: it covers handler + body and
   resets with `CANCEL`.
-- Drain on dispose: after the handler returns (or throws), an unfinished cursor
-  is drained with retention dropped before the response/turn completes. That
-  preserves today's keep-alive/framing invariant for handlers that ignore or
-  partially read the body. A future response-first + `RST(NO_ERROR)` policy is a
-  behavioural optimisation, not required for correctness; it is listed as
-  follow-up.
+- Response-first dispose (implemented for HTTP/2): when the handler returns
+  before the peer's `END_STREAM`, the complete response is written first and the
+  remaining upload is then cancelled with `RST_STREAM(NO_ERROR)` (RFC 9113
+  section 8.1). Nothing is drained, so a refused body costs no receive memory
+  and no bandwidth. The body timer is cancelled before the response frames so
+  its `CANCEL` cannot race them, and the connection stays usable for siblings.
+  HTTP/1.1 keeps drain-before-response because it has no per-message reset; an
+  H1 handler that ignores the body still leaves the connection framed.
 - `RST` codes are byte-identical: cap `FLOW_CONTROL_ERROR`, length
   `PROTOCOL_ERROR`, body timeout/timer `CANCEL`, queue shed
   `ENHANCE_YOUR_CALM` (last resort only).

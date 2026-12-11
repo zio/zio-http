@@ -197,14 +197,14 @@ final class H2Transport[Ctx](
           )
         } else null
 
-      val body       =
+      val body            =
         if (requestFrame.endStream) {
           checkEmptyBodyLength(stream, connection, decoded.declaredLength)
           Body.empty
         } else if (cursor != null) Body.fromStream(cursor.toStream)
         else
           Body.fromChunk(readRequestBody(stream, connection, flowController, decoded.declaredLength, deadline))
-      val request    = requestFrom(decoded, body)
+      val request         = requestFrom(decoded, body)
       // The buffered body is complete here; a streamed body completes when its
       // cursor reaches END_STREAM (or the drain below gives up), which is what
       // cancels the time-to-complete timer and its RST.
@@ -214,9 +214,9 @@ final class H2Transport[Ctx](
       }
       // A typed handler consumes the live source; a legacy handler consumes
       // `request.body` (the same cursor, wrapped as a stream).
-      val bodySource =
+      val bodySource      =
         if (cursor != null) BodySource.fromPull(() => cursor.next()) else null
-      val response   =
+      val response        =
         try {
           if (decision == null) instrumentRequest(request)
           else if (!connector.requestTelemetry) dispatch.dispatch(request, decision, bodySource)
@@ -224,12 +224,38 @@ final class H2Transport[Ctx](
             dispatch.instrumentResponse(request, protocolName, () => activeConnectionCount.get())(
               dispatch.dispatch(request, decision, bodySource),
             )
-        } finally {
-          // A handler that ignored or partially read the body still leaves the
-          // connection framed exactly like the buffered path.
-          if (cursor != null) cursor.drainQuietly()
+        } catch {
+          case failure: zio.http.body.BodyReadException =>
+            // A body failure is terminal for this stream and already accounted
+            // for by the cursor (a limit reset) or by the handler adapter (a
+            // 413/400 response): never drain, never echo a second answer.
+            if (bodyDone != null) bodyDone.set(true)
+            if (bodyTimer != null) bodyTimer.cancel(true)
+            throw failure
         }
+      // Response-first disposition (RFC 9113 section 8.1): when the handler
+      // returned before the peer's END_STREAM, answer with the complete response
+      // and then cancel the rest of the upload with RST_STREAM(NO_ERROR).
+      // Draining a body the handler refused only wastes bandwidth and keeps
+      // receive memory alive for a stream nobody will read.
+      val cancelRemaining = cursor != null && !cursor.isEnded
+      if (cancelRemaining) {
+        // The response no longer depends on the body: stop the time-to-complete
+        // timer before its RST can race the response frames.
+        if (bodyDone != null) bodyDone.set(true)
+        if (bodyTimer != null) bodyTimer.cancel(true)
+      } else if (cursor != null) {
+        // The handler consumed the body; finish any terminal bookkeeping (a
+        // no-op once ended) so the connection stays framed for siblings.
+        cursor.drainQuietly()
+      }
       sendResponse(stream, request.method, response, flowController, hpackCodec, connection)
+      if (cancelRemaining && !stream.isClosed) {
+        // After a complete response, NO_ERROR tells the peer to stop sending
+        // without treating it as a failure. The stream's flow-control state is
+        // released in the outer `finally`.
+        resetStream(stream, connection, H2Error.Code.NO_ERROR)
+      }
     } catch {
       case ResponseAborted =>
         () // Response HEADERS already on the wire and RST_STREAM already sent
