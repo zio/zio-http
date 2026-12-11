@@ -356,37 +356,30 @@ final class H1Decoder(
         // The head event hands framing resolution to the sink: it decides the
         // framing (and rejects ambiguous framing / an illegal Expect) with the
         // same rules the pure machine applies.
-        val head      = bodySink.onEvent(H1BodyEvent.Head(method, currentHeaders))
-        val headError = firstFailure(head)
-        if (headError.isDefined) H1Decoder.Step.Fail(headError.get)
-        else {
-          val accepted = head.collectFirst { case H1BodyDecision.HeadAccepted(value, expectContinue) =>
-            (value, expectContinue)
-          }
-          accepted match {
-            case None                             =>
-              H1Decoder.Step.Fail(H1Error.InvalidMessage("body sink did not resolve the request framing"))
-            case Some((resolved, expectContinue)) =>
-              framing = resolved
-              val policy = onHead(H1Head(method, target, currentHeaders, resolved, expectContinue))
-              discardBody = policy == BodyPolicy.Discard
-              resolved match {
-                case H1BodyFraming.Empty         =>
-                  emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
-                  Continue
-                case H1BodyFraming.Fixed(length) =>
-                  bodyLength = length
-                  bodyStart = lineStart
-                  reqState = H1Decoder.BodyFixed
-                  trace.record(H1Trace.State.BodyFixed, H1Trace.Event.Body, lineStart)
-                  Continue
-                case H1BodyFraming.Chunked       =>
-                  bodyBuffer.clear()
-                  reqState = H1Decoder.ChunkSize
-                  trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Body, lineStart)
-                  Continue
-              }
-          }
+        bodySink.onEvent(H1BodyEvent.Head(method, currentHeaders)) match {
+          case H1BodyDecision.Fail(error)                            => H1Decoder.Step.Fail(error)
+          case H1BodyDecision.HeadAccepted(resolved, expectContinue) =>
+            framing = resolved
+            val policy = onHead(H1Head(method, target, currentHeaders, resolved, expectContinue))
+            discardBody = policy == BodyPolicy.Discard
+            resolved match {
+              case H1BodyFraming.Empty         =>
+                emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
+                Continue
+              case H1BodyFraming.Fixed(length) =>
+                bodyLength = length
+                bodyStart = lineStart
+                reqState = H1Decoder.BodyFixed
+                trace.record(H1Trace.State.BodyFixed, H1Trace.Event.Body, lineStart)
+                Continue
+              case H1BodyFraming.Chunked       =>
+                bodyBuffer.clear()
+                reqState = H1Decoder.ChunkSize
+                trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Body, lineStart)
+                Continue
+            }
+          case _                                                     =>
+            H1Decoder.Step.Fail(H1Error.InvalidMessage("body sink did not resolve the request framing"))
         }
     }
 
@@ -394,11 +387,10 @@ final class H1Decoder(
     val available = (end - bodyStart).toLong
     if (available < bodyLength) Blocked
     else {
-      val length    = bodyLength.toInt
-      val decisions = bodySink.onEvent(H1BodyEvent.Data(length))
-      firstFailure(decisions) match {
-        case Some(error) => H1Decoder.Step.Fail(error)
-        case None        =>
+      val length = bodyLength.toInt
+      bodySink.onEvent(H1BodyEvent.Data(length)) match {
+        case H1BodyDecision.Fail(error) => H1Decoder.Step.Fail(error)
+        case _                          =>
           val body = if (discardBody) emptyChunk else copyChunk(bodyStart, length)
           scannedBytesCount += length.toLong
           emitRequest(messages, bodyStart + length, body, H1Headers.Empty)
@@ -428,9 +420,9 @@ final class H1Decoder(
           if (size < 0L) H1Decoder.Step.Fail(H1Error.InvalidMessage("invalid chunk size: '" + raw + "'"))
           // The sink owns the chunk caps (per-chunk and cumulative).
           else
-            firstFailure(bodySink.onEvent(H1BodyEvent.ChunkSize(size))) match {
-              case Some(error) => H1Decoder.Step.Fail(error)
-              case None        =>
+            bodySink.onEvent(H1BodyEvent.ChunkSize(size)) match {
+              case H1BodyDecision.Fail(error) => H1Decoder.Step.Fail(error)
+              case _                          =>
                 if (size == 0L) {
                   lineStart = next
                   scanFrom = next
@@ -460,27 +452,26 @@ final class H1Decoder(
       else {
         // Data then ChunkEnd, exactly at the existing scan points; the sink
         // decides whether the chunk was legal.
-        val data    = bodySink.onEvent(H1BodyEvent.Data(chunkRemaining.toInt))
-        val dataErr = firstFailure(data)
-        if (dataErr.isDefined) H1Decoder.Step.Fail(dataErr.get)
-        else {
-          val chunkEndErr = firstFailure(bodySink.onEvent(H1BodyEvent.ChunkEnd))
-          if (chunkEndErr.isDefined) H1Decoder.Step.Fail(chunkEndErr.get)
-          else {
-            if (!discardBody) {
-              var i = dataStart
-              while (i < dataEnd) {
-                bodyBuffer += buffer(i)
-                i += 1
-              }
+        bodySink.onEvent(H1BodyEvent.Data(chunkRemaining.toInt)) match {
+          case H1BodyDecision.Fail(error) => H1Decoder.Step.Fail(error)
+          case _                          =>
+            bodySink.onEvent(H1BodyEvent.ChunkEnd) match {
+              case H1BodyDecision.Fail(error) => H1Decoder.Step.Fail(error)
+              case _                          =>
+                if (!discardBody) {
+                  var i = dataStart
+                  while (i < dataEnd) {
+                    bodyBuffer += buffer(i)
+                    i += 1
+                  }
+                }
+                scannedBytesCount += chunkRemaining + 2L
+                lineStart = dataEnd + 2
+                scanFrom = dataEnd + 2
+                reqState = H1Decoder.ChunkSize
+                trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Chunk, dataEnd + 2)
+                Continue
             }
-            scannedBytesCount += chunkRemaining + 2L
-            lineStart = dataEnd + 2
-            scanFrom = dataEnd + 2
-            reqState = H1Decoder.ChunkSize
-            trace.record(H1Trace.State.ChunkSize, H1Trace.Event.Chunk, dataEnd + 2)
-            Continue
-          }
         }
       }
     }
@@ -497,17 +488,21 @@ final class H1Decoder(
         if (contentStart == contentEnd) {
           // The whole section is handed to the sink, which owns trailer
           // validation (announcement, bounds, framing headers).
-          val parsed    = trailerFields.toList
-          val decisions = bodySink.onEvent(H1BodyEvent.EndWithTrailers(parsed, trailerSectionBytes))
-          firstFailure(decisions) match {
-            case Some(error) => H1Decoder.Step.Fail(error)
-            case None        =>
-              val trailers = decisions.collectFirst { case H1BodyDecision.Trailers(fields) => fields }
+          val parsed = trailerFields.toList
+          bodySink.onEvent(H1BodyEvent.EndWithTrailers(parsed, trailerSectionBytes)) match {
+            case H1BodyDecision.Fail(error) => H1Decoder.Step.Fail(error)
+            case decision                   =>
+              // A trailer answer carries the whole section; any other decision
+              // means the message has no trailer fields.
+              val trailers = decision match {
+                case H1BodyDecision.Trailers(fields, _) => fields
+                case _                                  => null
+              }
               emitRequest(
                 messages,
                 next,
                 if (discardBody) emptyChunk else Chunk.fromArray(bodyBuffer.toArray),
-                trailers.map(H1Headers(_)).getOrElse(H1Headers.Empty),
+                if (trailers == null) H1Headers.Empty else H1Headers(trailers),
               )
               Continue
           }
@@ -1051,13 +1046,6 @@ final class H1Decoder(
           if (valid) Right(Some(acc)) else Left(())
         }
     }
-
-  /**
-   * First fatal decision of one sink response, if any. The decoder poisons with
-   * it; a sink must never report a failure and a success for the same event.
-   */
-  private def firstFailure(decisions: List[H1BodyDecision]): Option[H1Error] =
-    decisions.collectFirst { case H1BodyDecision.Fail(error) => error }
 
   /**
    * Lowercased field names announced by the Trailer header; empty when the

@@ -34,7 +34,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
     private val delegate                = H1BodySink.assembling(limits)
     val events: ListBuffer[H1BodyEvent] = ListBuffer.empty
 
-    def onEvent(event: H1BodyEvent): List[H1BodyDecision] = {
+    def onEvent(event: H1BodyEvent): H1BodyDecision = {
       events += event
       delegate.onEvent(event)
     }
@@ -178,11 +178,10 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
           zero.onEvent(H1BodyEvent.Head("POST", headers("Host" -> "x", "Content-Length" -> "0")))
 
           assertTrue(
-            short.onEvent(H1BodyEvent.End) == List(
+            short.onEvent(H1BodyEvent.End) ==
               H1BodyDecision.Fail(H1Error.InvalidMessage("body shorter than the declared Content-Length")),
-            ),
-            exact.onEvent(H1BodyEvent.Data(5)) == List(H1BodyDecision.Deliver(5), H1BodyDecision.End),
-            zero.onEvent(H1BodyEvent.End) == List(H1BodyDecision.End),
+            exact.onEvent(H1BodyEvent.Data(5)) == H1BodyDecision.Deliver(5, last = true),
+            zero.onEvent(H1BodyEvent.End) == H1BodyDecision.End,
           )
         },
         test("chunked bodies need a terminal chunk before they end") {
@@ -194,10 +193,10 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
 
           assertTrue(
             missing.onEvent(H1BodyEvent.End) ==
-              List(H1BodyDecision.Fail(H1Error.InvalidMessage("chunked body ended without a terminal chunk"))),
-            terminated.onEvent(H1BodyEvent.End) == List(H1BodyDecision.End),
-            terminated.onEvent(H1BodyEvent.ChunkEnd) == List(H1BodyDecision.Continue),
-            terminated.onEvent(H1BodyEvent.Abort(H1Error.InvalidMessage("gone"))) == Nil,
+              H1BodyDecision.Fail(H1Error.InvalidMessage("chunked body ended without a terminal chunk")),
+            terminated.onEvent(H1BodyEvent.End) == H1BodyDecision.End,
+            terminated.onEvent(H1BodyEvent.ChunkEnd) == H1BodyDecision.Continue,
+            terminated.onEvent(H1BodyEvent.Abort(H1Error.InvalidMessage("gone"))) == H1BodyDecision.Continue,
           )
         },
         test("illegal body events are refused instead of throwing") {
@@ -208,16 +207,16 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
 
           assertTrue(
             fixed.onEvent(H1BodyEvent.Data(-1)) ==
-              List(H1BodyDecision.Fail(H1Error.InvalidMessage("negative body length"))),
+              H1BodyDecision.Fail(H1Error.InvalidMessage("negative body length")),
             fixed.onEvent(H1BodyEvent.Data(6)) ==
-              List(H1BodyDecision.Fail(H1Error.InvalidMessage("body exceeds the declared Content-Length"))),
+              H1BodyDecision.Fail(H1Error.InvalidMessage("body exceeds the declared Content-Length")),
             fixed.onEvent(H1BodyEvent.ChunkSize(1L)) ==
-              List(H1BodyDecision.Fail(H1Error.InvalidMessage("unexpected chunk-size line"))),
+              H1BodyDecision.Fail(H1Error.InvalidMessage("unexpected chunk-size line")),
             chunked.onEvent(H1BodyEvent.ChunkSize(-1L)) ==
-              List(H1BodyDecision.Fail(H1Error.InvalidMessage("negative chunk size"))),
-            chunked.onEvent(H1BodyEvent.ChunkSize(0L)) == List(H1BodyDecision.Continue),
+              H1BodyDecision.Fail(H1Error.InvalidMessage("negative chunk size")),
+            chunked.onEvent(H1BodyEvent.ChunkSize(0L)) == H1BodyDecision.Continue,
             chunked.onEvent(H1BodyEvent.ChunkSize(1L)) ==
-              List(H1BodyDecision.Fail(H1Error.InvalidMessage("chunk-size line after the terminal chunk"))),
+              H1BodyDecision.Fail(H1Error.InvalidMessage("chunk-size line after the terminal chunk")),
           )
         },
         test("chunked data past the retention bound is refused at the data event") {
@@ -228,7 +227,7 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
 
           assertTrue(
             sink.onEvent(H1BodyEvent.Data(9)) ==
-              List(H1BodyDecision.Fail(H1Error.BodyTooLarge("chunked body exceeds the retention bound"))),
+              H1BodyDecision.Fail(H1Error.BodyTooLarge("chunked body exceeds the retention bound")),
           )
         },
         test("trailer rules are enforced on the whole section") {
@@ -245,14 +244,14 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
 
           assertTrue(
             notChunked.onEvent(H1BodyEvent.EndWithTrailers(Nil, 0)) ==
-              List(H1BodyDecision.Fail(H1Error.AmbiguousFraming("trailers require a chunked terminal chunk"))),
-            unannounced.onEvent(H1BodyEvent.EndWithTrailers(Nil, 0)) == List(H1BodyDecision.End),
+              H1BodyDecision.Fail(H1Error.AmbiguousFraming("trailers require a chunked terminal chunk")),
+            unannounced.onEvent(H1BodyEvent.EndWithTrailers(Nil, 0)) == H1BodyDecision.End,
             unannounced.onEvent(H1BodyEvent.EndWithTrailers(List(H1Header("X-Other", "1")), 10)) ==
-              List(H1BodyDecision.Fail(H1Error.AmbiguousFraming("unannounced trailer field: 'X-Other'"))),
+              H1BodyDecision.Fail(H1Error.AmbiguousFraming("unannounced trailer field: 'X-Other'")),
             unannounced.onEvent(H1BodyEvent.EndWithTrailers(List(H1Header("Content-Length", "1")), 18)) ==
-              List(H1BodyDecision.Fail(H1Error.AmbiguousFraming("framing header inside trailers: 'Content-Length'"))),
+              H1BodyDecision.Fail(H1Error.AmbiguousFraming("framing header inside trailers: 'Content-Length'")),
             announced.onEvent(H1BodyEvent.EndWithTrailers(List(H1Header("X-Sum", "1")), 10)) ==
-              List(H1BodyDecision.Trailers(List(H1Header("X-Sum", "1"))), H1BodyDecision.End),
+              H1BodyDecision.Trailers(List(H1Header("X-Sum", "1")), last = true),
           )
         },
         test("trailer section, count, name and value bounds are enforced") {
@@ -279,36 +278,36 @@ object H1BodySinkEventsSpec extends ZIOSpecDefault {
 
           assertTrue(
             section.onEvent(H1BodyEvent.EndWithTrailers(Nil, 9)) ==
-              List(H1BodyDecision.Fail(H1Error.TrailerSectionTooLarge("trailer section exceeds the bound"))),
+              H1BodyDecision.Fail(H1Error.TrailerSectionTooLarge("trailer section exceeds the bound")),
             count.onEvent(H1BodyEvent.EndWithTrailers(List(H1Header("A", "1"), H1Header("B", "2")), 12)) ==
-              List(H1BodyDecision.Fail(H1Error.TooManyTrailers("too many trailer fields"))),
+              H1BodyDecision.Fail(H1Error.TooManyTrailers("too many trailer fields")),
             name.onEvent(H1BodyEvent.EndWithTrailers(List(H1Header("AAA", "1")), 9)) ==
-              List(H1BodyDecision.Fail(H1Error.HeaderNameTooLong("trailer name exceeds the bound: 'AAA'"))),
+              H1BodyDecision.Fail(H1Error.HeaderNameTooLong("trailer name exceeds the bound: 'AAA'")),
             value.onEvent(H1BodyEvent.EndWithTrailers(List(H1Header("A", "123")), 10)) ==
-              List(H1BodyDecision.Fail(H1Error.HeaderValueTooLong("trailer value exceeds the bound"))),
+              H1BodyDecision.Fail(H1Error.HeaderValueTooLong("trailer value exceeds the bound")),
           )
         },
         test("a head with ambiguous framing or an illegal Expect is refused") {
           val framing = H1BodySink.assembling(H1Limits.Default)
           val expect  = H1BodySink.assembling(H1Limits.Default)
 
+          val ambiguous = framing.onEvent(
+            H1BodyEvent.Head(
+              "POST",
+              headers("Host" -> "x", "Content-Length" -> "1", "Transfer-Encoding" -> "chunked"),
+            ),
+          ) match {
+            case H1BodyDecision.Fail(_: H1Error.AmbiguousFraming) => true
+            case _                                                => false
+          }
+
           assertTrue(
-            framing
-              .onEvent(
-                H1BodyEvent.Head(
-                  "POST",
-                  headers("Host" -> "x", "Content-Length" -> "1", "Transfer-Encoding" -> "chunked"),
-                ),
-              )
-              .exists {
-                case H1BodyDecision.Fail(_: H1Error.AmbiguousFraming) => true
-                case _                                                => false
-              },
+            ambiguous,
             expect.onEvent(H1BodyEvent.Head("POST", headers("Host" -> "x", "Expect" -> "nope"))) ==
-              List(H1BodyDecision.Fail(H1Error.UnsupportedExpectation("unsupported Expect value: 'nope'"))),
+              H1BodyDecision.Fail(H1Error.UnsupportedExpectation("unsupported Expect value: 'nope'")),
             expect.onEvent(
               H1BodyEvent.Head("POST", headers("Host" -> "x", "Expect" -> "100-continue", "Content-Length" -> "5")),
-            ) == List(H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = true)),
+            ) == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = true),
           )
         },
       ),
