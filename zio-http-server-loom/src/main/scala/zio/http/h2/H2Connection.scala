@@ -44,8 +44,8 @@ final class H2Connection(
   import H2Connection._
   import H2Frame._
 
-  private val mux                                   = Mux[Int, H2Frame, H2Frame](maxConcurrentStreams)
-  private val effectiveLocalSettings: List[Setting] = localSettings.getOrElse(
+  private val mux                                        = Mux[Int, H2Frame, H2Frame](maxConcurrentStreams)
+  private val effectiveLocalSettings: List[Setting]      = localSettings.getOrElse(
     H2Connection.settingsFor(
       maxConcurrentStreams,
       H2Settings.DefaultInitialWindowSize.toInt,
@@ -53,22 +53,22 @@ final class H2Connection(
       None,
     ),
   )
-  private val closed                                = new AtomicBoolean(false)
-  private val activeStreams                         = new ConcurrentHashMap[Int, MuxStream[Int, H2Frame, H2Frame]]()
+  private val closed                                     = new AtomicBoolean(false)
+  private val activeStreams                              = new H2IntTable[MuxStream[Int, H2Frame, H2Frame]]()
   // Per-stream derived lifecycle (RFC 9113 5.1 phases), one entry per entry in
   // `activeStreams`: registered when the stream opens and removed wherever the
   // stream is forgotten. The machine never decides wire output here - the
   // connection keeps every protocol authority - it supplies the stream's
   // derived phase (initial-vs-trailer HEADERS, peer END_STREAM, local end).
-  private val streamLifecycles                      = new ConcurrentHashMap[Int, H2StreamLifecycle]()
-  private val activeHandlers                        = ConcurrentHashMap.newKeySet[Thread]()
-  private val decodedRequestHeaders                 = new ConcurrentHashMap[Int, List[HeaderField]]()
-  private val writeLock                             = new Object
-  private var readBuffer: Chunk[Byte]               = Chunk.empty
-  private val maxReadBufferSize                     = H2Settings.DefaultMaxFrameSize.toInt + 9
-  private var readScratch: Array[Byte]              = new Array[Byte](readBufferSize)
-  private var peerSettings: List[Setting]           = Nil
-  private var pendingHeaders: PendingHeaders        = null
+  private val streamLifecycles                           = new ConcurrentHashMap[Int, H2StreamLifecycle]()
+  private val activeHandlers                             = ConcurrentHashMap.newKeySet[Thread]()
+  private val decodedRequestHeaders                      = new ConcurrentHashMap[Int, List[HeaderField]]()
+  private val writeLock                                  = new Object
+  private var readBuffer: Chunk[Byte]                    = Chunk.empty
+  private val maxReadBufferSize                          = H2Settings.DefaultMaxFrameSize.toInt + 9
+  private var readScratch: Array[Byte]                   = new Array[Byte](readBufferSize)
+  private var peerSettings: List[Setting]                = Nil
+  private var pendingHeaders: PendingHeaders             = null
   @volatile private var pendingTimer: ScheduledFuture[?] = null
   // Stream whose partial header block was discarded by the flood cap or the
   // header-timeout expiry (RST CANCEL already sent): trailing in-flight
@@ -100,6 +100,40 @@ final class H2Connection(
 
   def getWriteLock: Object = writeLock
 
+  /*
+   * Guards `activeStreams` only. The table is a plain open-addressed array (no
+   * locks, no volatile slots), but its contents are genuinely shared:
+   *   - the reader thread opens streams and forgets them on RST/WINDOW_UPDATE
+   *     overflow/GOAWAY bookkeeping,
+   *   - every per-stream handler virtual thread forgets its own stream when it
+   *     closes the stream or exits,
+   *   - the control timer virtual thread forgets a stream whose header-fragment
+   *     deadline expires, and the idle-timer thread polls emptiness for the
+   *     GOAWAY drain.
+   * So it is NOT single-threaded, and this monitor is the minimal
+   * synchronization: it is held for one array probe (no I/O, no callbacks, no
+   * HPACK, no waits) and is deliberately separate from `writeLock`, which is
+   * held across blocking socket writes - sharing it would let a slow client
+   * stall the reader thread behind a write. Lock order is one-way:
+   * `writeLock` may be held when this monitor is taken (`markLocalFrameWrite`),
+   * never the reverse.
+   */
+  private val streamsLock = new Object
+
+  private def registerActiveStream(streamId: Int, stream: MuxStream[Int, H2Frame, H2Frame]): Unit =
+    streamsLock.synchronized {
+      activeStreams.put(streamId, stream)
+      ()
+    }
+
+  private def forgetActiveStream(streamId: Int): Unit =
+    streamsLock.synchronized {
+      activeStreams.remove(streamId)
+      ()
+    }
+
+  private def hasActiveStreams: Boolean = streamsLock.synchronized(activeStreams.isEmpty)
+
   def connectionControl: H2ConnectionControl = control
 
   def currentHighestStreamId: Int = highestStreamId
@@ -127,10 +161,10 @@ final class H2Connection(
    * The response HEADERS frame is the only frame type whose bytes depend on the
    * shared per-connection HPACK encoder state (RFC 7541 section 2.3.2 requires
    * the receiver to process header blocks in the exact order the sender's
-   * encoder mutated its dynamic table). The writer thread drains
-   * `activeStreams` in `ConcurrentHashMap` iteration order, which is unrelated
-   * to enqueue order, so routing HEADERS through the queue lets the wire-write
-   * order diverge from the encode order and corrupts the peer's dynamic table.
+   * encoder mutated its dynamic table). Draining streams in per-stream table
+   * order is unrelated to enqueue order, so routing HEADERS through the queue
+   * lets the wire-write order diverge from the encode order and corrupts the
+   * peer's dynamic table.
    *
    * `buildFrame` is evaluated inside `writeLock`, so the HPACK encode and the
    * wire write happen atomically on the same thread under the same lock: the
@@ -381,7 +415,7 @@ final class H2Connection(
         val lifecycle = streamLifecycles.remove(rst.streamId)
         if (lifecycle != null) lifecycle.onAbort()
         mux.get(rst.streamId).foreach(_.close())
-        activeStreams.remove(rst.streamId)
+        forgetActiveStream(rst.streamId)
       // DATA for a stream that can no longer accept it: the peer reset it, we
       // reset it, or the exchange completed and the fast handler removed the
       // mux entry before the reader thread observed the next frame. RFC 9113
@@ -474,7 +508,7 @@ final class H2Connection(
       // itself must still be delivered before the half-close is signalled.
       stream.signalRemoteClose()
       if (stream.isClosed) {
-        activeStreams.remove(frame.streamId)
+        forgetActiveStream(frame.streamId)
         streamLifecycles.remove(frame.streamId)
       }
     }
@@ -619,7 +653,7 @@ final class H2Connection(
     catch {
       case _: NoSuchElementException => ()
     }
-    activeStreams.remove(streamId)
+    forgetActiveStream(streamId)
     streamLifecycles.remove(streamId)
     decodedRequestHeaders.remove(streamId)
   }
@@ -706,7 +740,7 @@ final class H2Connection(
     if (pending == null && (!freshOk || resetPendingStreamId == streamId)) return false
     pendingHeaders = null
     resetPendingStreamId = streamId
-    activeStreams.remove(streamId)
+    forgetActiveStream(streamId)
     streamLifecycles.remove(streamId)
     if (streamId > highestStreamId) highestStreamId = streamId
     true
@@ -763,7 +797,7 @@ final class H2Connection(
     val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(drainTimeoutMs.max(0L))
     var remaining     = deadlineNanos - System.nanoTime()
     var interrupted   = false
-    while (remaining > 0L && (!activeStreams.isEmpty || !activeHandlers.isEmpty)) {
+    while (remaining > 0L && (!hasActiveStreams || !activeHandlers.isEmpty)) {
       try {
         TimeUnit.NANOSECONDS.sleep(math.min(remaining, 1000000L))
       } catch {
@@ -796,7 +830,7 @@ final class H2Connection(
         val stream = toStream(opened)
         highestStreamId = streamId
         flowController.registerStream(streamId)
-        activeStreams.put(streamId, stream)
+        registerActiveStream(streamId, stream)
         streamLifecycles.put(streamId, H2StreamLifecycle.open(streamId))
 
         // Registered before start so the GOAWAY drain never observes a fully
@@ -813,7 +847,7 @@ final class H2Connection(
             } finally {
               if (!completed) {
                 if (!stream.isClosed) stream.close()
-                activeStreams.remove(streamId)
+                forgetActiveStream(streamId)
                 streamLifecycles.remove(streamId)
               }
               activeHandlers.remove(Thread.currentThread())
@@ -859,7 +893,7 @@ final class H2Connection(
       case _                                     => ()
     }
     if (stream.isClosed) {
-      activeStreams.remove(stream.id)
+      forgetActiveStream(stream.id)
       streamLifecycles.remove(stream.id)
     }
   }
