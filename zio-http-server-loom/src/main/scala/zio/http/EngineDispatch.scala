@@ -8,6 +8,7 @@ import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider, SpanKind, metric, trace}
 
+import zio.http.body.{BodyReadException, BodySource}
 import zio.http.h1.BodyPolicy
 import zio.http.h2.PeerInfo
 
@@ -58,10 +59,24 @@ private[http] final class EngineDispatch[Ctx](
     routeTree.get(head.method, head.url.path).toOption match {
       case Some(route) =>
         route.pattern.decode(head.method, head.url.path) match {
-          case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
+          case Right(vars) => HeadDecision.Serve(route, vars, bodyPolicyFor(route))
           case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
         }
       case None        => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+    }
+
+  /**
+   * True when at least one route opted into [[Route.BodyMode.Stream]]. Engines
+   * use it to skip the head decision entirely (and keep their exact existing
+   * read path) for the common buffer-only server.
+   */
+  def hasStreamingBodyRoutes: Boolean =
+    routes.routes.exists(_.bodyMode == Route.BodyMode.Stream)
+
+  private def bodyPolicyFor(route: Route[Ctx]): BodyPolicy =
+    route.bodyMode match {
+      case Route.BodyMode.Stream => BodyPolicy.Stream
+      case _                     => BodyPolicy.Buffer
     }
 
   /**
@@ -77,10 +92,24 @@ private[http] final class EngineDispatch[Ctx](
    * engine may have applied proxy resolution to it after routing).
    */
   def dispatch(request: Request, decision: HeadDecision[Ctx]): Response =
+    dispatch(request, decision, null)
+
+  /**
+   * Runs a pre-matched decision with an engine-supplied live body source. A
+   * typed handler (`TypedRequest[HasBody]`) consumes the source instead of the
+   * materialised `request.body`; every other handler shape is unaffected and
+   * still sees `request.body`. `bodySource` is `null` when the engine has no
+   * live body (buffered routes, bodyless requests).
+   *
+   * Source precedence is deliberate: a typed handler on a streamed route gets
+   * the live cursor; a typed handler on a buffered route gets the materialised
+   * body through [[zio.http.Handler.TypedBody]]'s fallback.
+   */
+  def dispatch(request: Request, decision: HeadDecision[Ctx], bodySource: BodySource | Null): Response =
     decision match {
       case HeadDecision.Serve(route, vars, _)  =>
         val scope = Scope.global.open()
-        try toResponse(invokeHandler(route, request, vars, scope.scope), request)
+        try toResponse(invokeHandler(route, request, vars, scope.scope, bodySource), request)
         finally scope.close().orThrow()
       case HeadDecision.Reject(response, _, _) =>
         response
@@ -193,9 +222,31 @@ private[http] final class EngineDispatch[Ctx](
   }
 
   private def invokeHandler(route: Route[Ctx], request: Request, vars: Any, scope: Scope): Any =
-    try route.handler.handle(request, context, vars, scope)
+    invokeHandler(route, request, vars, scope, null)
+
+  private def invokeHandler(
+    route: Route[Ctx],
+    request: Request,
+    vars: Any,
+    scope: Scope,
+    bodySource: BodySource | Null,
+  ): Any =
+    try
+      route.handler match {
+        case typed: Handler.TypedBody =>
+          val source =
+            if (bodySource != null) bodySource
+            else BodySource.fromBody(request.body)
+          typed.f(request, context, vars, scope, source)
+        case handler                  =>
+          handler.handle(request, context, vars, scope)
+      }
     catch {
-      case throwable: Throwable =>
+      // A live body's read failure is an engine-level outcome (413/400, or a
+      // dead connection), not a handler defect: the engine maps it itself. It
+      // must not be swallowed into a 500 response.
+      case bodyFailure: BodyReadException => throw bodyFailure
+      case throwable: Throwable           =>
         try defectHandler.handleDefect(request, throwable)
         catch {
           case _: Throwable => Response.internalServerError
