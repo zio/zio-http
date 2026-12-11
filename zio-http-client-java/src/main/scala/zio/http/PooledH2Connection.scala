@@ -104,7 +104,7 @@ private[http] final class PooledH2Connection private (
     authority: String,
     target: String,
     headerTimeoutMs: Int,
-    streamTimeoutMs: Option[Long],
+    streamTimeoutMs: Long,
     cancelled: AtomicBoolean,
   ): H2Exchange = {
     if (dead || isClosed) throw new StaleConnectionException("Pooled H2 connection is dead or closed")
@@ -147,12 +147,12 @@ private[http] final class PooledH2Connection private (
           headers,
           contentType,
           endStream = true,
-          None,
+          null,
           () => cancelStream(streamId, cancelled, rstSent),
         )
       } else {
-        streamTimeoutMs.foreach { ms =>
-          socket.setSoTimeout(math.min(math.max(ms, 1L), Int.MaxValue.toLong).toInt)
+        if (streamTimeoutMs > 0L) {
+          socket.setSoTimeout(math.min(math.max(streamTimeoutMs, 1L), Int.MaxValue.toLong).toInt)
         }
         val bodyInput = new H2BodyInput(streamId, cancelled, this)
         new H2Exchange(
@@ -161,7 +161,7 @@ private[http] final class PooledH2Connection private (
           headers,
           contentType,
           endStream = false,
-          Some(bodyInput),
+          bodyInput,
           () => cancelStream(streamId, cancelled, rstSent),
         )
       }
@@ -498,7 +498,7 @@ private[http] final class PooledH2Connection private (
 
 /**
  * Response HEADERS for one exchange plus the hooks to stream/cancel the body.
- * `bodyInput` is None when `endStream` was set on the response HEADERS.
+ * `bodyInput` is null when `endStream` was set on the response HEADERS.
  */
 private[http] final class H2Exchange(
   val streamId: Int,
@@ -506,7 +506,7 @@ private[http] final class H2Exchange(
   val headers: zio.http.Headers,
   val contentType: ContentType,
   val endStream: Boolean,
-  val bodyInput: Option[H2BodyInput],
+  val bodyInput: H2BodyInput | Null,
   val cancel: () => Unit,
 )
 
