@@ -202,11 +202,36 @@ unchanged; a stream handler never receives an over-cap byte.
   body; drain on dispose; all Buffer/Discard code paths untouched.
 - Tests and allocation evidence (see the evidence doc).
 
+## H1 streaming (same route switch)
+
+`Route#streamBody` now selects `BodyPolicy.Stream` on HTTP/1.1 too. The decoder
+gains a pull seam instead of a second read path:
+
+- `H1Decoder` stops at a `Stream` head and exposes `pullBody(): BodyPull` plus
+  `feedStreamingBody(bytes)`. The existing request state machine, the
+  `H1BodySink`/`H1MachineSink` events, the framing checks, the retention bound
+  and the connector cap are the *same* ones the buffered path uses; only the
+  output changes (one de-framed chunk instead of an accumulated body).
+- `H1RequestBody` is the cursor: it pulls the decoder, reads the socket on
+  `NeedMore`, and turns limit/malformed/EOF failures into `BodyReadFailure`
+  values that `EngineDispatch.invokeHandler` rethrows (so the transport maps
+  them to 413/400/close instead of a defect-handler 500).
+- The handler runs on the connection's virtual thread, so a pull is a blocking
+  socket read, not a fiber or a queue. There is no look-ahead: the peer is
+  stopped by TCP backpressure, and receive memory is one read buffer plus one
+  chunk.
+- After the handler returns, an unread remainder is drained so keep-alive
+  framing matches the buffered path. A body failure discovered by that drain is
+  answered with the status the buffered path would have used (413/400), and a
+  vanished peer just closes.
+- `Expect: 100-continue` is answered before dispatch (the head decision already
+  knows a body is pending), and pipelined requests after a streamed body are
+  decoded from the leftover buffer before another socket read.
+
 ## Follow-ups (not this stack)
 
 - Typed request/cursor API (`TypedRequest[HasBody]`, `Cursor`, `Drained`) from
   `docs/plans/body-api-design.md`; route `handler(typedHandler)` adapter.
-- H1 streaming through the same route mode and `H1MachineSink` demand.
 - Response-first early rejection + `RST(NO_ERROR)` instead of drain-on-dispose.
 - Request trailers surfaced to the handler (needs a `Request` model change).
 - A public way to express per-route limits without `Route` metadata growth.
