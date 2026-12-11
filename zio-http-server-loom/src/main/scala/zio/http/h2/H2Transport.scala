@@ -11,6 +11,7 @@ import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerPr
 
 import zio.http.h2.H2Frame.{Data, Headers, WindowUpdate}
 import zio.http.h2.hpack.{HeaderField, HpackCodec}
+import zio.http.h1.BodyPolicy
 import zio.http.{
   BindAddress,
   Body,
@@ -20,10 +21,12 @@ import zio.http.{
   Connector,
   DefectHandler,
   EngineDispatch,
+  HeadDecision,
   Header,
   Method,
   Protocol,
   Request,
+  RequestHead,
   Response,
   Routes,
   Scheme,
@@ -162,19 +165,65 @@ final class H2Transport[Ctx](
       else null
     try {
       val requestFrame = awaitHeaders(stream, connection)
-      val request      =
-        decodeRequest(
-          requestFrame,
-          stream,
-          connection,
-          flowController,
-          bodyDeadlineNanos(streamStartNanos),
-          peer,
-          peerTrusted,
-        )
-      if (bodyDone != null) bodyDone.set(true)
-      if (bodyTimer != null) bodyTimer.cancel(true)
-      val response     = instrumentRequest(request)
+      val decoded      = decodeRequestHead(stream, connection, peer, peerTrusted)
+      // Routing from the head is only worth an extra lookup when at least one
+      // route can stream. Without one, the request path below is byte-for-byte
+      // today's: decode the whole body, then dispatch.
+      val decision     =
+        if (dispatch.hasStreamingBodyRoutes) dispatch.decideHead(decoded.head) else null
+      val streaming    =
+        decision != null && !requestFrame.endStream && H2Transport.isStreamingPolicy(decision)
+      val deadline     = bodyDeadlineNanos(streamStartNanos)
+
+      val cursor =
+        if (streaming) {
+          // A declared body over the cap is rejected before the handler runs,
+          // exactly like the buffered path (drain, then RST, no handler).
+          validateDeclaredLength(stream, connection, flowController, decoded.declaredLength, deadline)
+          flowController.markStreaming(stream.id)
+          flowController.claimStreamingConnectionCredit(stream.id)
+          emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = false)
+          new H2RequestBody(
+            streamId = stream.id,
+            declaredLength = decoded.declaredLength,
+            maxBytes = connector.maxRequestBodySize,
+            flowController = flowController,
+            pullFrame = () => awaitFrame(stream, connection, deadline),
+            reset = code => resetStream(stream, connection, code),
+            emitCredit = allowStreamCredit =>
+              emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit),
+            onBodyEnd = () => if (bodyDone != null) bodyDone.set(true),
+          )
+        } else null
+
+      val body     =
+        if (requestFrame.endStream) {
+          checkEmptyBodyLength(stream, connection, decoded.declaredLength)
+          Body.empty
+        } else if (cursor != null) Body.fromStream(cursor.toStream)
+        else
+          Body.fromChunk(readRequestBody(stream, connection, flowController, decoded.declaredLength, deadline))
+      val request  = requestFrom(decoded, body)
+      // The buffered body is complete here; a streamed body completes when its
+      // cursor reaches END_STREAM (or the drain below gives up), which is what
+      // cancels the time-to-complete timer and its RST.
+      if (cursor == null) {
+        if (bodyDone != null) bodyDone.set(true)
+        if (bodyTimer != null) bodyTimer.cancel(true)
+      }
+      val response =
+        try {
+          if (decision == null) instrumentRequest(request)
+          else if (!connector.requestTelemetry) dispatch.dispatch(request, decision)
+          else
+            dispatch.instrumentResponse(request, protocolName, () => activeConnectionCount.get())(
+              dispatch.dispatch(request, decision),
+            )
+        } finally {
+          // A handler that ignored or partially read the body still leaves the
+          // connection framed exactly like the buffered path.
+          if (cursor != null) cursor.drainQuietly()
+        }
       sendResponse(stream, request.method, response, flowController, hpackCodec, connection)
     } catch {
       case ResponseAborted =>
@@ -221,43 +270,49 @@ final class H2Transport[Ctx](
       case other            => throw new IllegalStateException("Expected HTTP/2 HEADERS frame but received: " + other)
     }
 
-  private def decodeRequest(
-    initialHeaders: Headers,
+  /**
+   * Decodes the request head that routing needs, before any body byte is read:
+   * pseudo-headers, request headers, declared `content-length`, the proxy view,
+   * and the routing URL. The proxy rewrite is applied only when the `Request`
+   * is materialised, so routing always sees the wire path exactly like H1.
+   */
+  private def decodeRequestHead(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
-    flowController: FlowController,
-    bodyDeadlineNanos: Long,
     peer: PeerInfo,
     peerTrusted: Boolean,
-  ): Request = {
+  ): H2Transport.DecodedHead = {
     // Decoded on the reader thread in wire order (see H2Connection.takeDecodedRequestHeaders);
     // decoding here would desync the shared decoder across concurrent streams (RFC 7541 2.3.2).
     val decodedHeaders = connection.takeDecodedRequestHeaders(stream.id)
     val pseudoHeaders  = collectPseudoHeaders(decodedHeaders)
     val httpHeaders    = buildRequestHeaders(decodedHeaders, pseudoHeaders.authority)
     val declaredLength = declaredContentLength(httpHeaders)
-    val body           =
-      if (initialHeaders.endStream) {
-        checkEmptyBodyLength(stream, connection, declaredLength)
-        Body.empty
-      } else Body.fromChunk(readRequestBody(stream, connection, flowController, declaredLength, bodyDeadlineNanos))
     val proxy          = dispatch.resolveProxy(httpHeaders, peer, peerTrusted)
-
-    Request(
-      method = parseMethod(pseudoHeaders.method),
-      url = dispatch.applyProxyUrl(
-        parseUrl(
+    H2Transport.DecodedHead(
+      RequestHead(
+        method = parseMethod(pseudoHeaders.method),
+        url = parseUrl(
           pseudoHeaders.path,
           pseudoHeaders.scheme,
           pseudoHeaders.authority,
         ),
-        proxy,
+        headers = httpHeaders,
+        version = Version.`HTTP/2.0`,
       ),
-      headers = proxy.headers,
-      body = body,
-      version = Version.`HTTP/2.0`,
+      declaredLength,
+      proxy,
     )
   }
+
+  private def requestFrom(decoded: H2Transport.DecodedHead, body: Body): Request =
+    Request(
+      method = decoded.head.method,
+      url = dispatch.applyProxyUrl(decoded.head.url, decoded.proxy),
+      headers = decoded.proxy.headers,
+      body = body,
+      version = decoded.head.version,
+    )
 
   /**
    * Writes the response for one stream.
@@ -546,6 +601,34 @@ final class H2Transport[Ctx](
   }
 
   /**
+   * Enforces the declared `content-length` before any body byte is retained,
+   * for both the buffered and the streamed path. A declared body over the cap
+   * is drained (retaining nothing) and reset with `FLOW_CONTROL_ERROR`; a
+   * malformed/conflicting (`-1`) length resets with `PROTOCOL_ERROR`.
+   */
+  private def validateDeclaredLength(
+    stream: MuxStream[Int, H2Frame, H2Frame],
+    connection: H2Connection,
+    flowController: FlowController,
+    declaredLength: Option[Long],
+    deadlineNanos: Long,
+  ): Unit = {
+    val maxBytes = connector.maxRequestBodySize
+    declaredLength.foreach { declared =>
+      if (declared > maxBytes) {
+        // Declared over the cap: drain the wire (retaining nothing) so the
+        // reset below cannot race trailing DATA delivery, then reset.
+        discardRequestBody(stream, connection, flowController, deadlineNanos)
+        resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
+        throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
+      } else if (declared < 0L) {
+        resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
+        throw H2Transport.RequestBodyLengthMismatch(stream.id, declared, 0L)
+      }
+    }
+  }
+
+  /**
    * Reads the request body DATA stream incrementally against the
    * `Connector.maxRequestBodySize` cap: each DATA payload is accounted BEFORE
    * it is buffered, so the byte that crosses the cap is never retained and an
@@ -566,19 +649,8 @@ final class H2Transport[Ctx](
     declaredLength: Option[Long],
     deadlineNanos: Long,
   ): Chunk[Byte] = {
+    validateDeclaredLength(stream, connection, flowController, declaredLength, deadlineNanos)
     val maxBytes = connector.maxRequestBodySize
-    declaredLength.foreach { declared =>
-      if (declared > maxBytes) {
-        // Declared over the cap: drain the wire (retaining nothing) so the
-        // reset below cannot race trailing DATA delivery, then reset.
-        discardRequestBody(stream, connection, flowController, deadlineNanos)
-        resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
-        throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
-      } else if (declared < 0L) {
-        resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-        throw H2Transport.RequestBodyLengthMismatch(stream.id, declared, 0L)
-      }
-    }
 
     val builder  = Chunk.newBuilder[Byte]
     var received = 0L
@@ -1039,6 +1111,24 @@ final class H2Transport[Ctx](
 }
 
 object H2Transport {
+
+  /**
+   * The routing view of a request head plus what body materialisation needs:
+   * the declared length and the proxy-resolved header/host view. Built before
+   * any body byte is read so a streaming route can decide without buffering.
+   */
+  private final case class DecodedHead(
+    head: RequestHead,
+    declaredLength: Option[Long],
+    proxy: EngineDispatch.ResolvedProxy,
+  )
+
+  /** True when a head decision routed to a route that opted into streaming. */
+  private[http] def isStreamingPolicy(decision: HeadDecision[?]): Boolean =
+    decision match {
+      case HeadDecision.Serve(_, _, policy)  => policy == BodyPolicy.Stream
+      case HeadDecision.Reject(_, policy, _) => policy == BodyPolicy.Stream
+    }
 
   /**
    * Thrown after resetting the stream when a request body crosses
