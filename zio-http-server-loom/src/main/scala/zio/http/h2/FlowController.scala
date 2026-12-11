@@ -54,14 +54,15 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   FlowController.requireValidInitialWindow(initialConnectionWindow, "connection")
   FlowController.requireValidInitialWindow(initialStreamWindow, "stream")
 
-  private val lock                   = new ReentrantLock(true)
-  private val connectionUpdated      = lock.newCondition()
-  private val connectionWindowValue  = new AtomicInteger(initialConnectionWindow)
-  private val streamStates           = new ConcurrentHashMap[Int, FlowController.StreamState]()
-  private val connectionReceiveValue = new AtomicInteger(FlowController.ConnectionReceiveWindow)
-  private val connectionCreditPool   = new AtomicLong(0L)
-  private val totalDequeued          = new AtomicLong(0L)
-  private val totalCredited          = new AtomicLong(0L)
+  private val lock                    = new ReentrantLock(true)
+  private val connectionUpdated       = lock.newCondition()
+  private val connectionWindowValue   = new AtomicInteger(initialConnectionWindow)
+  private val streamStates            = new ConcurrentHashMap[Int, FlowController.StreamState]()
+  private val connectionReceiveValue  = new AtomicInteger(FlowController.ConnectionReceiveWindow)
+  private val connectionCreditPool    = new AtomicLong(0L)
+  private val totalDequeued           = new AtomicLong(0L)
+  private val totalStreamCredited     = new AtomicLong(0L)
+  private val totalConnectionCredited = new AtomicLong(0L)
 
   def connectionWindow: Int = connectionWindowValue.get()
 
@@ -162,19 +163,26 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
    */
   def onCreditEmitted(streamId: Int, increment: Int): Unit = {
     if (increment <= 0) return
-    totalCredited.addAndGet(increment.toLong)
-    if (streamId == 0) FlowController.refund(connectionReceiveValue, increment, FlowController.ConnectionReceiveWindow)
-    else {
+    if (streamId == 0) {
+      totalConnectionCredited.addAndGet(increment.toLong)
+      FlowController.refund(connectionReceiveValue, increment, FlowController.ConnectionReceiveWindow)
+    } else {
+      totalStreamCredited.addAndGet(increment.toLong)
       val state = streamStates.get(streamId)
       if (state.ne(null)) FlowController.refund(state.receiveWindow, increment, initialStreamWindow)
     }
   }
 
   /**
-   * Test accessor: bytes credited to the peer so far (never more than
-   * dequeued).
+   * Test accessor: bytes credited to streams so far (never more than dequeued).
    */
-  private[http] def totalCreditedBytes: Long = totalCredited.get()
+  private[http] def totalStreamCreditedBytes: Long = totalStreamCredited.get()
+
+  /**
+   * Test accessor: bytes credited to the connection window so far (never more
+   * than dequeued).
+   */
+  private[http] def totalConnectionCreditedBytes: Long = totalConnectionCredited.get()
 
   /** Test accessor: bytes that left the mux queue so far. */
   private[http] def totalDequeuedBytes: Long = totalDequeued.get()
@@ -307,11 +315,13 @@ object FlowController {
 
   /**
    * Enforced connection receive window: 1 MiB. The RFC 9113 connection window
-   * starts at 65535 and can only be raised with a connection-level
-   * WINDOW_UPDATE, which the connection writes once its SETTINGS handshake
-   * completes. Deliberately a constant, not an `Http2Config` field: every
-   * compliant peer gets the same generous window, and the value is what the
-   * half-thresholds below are derived from.
+   * initially advertises 65535 and can only be raised with a connection-level
+   * WINDOW_UPDATE; the server deliberately does not send one at setup (that
+   * would add a frame to every connection and change the wire for existing
+   * flows), so 1 MiB is the *tolerance* ceiling: a peer that overruns the 65535
+   * it was told is still accepted up to this bound before the connection is
+   * failed with FLOW_CONTROL_ERROR. Deliberately a constant, not an
+   * `Http2Config` field.
    */
   val ConnectionReceiveWindow: Int = 1048576
 
@@ -321,8 +331,14 @@ object FlowController {
    */
   val StreamCreditThreshold: Long = 32768L
 
-  /** Half of [[ConnectionReceiveWindow]]. */
-  val ConnectionCreditThreshold: Long = 524288L
+  /**
+   * Half of the connection window the peer actually sees. The RFC 9113
+   * connection window starts at 65535 and is never pre-announced, so crediting
+   * at 524288 (half of [[ConnectionReceiveWindow]]) would deadlock: the peer
+   * would exhaust 65535 and never reach the threshold. 32768 is the half-window
+   * point of the peer's own view, so a compliant peer never stalls.
+   */
+  val ConnectionCreditThreshold: Long = 32768L
 
   /**
    * Wire size of a DATA frame for flow-control purposes: payload plus the pad

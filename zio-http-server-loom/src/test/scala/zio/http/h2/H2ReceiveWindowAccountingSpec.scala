@@ -133,26 +133,31 @@ object H2ReceiveWindowAccountingSpec extends ZIOSpecDefault {
           // Emitting the increment restores exactly the window the charged
           // bytes consumed: charged == credited, so the window is whole again.
           connection.connectionReceiveWindow == FlowController.ConnectionReceiveWindow,
-          connection.totalCreditedBytes <= connection.totalDequeuedBytes,
+          connection.totalConnectionCreditedBytes <= connection.totalDequeuedBytes,
         )
       },
       test("removeStream returns received-but-uncredited bytes to the connection pool") {
         val flow = new FlowController(initialConnectionWindow = 65535, initialStreamWindow = 65535)
         flow.registerStream(1)
 
-        flow.onDataDequeued(1, FlowController.StreamCreditThreshold.toInt)
-        val streamCredit = flow.takeStreamCredit(1)
-        flow.onDataDequeued(1, 7232)
-        val leftover     = flow.pendingStreamCreditBytes(1)
-        val owed         = flow.removeStream(1)
+        // One dequeued frame below the stream threshold: no stream-level credit
+        // is owed, and the stream is torn down before it can ever be.
+        flow.onDataDequeued(1, 10000)
+        val owed        = flow.removeStream(1)
+        val leftover    = flow.pendingStreamCreditBytes(1)
+        val pooledAfter = flow.pendingConnectionCreditBytes
+
+        // The true-up pooled those bytes: the next connection threshold check
+        // converts them into a connection-level increment instead of losing
+        // them with the dead stream's window.
+        flow.onOrphanDataReceived(FlowController.ConnectionCreditThreshold.toInt - 10000)
+        val connectionIncrement = flow.takeConnectionCredit()
 
         assertTrue(
-          streamCredit == 32768,
-          leftover == 7232L,
-          // 32768 (already-pooled stream credit) + 7232 (true-up) = every consumed byte.
-          flow.pendingConnectionCreditBytes == 40000L,
+          leftover == 0L,
+          pooledAfter == 10000L,
           owed == 0,
-          flow.pendingStreamCreditBytes(1) == 0L,
+          connectionIncrement == FlowController.ConnectionCreditThreshold.toInt,
         )
       },
       test("credited bytes never exceed consumed bytes") {
@@ -173,8 +178,12 @@ object H2ReceiveWindowAccountingSpec extends ZIOSpecDefault {
         flow.onCreditEmitted(0, connectionIncrement)
 
         assertTrue(
-          flow.totalCreditedBytes <= flow.totalDequeuedBytes,
-          flow.totalCreditedBytes == emitted,
+          // Credit is per level: a consumed byte is credited once at stream
+          // level and once at connection level, never more.
+          flow.totalStreamCreditedBytes <= flow.totalDequeuedBytes,
+          flow.totalConnectionCreditedBytes <= flow.totalDequeuedBytes,
+          flow.totalStreamCreditedBytes == emitted,
+          flow.totalConnectionCreditedBytes == connectionIncrement.toLong,
           flow.totalDequeuedBytes == 3L * FlowController.StreamCreditThreshold,
           restoredWindow == 65535,
         )

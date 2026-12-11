@@ -207,7 +207,7 @@ final class H2Transport[Ctx](
       if (bodyDone != null) bodyDone.set(true)
       if (bodyTimer != null) bodyTimer.cancel(true)
       requestTimer.cancel(true)
-      flowController.removeStream(stream.id)
+      releaseStream(flowController, connection, stream.id)
     }
   }
 
@@ -568,7 +568,7 @@ final class H2Transport[Ctx](
         case data: Data       =>
           // Credit at the dequeue point, not at handler consumption: the peer
           // must be able to keep the wire busy while the handler works.
-          flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
+          creditDequeuedData(flowController, connection, stream.id, data)
           val size = data.data.length.toLong
           // Account BEFORE buffering: the byte that crosses the cap is never retained.
           if (received + size > maxBytes) {
@@ -610,11 +610,62 @@ final class H2Transport[Ctx](
     while (!done) {
       awaitFrame(stream, connection, deadlineNanos) match {
         case data: Data       =>
-          flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
+          creditDequeuedData(flowController, connection, stream.id, data)
           done = data.endStream
         case headers: Headers => done = headers.endStream
         case _: WindowUpdate  => ()
         case other => throw new IllegalStateException("Unexpected HTTP/2 frame while discarding request body: " + other)
+      }
+    }
+  }
+
+  /**
+   * Credits one dequeued DATA frame back to the peer. The bytes were charged to
+   * the receive windows on arrival (see `H2Connection.chargeInboundData`); this
+   * is where the credit is handed out, at half-window thresholds, under the
+   * connection write lock.
+   *
+   * A stream's receive side ends with its END_STREAM: no per-stream
+   * WINDOW_UPDATE may follow it, so the terminal frame's bytes - and any
+   * sub-threshold remainder - are returned to the connection pool by
+   * `removeStream` instead. The connection-level credit is always emitted:
+   * those bytes really are free again, and stream 0 is never a closed stream.
+   */
+  private def creditDequeuedData(
+    flowController: FlowController,
+    connection: H2Connection,
+    streamId: Int,
+    data: Data,
+  ): Unit = {
+    flowController.onDataDequeued(streamId, FlowController.paddedLength(data))
+    if (!data.endStream) {
+      val streamIncrement = flowController.takeStreamCredit(streamId)
+      if (streamIncrement > 0 && connection.writeWindowUpdate(streamId, streamIncrement))
+        flowController.onCreditEmitted(streamId, streamIncrement)
+    }
+    val connectionIncrement = flowController.takeConnectionCredit()
+    if (connectionIncrement > 0 && connection.writeWindowUpdate(0, connectionIncrement))
+      flowController.onCreditEmitted(0, connectionIncrement)
+  }
+
+  /**
+   * Deregisters the stream from flow control and flushes the connection-level
+   * credit the teardown made due (the stream's received-but-uncredited bytes).
+   * Best effort: the connection may already be gone, and this runs in a
+   * `finally`, so a write failure must never mask the original outcome.
+   */
+  private def releaseStream(flowController: FlowController, connection: H2Connection, streamId: Int): Unit = {
+    val connectionIncrement =
+      try flowController.removeStream(streamId)
+      catch {
+        case NonFatal(_) => 0
+      }
+    if (connectionIncrement > 0) {
+      try {
+        if (connection.writeWindowUpdate(0, connectionIncrement))
+          flowController.onCreditEmitted(0, connectionIncrement)
+      } catch {
+        case NonFatal(_) => ()
       }
     }
   }
