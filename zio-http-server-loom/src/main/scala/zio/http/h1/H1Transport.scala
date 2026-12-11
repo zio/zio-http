@@ -209,6 +209,7 @@ final class H1Transport[Ctx](
             // failure, so the codec error decides. Reading the status from
             // `bodySink.out` instead would depend on the last non-abort event
             // and could leak a previous message's Respond through Abort.
+            logMalformed(decoder, error)
             applyTerminalOut(bodySink.failure, error, output)
             alive = false
           // A head-time rejection that closes never waits for the body: answer
@@ -411,6 +412,21 @@ final class H1Transport[Ctx](
       case HeadDecision.Reject(_, _, close) => close
       case _                                => false
     })
+
+  /**
+   * A fatal decode error poisoned the connection: the wire answer stays terse,
+   * while the log carries the opt-in `fsm_trace` ring (the last request-path
+   * transitions) for debugging without a stack trace. Empty when tracing is
+   * off; the class separators are never produced on the hot path.
+   */
+  private def logMalformed(decoder: H1Decoder, error: H1Error): Unit =
+    logger.error(
+      "H1 malformed request",
+      "protocol"      -> AttributeValue.StringValue("http/1.1"),
+      "error_type"    -> AttributeValue.StringValue(error.getClass.getSimpleName),
+      "error_message" -> AttributeValue.StringValue(error.message),
+      "fsm_trace"     -> AttributeValue.StringValue(H1Transport.traceAttribute(decoder.trace)),
+    )
 
   /**
    * Writes the one terminal error response for a malformed message: the
@@ -788,6 +804,21 @@ object H1Transport {
   private val emptyChunk: Chunk[Byte] = Chunk.fromArray(new Array[Byte](0))
 
   private val terminalChunk: Array[Byte] = "0\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
+
+  /** Hard character cap for the `fsm_trace` log attribute. */
+  private val MaxTraceChars: Int = 4096
+
+  /**
+   * Bounded `fsm_trace` attribute: the newest [[H1Trace.DefaultDumpLimit]]
+   * transitions, hard-capped in characters so a log record stays small even if
+   * a caller raises the entry limit.
+   */
+  private[h1] def traceAttribute(trace: H1Trace): String =
+    truncateTrace(trace.dump(H1Trace.DefaultDumpLimit))
+
+  private[h1] def truncateTrace(dump: String): String =
+    if (dump.length <= MaxTraceChars) dump
+    else dump.substring(0, MaxTraceChars) + "\n...(truncated)"
 
   private[h1] def reasonFor(status: Int): String =
     status match {
