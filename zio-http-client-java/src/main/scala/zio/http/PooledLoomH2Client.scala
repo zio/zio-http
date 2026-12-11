@@ -75,6 +75,12 @@ final class PooledLoomH2Client private (
 
   private val poolConfig = config.pool
 
+  /** Resolved once: `streamTimeoutMs` sentinel `-1L` means "not set". */
+  private val streamTimeoutMillis: Long = config.effectiveStreamTimeout match {
+    case Some(d) => math.max(1L, d.toMillis)
+    case None    => -1L
+  }
+
   private val lock   = new Object
   private var closed = false
   private val idle   = scala.collection.mutable.Map.empty[PoolKey, ListBuffer[PooledH2Connection]]
@@ -182,24 +188,23 @@ final class PooledLoomH2Client private (
         sweepIdleLocked()
         popLiveLocked(key)
       }
-      existing match {
-        case Some(conn) => new Checkout(key, conn, null)
-        case None       =>
-          if (isClosed) {
+      if (existing ne null) new Checkout(key, existing, null)
+      else {
+        if (isClosed) {
+          checkedOut.decrementAndGet()
+          permitsFor(key).release()
+          globalPermits.release()
+          throw new IllegalStateException("PooledLoomH2Client is closed")
+        }
+        try {
+          new Checkout(key, openConnection(key), null)
+        } catch {
+          case failure: Throwable =>
             checkedOut.decrementAndGet()
             permitsFor(key).release()
             globalPermits.release()
-            throw new IllegalStateException("PooledLoomH2Client is closed")
-          }
-          try {
-            new Checkout(key, openConnection(key), null)
-          } catch {
-            case failure: Throwable =>
-              checkedOut.decrementAndGet()
-              permitsFor(key).release()
-              globalPermits.release()
-              throw failure
-          }
+            throw failure
+        }
       }
     } finally {
       queued.decrementAndGet()
@@ -225,14 +230,14 @@ final class PooledLoomH2Client private (
    * Pops a live idle connection for `key`; closes dead ones. Caller holds
    * `lock`.
    */
-  private def popLiveLocked(key: PoolKey): Option[PooledH2Connection] = {
+  private def popLiveLocked(key: PoolKey): PooledH2Connection | Null = {
     idle.get(key) match {
-      case None        => None
+      case None        => null
       case Some(conns) =>
-        var result: Option[PooledH2Connection] = None
-        while (result.isEmpty && conns.nonEmpty) {
+        var result: PooledH2Connection = null
+        while ((result eq null) && conns.nonEmpty) {
           val candidate = conns.remove(conns.size - 1)
-          if (!candidate.isDead && !candidate.isClosed) result = Some(candidate)
+          if (!candidate.isDead && !candidate.isClosed) result = candidate
           else candidate.close()
         }
         if (conns.isEmpty) idle.remove(key)
@@ -484,7 +489,7 @@ final class PooledLoomH2Client private (
         authority,
         target,
         clampMillis(config.effectiveRequestTimeout.toMillis),
-        config.effectiveStreamTimeout.map(_.toMillis),
+        streamTimeoutMillis,
         cancelled,
       )
       hook = exchange.cancel
@@ -503,7 +508,7 @@ final class PooledLoomH2Client private (
         checkout.finish()
         response
       } else {
-        checkout.bodyInput = exchange.bodyInput.orNull
+        checkout.bodyInput = exchange.bodyInput
         val released                                         = new AtomicBoolean(false)
         // fromReader keeps the error channel at Nothing: transport failures
         // surface as thrown defects (uniform with the blocking Client style),
@@ -516,7 +521,7 @@ final class PooledLoomH2Client private (
         val stream: zio.blocks.streams.Stream[Nothing, Byte] =
           zio.blocks.streams.Stream.fromReader(
             zio.blocks.streams.io.Reader.fromInputStream(
-              new PooledLoomH2Client.CappedResponseStream(exchange.bodyInput.orNull, config.maxResponseBodySize),
+              new PooledLoomH2Client.CappedResponseStream(exchange.bodyInput, config.maxResponseBodySize),
             ),
           )
         val lazyBody = stream.ensuring(if (released.compareAndSet(false, true)) checkout.finish())
