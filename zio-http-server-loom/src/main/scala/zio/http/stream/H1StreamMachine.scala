@@ -25,8 +25,16 @@ import zio.http.h1.{H1BodyFraming, H1Error, H1Framing, H1Header, H1Headers, H1Li
  * `H1Decoder` does; body events carry de-framed bytes. All H1 errors are
  * `H1Error` values, so the adapter keeps today's terminal status mapping (400
  * malformed, 413 oversize, 417 unsupported `Expect`) and always closes.
+ *
+ * `maxBodyBytes` is the driver's body cap (`Connector.maxRequestBodySize` for
+ * the Loom transport); it is a policy bound on top of the codec's retention
+ * bound in [[H1Limits]] and defaults to unlimited, so the machine is unchanged
+ * for callers that only pass limits.
  */
-final class H1StreamMachine(val limits: H1Limits = H1Limits.Default) extends StreamMachine[H1State, In, Out] {
+final class H1StreamMachine(
+  val limits: H1Limits = H1Limits.Default,
+  val maxBodyBytes: Long = Long.MaxValue,
+) extends StreamMachine[H1State, In, Out] {
 
   private val MaxDemand = 65536
 
@@ -91,8 +99,12 @@ final class H1StreamMachine(val limits: H1Limits = H1Limits.Default) extends Str
                 case H1BodyFraming.Fixed(0L)     =>
                   Transition(base.copy(phase = Phase.HalfClosedRemote), List(Out.EndStream))
                 case H1BodyFraming.Fixed(length) =>
-                  val out = if (expect100) List(Out.Continue100) else Nil
-                  Transition(base.copy(phase = Phase.Open, remaining = length), out)
+                  if (length > maxBodyBytes)
+                    fail(state, H1Error.BodyTooLarge("Content-Length " + length + " exceeds maxRequestBodySize"))
+                  else {
+                    val out = if (expect100) List(Out.Continue100) else Nil
+                    Transition(base.copy(phase = Phase.Open, remaining = length), out)
+                  }
                 case H1BodyFraming.Chunked       =>
                   val out = if (expect100) List(Out.Continue100) else Nil
                   Transition(base.copy(phase = Phase.Open), out)
@@ -104,6 +116,7 @@ final class H1StreamMachine(val limits: H1Limits = H1Limits.Default) extends Str
 
   private def onData(state: H1State, bytes: Int): Transition[H1State, Out] =
     if (bytes < 0) fail(state, H1Error.InvalidMessage("negative body length"))
+    else if (bytes == 0) Transition(state, Nil)
     else
       state.framing match {
         case H1BodyFraming.Fixed(_) if state.phase == Phase.Open                 =>
@@ -121,6 +134,8 @@ final class H1StreamMachine(val limits: H1Limits = H1Limits.Default) extends Str
             fail(state, H1Error.InvalidMessage("chunk data length does not match the chunk-size line"))
           else if (exceedsRetention(state.bodyBytes, bytes.toLong))
             fail(state, H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
+          else if (exceedsBodyCap(state.bodyBytes, bytes.toLong))
+            fail(state, H1Error.BodyTooLarge("chunked body exceeds maxRequestBodySize"))
           else {
             val accepted =
               state.copy(
@@ -145,6 +160,8 @@ final class H1StreamMachine(val limits: H1Limits = H1Limits.Default) extends Str
       fail(state, H1Error.BodyTooLarge("chunk size exceeds the retention bound"))
     else if (exceedsRetention(state.bodyBytes, size))
       fail(state, H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
+    else if (exceedsBodyCap(state.bodyBytes, size))
+      fail(state, H1Error.BodyTooLarge("chunked body exceeds maxRequestBodySize"))
     else if (size == 0L)
       Transition(state.copy(sawTerminalChunk = true), Nil)
     else
@@ -236,6 +253,9 @@ final class H1StreamMachine(val limits: H1Limits = H1Limits.Default) extends Str
 
   private def exceedsRetention(seen: Long, more: Long): Boolean =
     more > limits.maxUndecodedBytes.toLong || seen > limits.maxUndecodedBytes.toLong - more
+
+  private def exceedsBodyCap(seen: Long, more: Long): Boolean =
+    more > maxBodyBytes || seen > maxBodyBytes - more
 
   private def clamp(value: Long): Int =
     if (value <= 0L) 0 else if (value > MaxDemand.toLong) MaxDemand else value.toInt
