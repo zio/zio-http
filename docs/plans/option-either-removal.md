@@ -540,6 +540,36 @@ Remaining on the same path (out of scope): `toLongOption` per
 `serverLoom` 694 pass (692 + the 2 new sentinel regression tests), 4 pre-existing
 ignored; `h2Codec` and `clientJava` compile.
 
+## Wave 5 as built
+
+Cold path, lowest value, but the same policy applies:
+
+* `H2Exchange.bodyInput: Option[H2BodyInput]` → `H2BodyInput | Null` (`null` when
+  the response HEADERS carried `END_STREAM`). Both consumers already used
+  `.orNull`, so they now read the field directly.
+* `PooledLoomH2Client.popLiveLocked` → `PooledH2Connection | Null`: a plain
+  `var result = null` loop replaces the `Option` accumulator and its `Some` per
+  pool checkout. Dead-connection sweeping and the `idle.remove` bookkeeping are
+  unchanged.
+* `PooledH2Connection.exchange(streamTimeoutMs: Option[Long])` → `Long` with
+  `-1L` = not set. The client resolves `config.effectiveStreamTimeout` **once at
+  construction** into `streamTimeoutMillis`; resolving it at the call site would
+  have kept one `Some` per request via `Option.map`, defeating the wave.
+  A legal sub-millisecond timeout is clamped with `math.max(1L, _)` so it maps to
+  1 ms rather than colliding with the `-1L` sentinel and disabling the deadline.
+* Convention note: `A | Null` is documentation plus a single `eq null` guard, not
+  a compiler-checked contract (`-Yexplicit-nulls` is off), exactly like the other
+  null sentinels in this workstream. It is recorded here so a future
+  explicit-nulls migration knows which fields to revisit.
+
+Removed per response: the `Option` + `Some` for `bodyInput`; per pool checkout:
+the `Option` + `Some` in `popLiveLocked`; per request: the `Some` that
+`Option.map` would have produced for the stream timeout.
+
+### Tests
+
+`clientJava` 83 pass on top of the whole stack; everything else unaffected.
+
 ## Status
 
 - [x] Inventory + classification
@@ -550,4 +580,4 @@ ignored; `h2Codec` and `clientJava` compile.
 - [x] Wave 2 (H2 codec frame path)
 - [x] Wave 3 (body-sink decision protocol)
 - [x] Wave 4 (H2 engine stream tables)
-- [ ] Wave 5 (client-java pool / body input)
+- [x] Wave 5 (client-java pool / body input)
