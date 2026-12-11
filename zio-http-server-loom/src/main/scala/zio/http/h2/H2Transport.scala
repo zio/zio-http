@@ -585,29 +585,47 @@ final class H2Transport[Ctx](
     var done     = false
 
     while (!done) {
-      awaitFrame(stream, connection, deadlineNanos) match {
-        case data: Data       =>
-          // Credit at the dequeue point, not at handler consumption: the peer
-          // must be able to keep the wire busy while the handler works.
-          creditDequeuedData(flowController, connection, stream.id, data)
-          val size = data.data.length.toLong
-          // Account BEFORE buffering: the byte that crosses the cap is never retained.
-          if (received + size > maxBytes) {
-            resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
-            throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
-          }
-          builder ++= data.data
-          received += size
-          if (data.endStream) {
-            done = true
-            checkReceivedLength(stream, connection, declaredLength, received)
-          }
-        case headers: Headers =>
-          done = headers.endStream
-          if (headers.endStream) checkReceivedLength(stream, connection, declaredLength, received)
-        case _: WindowUpdate  => ()
-        case other => throw new IllegalStateException("Unexpected HTTP/2 frame while reading request body: " + other)
+      // One dequeue batch: the frame that unblocked the read plus every frame
+      // already queued behind it. Credit is emitted once for the whole batch
+      // (see `emitDequeuedCredit`), so the peer's DATA-frame count - not the
+      // bytes it sent - cannot drive the server's WINDOW_UPDATE count.
+      var frame    = awaitFrame(stream, connection, deadlineNanos)
+      var terminal = false
+      var more     = true
+      while (more && !done) {
+        frame match {
+          case data: Data       =>
+            // Credit at the dequeue point, not at handler consumption: the peer
+            // must be able to keep the wire busy while the handler works.
+            flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
+            val size = data.data.length.toLong
+            // Account BEFORE buffering: the byte that crosses the cap is never retained.
+            if (received + size > maxBytes) {
+              resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
+              throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
+            }
+            builder ++= data.data
+            received += size
+            if (data.endStream) {
+              done = true
+              terminal = true
+              checkReceivedLength(stream, connection, declaredLength, received)
+            }
+          case headers: Headers =>
+            done = headers.endStream
+            if (headers.endStream) {
+              terminal = true
+              checkReceivedLength(stream, connection, declaredLength, received)
+            }
+          case _: WindowUpdate  => ()
+          case other => throw new IllegalStateException("Unexpected HTTP/2 frame while reading request body: " + other)
+        }
+        if (!done) {
+          frame = pollFrame(stream)
+          more = frame != null
+        } else more = false
       }
+      emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = !terminal)
     }
 
     builder.result()
@@ -619,7 +637,8 @@ final class H2Transport[Ctx](
    * framing intact so the subsequent reset cannot race trailing DATA delivery.
    * Retention stays at zero throughout; the peer's flow-control window bounds
    * how much can arrive, and every drained frame is credited at the dequeue
-   * point exactly like a retained one.
+   * point exactly like a retained one - once per batch, like the retaining
+   * path.
    */
   private def discardRequestBody(
     stream: MuxStream[Int, H2Frame, H2Frame],
@@ -629,44 +648,61 @@ final class H2Transport[Ctx](
   ): Unit = {
     var done = false
     while (!done) {
-      awaitFrame(stream, connection, deadlineNanos) match {
-        case data: Data       =>
-          creditDequeuedData(flowController, connection, stream.id, data)
-          done = data.endStream
-        case headers: Headers => done = headers.endStream
-        case _: WindowUpdate  => ()
-        case other => throw new IllegalStateException("Unexpected HTTP/2 frame while discarding request body: " + other)
+      var frame    = awaitFrame(stream, connection, deadlineNanos)
+      var terminal = false
+      var more     = true
+      while (more && !done) {
+        frame match {
+          case data: Data       =>
+            flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
+            done = data.endStream
+            terminal = done
+          case headers: Headers => done = headers.endStream; terminal = done
+          case _: WindowUpdate  => ()
+          case other            =>
+            throw new IllegalStateException("Unexpected HTTP/2 frame while discarding request body: " + other)
+        }
+        if (!done) {
+          frame = pollFrame(stream)
+          more = frame != null
+        } else more = false
       }
+      emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = !terminal)
     }
   }
 
   /**
-   * Credits one dequeued DATA frame back to the peer. The bytes were charged to
-   * the receive windows on arrival (see `H2Connection.chargeInboundData`); this
-   * is where the credit is handed out, at half-window thresholds, under the
-   * connection write lock.
+   * Emits the credit owed by **one dequeue batch**: at most one per-stream
+   * WINDOW_UPDATE and one connection-level WINDOW_UPDATE, written together
+   * under the connection write lock and flushed once (see
+   * `H2Connection.writeWindowUpdates`). The bytes themselves were recorded per
+   * frame by `FlowController.onDataDequeued`; this is only the wire side.
+   *
+   * The bound: credit is granted at half a window, so a compliant peer always
+   * holds at least `StreamCreditThreshold` bytes of allowance, and a batch is
+   * the longest a due increment can wait - the read loop emits at the end of
+   * every batch, before it blocks on the queue again. That is what keeps this
+   * bound liveness-safe: it coalesces frames, it never withholds a refill.
    *
    * A stream's receive side ends with its END_STREAM: no per-stream
-   * WINDOW_UPDATE may follow it, so the terminal frame's bytes - and any
-   * sub-threshold remainder - are returned to the connection pool by
-   * `removeStream` instead. The connection-level credit is always emitted:
-   * those bytes really are free again, and stream 0 is never a closed stream.
+   * WINDOW_UPDATE may follow it, so a batch that carried the terminal frame
+   * emits connection credit only. The stream's remaining credit is already in
+   * the connection pool, so nothing is lost.
    */
-  private def creditDequeuedData(
+  private def emitDequeuedCredit(
     flowController: FlowController,
     connection: H2Connection,
     streamId: Int,
-    data: Data,
+    allowStreamCredit: Boolean,
   ): Unit = {
-    flowController.onDataDequeued(streamId, FlowController.paddedLength(data))
-    if (!data.endStream) {
-      val streamIncrement = flowController.takeStreamCredit(streamId)
-      if (streamIncrement > 0 && connection.writeWindowUpdate(streamId, streamIncrement))
-        flowController.onCreditEmitted(streamId, streamIncrement)
-    }
+    val streamIncrement     = if (allowStreamCredit) flowController.takeStreamCredit(streamId) else 0
     val connectionIncrement = flowController.takeConnectionCredit()
-    if (connectionIncrement > 0 && connection.writeWindowUpdate(0, connectionIncrement))
-      flowController.onCreditEmitted(0, connectionIncrement)
+    if (streamIncrement > 0 || connectionIncrement > 0) {
+      val (streamWritten, connectionWritten) =
+        connection.writeWindowUpdates(streamId, streamIncrement, connectionIncrement)
+      if (streamWritten) flowController.onCreditEmitted(streamId, streamIncrement)
+      if (connectionWritten) flowController.onCreditEmitted(0, connectionIncrement)
+    }
   }
 
   /**
@@ -778,6 +814,18 @@ final class H2Transport[Ctx](
     try connection.connectionControl.sendRstStream(stream.id, errorCode)
     catch {
       case NonFatal(_) => ()
+    }
+
+  /**
+   * Non-blocking dequeue of the next frame already queued for the stream;
+   * `null` when the queue is momentarily empty. This is the batch boundary of
+   * the request-body read loop: everything pollable is consumed before credit
+   * is emitted, so one WINDOW_UPDATE covers the whole batch.
+   */
+  private def pollFrame(stream: MuxStream[Int, H2Frame, H2Frame]): H2Frame =
+    toReceivedFrame(stream.receive()) match {
+      case Left(error) => throw new IllegalStateException("HTTP/2 stream receive failed: " + error)
+      case Right(next) => next
     }
 
   private def awaitFrame(

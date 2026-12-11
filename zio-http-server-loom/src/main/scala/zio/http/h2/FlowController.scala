@@ -64,6 +64,16 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   private val totalStreamCredited     = new AtomicLong(0L)
   private val totalConnectionCredited = new AtomicLong(0L)
 
+  /**
+   * Per-stream credit threshold actually used by this controller: half a
+   * window, but never more than the window the peer can spend. A fixed
+   * half-of-64-KiB threshold would never be reached when `initialWindowSize` is
+   * configured below it, so the receiver would hold a permanently zero window:
+   * a stall, not a bound. Default 65535 advertises the documented 32768.
+   */
+  private val streamCreditThreshold: Long =
+    math.max(1L, math.min(FlowController.StreamCreditThreshold, initialStreamWindow.toLong))
+
   def connectionWindow: Int = connectionWindowValue.get()
 
   /** Remaining connection *receive* window, in bytes. */
@@ -104,13 +114,21 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
    * the stream's body assembler. Credit is computed at this dequeue point, not
    * at handler consumption: a handler that is slow to look at the bytes must
    * not stall the peer's window.
+   *
+   * The bytes join the connection pool immediately and unconditionally, and
+   * separately the stream's own credit. The two levels are independent: the
+   * peer needs credit on both windows for the same bytes, so keeping the
+   * connection pool fed only by *stream* emissions (as an earlier revision did)
+   * starves it whenever every stream stays under its half-window threshold - a
+   * connection-window deadlock with several concurrent small uploads, where no
+   * stream ever owes an increment and the connection therefore never gets one.
    */
   def onDataDequeued(streamId: Int, paddedLength: Int): Unit = {
     if (paddedLength <= 0) return
     totalDequeued.addAndGet(paddedLength.toLong)
+    connectionCreditPool.addAndGet(paddedLength.toLong)
     val state = streamStates.get(streamId)
-    if (state.eq(null)) connectionCreditPool.addAndGet(paddedLength.toLong)
-    else state.credit.addAndGet(paddedLength.toLong)
+    if (state.ne(null)) state.credit.addAndGet(paddedLength.toLong)
   }
 
   /**
@@ -126,51 +144,64 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   }
 
   /**
-   * Returns the per-stream WINDOW_UPDATE increment owed once at least half the
-   * advertised receive window has been consumed, or 0. The credited bytes move
-   * to the connection pool. The caller emits the increment and then calls
-   * [[onCreditEmitted]]; if the frame cannot be sent the bytes stay pooled at
-   * the connection level.
+   * Claims (and returns) the per-stream WINDOW_UPDATE increment owed once at
+   * least half the advertised receive window has been consumed, or 0.
+   *
+   * The increment is restored to the enforced window **here**, i.e. before the
+   * caller writes the frame, and not after it. A peer may spend the credit the
+   * instant it reads the WINDOW_UPDATE, on a different thread than the one that
+   * wrote it; refunding after the write lets that DATA frame be charged against
+   * a window that is still zero, which shows up as a spurious
+   * `FLOW_CONTROL_ERROR` (and, with a small advertised window, does so
+   * reliably). The window therefore never lags the peer's view; a failed write
+   * leaves the local window slightly more tolerant than the peer's, which is
+   * safe: a peer cannot send against credit it was never told about.
+   *
+   * A stream's bytes are already in the connection pool (see
+   * [[onDataDequeued]]), so a stream-level increment never changes the
+   * connection's pending credit: the two windows are credited independently for
+   * the same bytes.
    */
   def takeStreamCredit(streamId: Int): Int = {
     val state = streamStates.get(streamId)
     if (state.eq(null)) 0
     else {
       val pending = state.credit.get()
-      if (pending < FlowController.StreamCreditThreshold) 0
+      if (pending < streamCreditThreshold) 0
       else if (state.credit.compareAndSet(pending, 0L)) {
-        connectionCreditPool.addAndGet(pending)
-        FlowController.toIncrement(pending)
+        val increment = FlowController.toIncrement(pending)
+        FlowController.refund(state.receiveWindow, increment, initialStreamWindow)
+        increment
       } else takeStreamCredit(streamId)
     }
   }
 
   /**
-   * Returns the connection WINDOW_UPDATE increment owed once half a window is
-   * consumed, or 0.
+   * Claims (and returns) the connection WINDOW_UPDATE increment owed once half
+   * the window the peer actually sees has been consumed, or 0. Like
+   * [[takeStreamCredit]], the increment is restored to the enforced connection
+   * window before the frame is written, so a peer that spends the credit
+   * immediately is never charged against a stale zero window.
    */
   def takeConnectionCredit(): Int = {
     val pending = connectionCreditPool.get()
     if (pending < FlowController.ConnectionCreditThreshold) 0
-    else if (connectionCreditPool.compareAndSet(pending, 0L)) FlowController.toIncrement(pending)
-    else takeConnectionCredit()
+    else if (connectionCreditPool.compareAndSet(pending, 0L)) {
+      val increment = FlowController.toIncrement(pending)
+      FlowController.refund(connectionReceiveValue, increment, FlowController.ConnectionReceiveWindow)
+      increment
+    } else takeConnectionCredit()
   }
 
   /**
-   * Restores the window an emitted WINDOW_UPDATE re-opened (stream 0 is the
-   * connection window). Called only after the frame reached the wire, so the
-   * internal window never grows ahead of what the peer was told.
+   * Records that a claimed increment reached the wire. The window itself was
+   * already restored by [[takeStreamCredit]] / [[takeConnectionCredit]]; this
+   * only maintains the credited-byte totals the suites assert against.
    */
   def onCreditEmitted(streamId: Int, increment: Int): Unit = {
     if (increment <= 0) return
-    if (streamId == 0) {
-      totalConnectionCredited.addAndGet(increment.toLong)
-      FlowController.refund(connectionReceiveValue, increment, FlowController.ConnectionReceiveWindow)
-    } else {
-      totalStreamCredited.addAndGet(increment.toLong)
-      val state = streamStates.get(streamId)
-      if (state.ne(null)) FlowController.refund(state.receiveWindow, increment, initialStreamWindow)
-    }
+    if (streamId == 0) totalConnectionCredited.addAndGet(increment.toLong)
+    else totalStreamCredited.addAndGet(increment.toLong)
   }
 
   /**
@@ -262,11 +293,12 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   }
 
   /**
-   * Removes `streamId` from flow control. Received-but-uncredited bytes are
-   * returned to the connection credit pool (they were charged against the
-   * connection window and will never be credited at stream level, because no
-   * WINDOW_UPDATE may follow a removed stream). Returns the connection-level
-   * increment this true-up made due, or 0; the caller emits it.
+   * Removes `streamId` from flow control. Its received-but-uncredited bytes are
+   * already in the connection credit pool ([[onDataDequeued]] credits both
+   * levels), so nothing is lost when the stream disappears: no WINDOW_UPDATE
+   * may follow a removed stream, and the connection-level increment covers
+   * them. Returns the connection-level increment this true-up made due, or 0;
+   * the caller emits it.
    */
   def removeStream(streamId: Int): Int = {
     lock.lock()
@@ -274,8 +306,7 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
       val state = streamStates.remove(streamId)
       if (state.ne(null)) {
         state.updated.signalAll()
-        val uncredited = state.credit.getAndSet(0L)
-        if (uncredited > 0L) connectionCreditPool.addAndGet(uncredited)
+        state.credit.set(0L)
       }
       connectionUpdated.signalAll()
     } finally lock.unlock()
