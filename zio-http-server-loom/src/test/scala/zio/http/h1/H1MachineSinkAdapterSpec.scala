@@ -27,11 +27,8 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
   private def run(
     events: List[H1BodyEvent],
     sink: H1MachineSink = new H1MachineSink(limits),
-  ): List[List[H1BodyDecision]] =
+  ): List[H1BodyDecision] =
     events.map(sink.onEvent)
-
-  private def flatten(decisions: List[List[H1BodyDecision]]): List[H1BodyDecision] =
-    decisions.flatten
 
   private def failures(decisions: List[H1BodyDecision]): List[H1Error] =
     decisions.collect { case H1BodyDecision.Fail(error) => error }
@@ -64,39 +61,37 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
       ),
       suite("Out -> decision is total")(
         test("every machine effect maps to at most one decision") {
-          val failure                                  = Some(StreamError.H1(H1Error.BodyTooLarge()))
-          val cases: List[(Out, List[H1BodyDecision])] = List(
-            Out.Continue100                          -> List(H1BodyDecision.Continue100),
-            Out.Deliver(3)                           -> List(H1BodyDecision.Deliver(3)),
-            Out.Trailers(List(H1Header("X-A", "1"))) -> List(
-              H1BodyDecision.Trailers(List(H1Header("X-A", "1"))),
+          val failure                            = Some(StreamError.H1(H1Error.BodyTooLarge()))
+          val cases: List[(Out, H1BodyDecision)] = List(
+            Out.Continue100                          -> H1BodyDecision.Continue,
+            Out.Deliver(3)                           -> H1BodyDecision.Deliver(3, last = false),
+            Out.Trailers(List(H1Header("X-A", "1"))) -> H1BodyDecision.Trailers(
+              List(H1Header("X-A", "1")),
+              last = false,
             ),
-            Out.EndStream                            -> List(H1BodyDecision.End),
-            Out.Respond(413)                         -> List(H1BodyDecision.Fail(H1Error.BodyTooLarge())),
-            Out.CloseConnection                      -> Nil,
-            Out.ResetStream(H2Error.Code.NO_ERROR)   -> Nil,
-            Out.WindowUpdate(1)                      -> Nil,
-            Out.GoAway(0, H2Error.Code.NO_ERROR)     -> Nil,
+            Out.EndStream                            -> H1BodyDecision.End,
+            Out.Respond(413)                         -> H1BodyDecision.Fail(H1Error.BodyTooLarge()),
+            Out.CloseConnection                      -> H1BodyDecision.Continue,
+            Out.ResetStream(H2Error.Code.NO_ERROR)   -> H1BodyDecision.Continue,
+            Out.WindowUpdate(1)                      -> H1BodyDecision.Continue,
+            Out.GoAway(0, H2Error.Code.NO_ERROR)     -> H1BodyDecision.Continue,
           )
 
           assertTrue(
             cases.forall { case (out, expected) =>
-              H1MachineSink.toDecisions(H1BodyEvent.End, transition(out, failure)) == expected
+              H1MachineSink.toDecision(H1BodyEvent.End, transition(out, failure)) == expected
             },
-            H1MachineSink.toDecisions(H1BodyEvent.End, transition(Out.Respond(400), None)) == Nil,
+            H1MachineSink.toDecision(H1BodyEvent.End, transition(Out.Respond(400), None)) == H1BodyDecision.Continue,
           )
         },
       ),
       suite("event -> In -> Out -> decision round-trips")(
         test("a bodyless head is accepted with empty framing and ends the message") {
-          val sink      = new H1MachineSink(limits)
-          val decisions = sink.onEvent(head("GET"))
+          val sink     = new H1MachineSink(limits)
+          val decision = sink.onEvent(head("GET"))
 
           assertTrue(
-            decisions == List(
-              H1BodyDecision.HeadAccepted(H1BodyFraming.Empty, expectContinue = false),
-              H1BodyDecision.End,
-            ),
+            decision == H1BodyDecision.HeadAccepted(H1BodyFraming.Empty, expectContinue = false),
             sink.out == List(Out.EndStream),
             sink.demand == 0,
             sink.phase == Phase.HalfClosedRemote,
@@ -105,20 +100,17 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
         },
         test("a fixed body delivers its byte count and ends exactly once") {
           val sink      = new H1MachineSink(limits)
-          val decisions = flatten(
-            run(
-              List(
-                head("POST", headers("Host" -> "x", "Content-Length" -> "5")),
-                H1BodyEvent.Data(5),
-              ),
-              sink,
+          val decisions = run(
+            List(
+              head("POST", headers("Host" -> "x", "Content-Length" -> "5")),
+              H1BodyEvent.Data(5),
             ),
+            sink,
           )
 
           assertTrue(
             decisions.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = false),
-            decisions.contains(H1BodyDecision.Deliver(5)),
-            decisions.count(_ == H1BodyDecision.End) == 1,
+            decisions(1) == H1BodyDecision.Deliver(5, last = true),
             sink.failure.isEmpty,
             sink.phase == Phase.HalfClosedRemote,
           )
@@ -126,25 +118,22 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
         test("a chunked body with trailers delivers the trailer decision once") {
           val sink      = new H1MachineSink(limits)
           val trailer   = List(H1Header("X-Sum", "5"))
-          val decisions = flatten(
-            run(
-              List(
-                head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked", "Trailer" -> "X-Sum")),
-                H1BodyEvent.ChunkSize(5L),
-                H1BodyEvent.Data(5),
-                H1BodyEvent.ChunkEnd,
-                H1BodyEvent.ChunkSize(0L),
-                H1BodyEvent.EndWithTrailers(trailer, 10),
-              ),
-              sink,
+          val decisions = run(
+            List(
+              head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked", "Trailer" -> "X-Sum")),
+              H1BodyEvent.ChunkSize(5L),
+              H1BodyEvent.Data(5),
+              H1BodyEvent.ChunkEnd,
+              H1BodyEvent.ChunkSize(0L),
+              H1BodyEvent.EndWithTrailers(trailer, 10),
             ),
+            sink,
           )
 
           assertTrue(
             decisions.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Chunked, expectContinue = false),
-            decisions.contains(H1BodyDecision.Deliver(5)),
-            decisions.contains(H1BodyDecision.Trailers(trailer)),
-            decisions.count(_ == H1BodyDecision.End) == 1,
+            decisions.contains(H1BodyDecision.Deliver(5, last = false)),
+            decisions.contains(H1BodyDecision.Trailers(trailer, last = true)),
             sink.failure.isEmpty,
           )
         },
@@ -154,33 +143,31 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
             run(List(head("POST", headers("Host" -> "x", "Content-Length" -> "0")), H1BodyEvent.Data(0)), sink)
 
           assertTrue(
-            decided.head.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(0L), expectContinue = false),
-            decided.head.contains(H1BodyDecision.End),
-            decided(1) == Nil,
+            decided.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(0L), expectContinue = false),
+            decided(1) == H1BodyDecision.Continue,
+            sink.demand == 0,
             sink.failure.isEmpty,
           )
         },
         test("an Expect: 100-continue head answers the interim before any body byte") {
-          val sink      = new H1MachineSink(limits)
-          val decisions =
+          val sink     = new H1MachineSink(limits)
+          val decision =
             sink.onEvent(head("POST", headers("Host" -> "x", "Expect" -> "100-continue", "Content-Length" -> "5")))
 
           assertTrue(
-            decisions.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = true),
-            decisions.contains(H1BodyDecision.Continue100),
+            decision == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = true),
+            sink.out.contains(Out.Continue100),
             sink.demand == 5,
           )
         },
         test("the machine's connector body cap rejects an oversize declared body at the head") {
-          val sink      = new H1MachineSink(limits, maxBodyBytes = 8L)
-          val decisions =
+          val sink     = new H1MachineSink(limits, maxBodyBytes = 8L)
+          val decision =
             sink.onEvent(head("POST", headers("Host" -> "x", "Expect" -> "100-continue", "Content-Length" -> "100")))
 
           assertTrue(
-            decisions == List(
-              H1BodyDecision.Fail(H1Error.BodyTooLarge("Content-Length 100 exceeds maxRequestBodySize")),
-            ),
-            !decisions.contains(H1BodyDecision.Continue100),
+            decision == H1BodyDecision.Fail(H1Error.BodyTooLarge("Content-Length 100 exceeds maxRequestBodySize")),
+            !sink.out.contains(Out.Continue100),
             sink.failure.contains(H1Error.BodyTooLarge("Content-Length 100 exceeds maxRequestBodySize")),
             sink.out == List(Out.Respond(413), Out.CloseConnection),
             H1MachineSink.statusOf(H1Error.BodyTooLarge()) == 413,
@@ -188,15 +175,13 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
         },
         test("a chunk-data length that disagrees with its size line poisons with 400") {
           val sink      = new H1MachineSink(limits)
-          val decisions = flatten(
-            run(
-              List(
-                head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked")),
-                H1BodyEvent.ChunkSize(5L),
-                H1BodyEvent.Data(4),
-              ),
-              sink,
+          val decisions = run(
+            List(
+              head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked")),
+              H1BodyEvent.ChunkSize(5L),
+              H1BodyEvent.Data(4),
             ),
+            sink,
           )
 
           assertTrue(
@@ -224,10 +209,15 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
           val outcomes = shapes.map { case (hs, expected) =>
             val sink    = new H1MachineSink(limits)
             val decided = sink.onEvent(head("POST", hs))
-            val error   = failures(decided).headOption
-            error.exists(expected.isInstance) &&
-            sink.phase == Phase.Failed &&
-            sink.out == List(Out.Respond(H1MachineSink.statusOf(error.get)), Out.CloseConnection)
+            val error   = decided match {
+              case H1BodyDecision.Fail(error) => error
+              case _                          => null
+            }
+            if (error == null) false
+            else
+              expected.isInstance(error) &&
+              sink.phase == Phase.Failed &&
+              sink.out == List(Out.Respond(H1MachineSink.statusOf(error)), Out.CloseConnection)
           }
 
           assertTrue(outcomes.forall(identity))
@@ -241,9 +231,9 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
           val afterSecond = sink.phase
 
           assertTrue(
-            first.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = false),
+            first == H1BodyDecision.HeadAccepted(H1BodyFraming.Fixed(5L), expectContinue = false),
             afterFirst == Phase.HalfClosedRemote,
-            second.head == H1BodyDecision.HeadAccepted(H1BodyFraming.Empty, expectContinue = false),
+            second == H1BodyDecision.HeadAccepted(H1BodyFraming.Empty, expectContinue = false),
             afterSecond == Phase.HalfClosedRemote,
           )
         },
