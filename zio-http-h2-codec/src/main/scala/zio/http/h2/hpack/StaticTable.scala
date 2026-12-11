@@ -67,9 +67,9 @@ object StaticTable {
 
   val length: Int = Entries.length
 
-  def get(index: Int): Option[HeaderField] = {
+  private[hpack] def get(index: Int): HeaderField | Null = {
     val zeroBased = index - 1
-    if (zeroBased >= 0 && zeroBased < Entries.length) Some(Entries(zeroBased)) else None
+    if (zeroBased >= 0 && zeroBased < Entries.length) Entries(zeroBased) else null
   }
 
   def indexOf(field: HeaderField): Int = {

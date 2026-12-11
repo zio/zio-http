@@ -5,6 +5,9 @@ env:
     -XX:+PrintCommandLineFlags -Xms4G -Xmx8G -XX:+UseG1GC -Xss10M
     -XX:ReservedCodeCacheSize=1G -XX:NonProfiledCodeHeapSize=512m
     -Dfile.encoding=UTF-8
+  # Maven Central is rate limiting (HTTP 429) on repo1.maven.org; resolve through
+  # Google's official Central mirror first and keep the canonical host as fallback.
+  COURSIER_REPOSITORIES: 'https://maven-central.storage-download.googleapis.com/maven2/|https://repo.maven.apache.org/maven2/'
 
 on:
   pull_request:
@@ -27,8 +30,24 @@ jobs:
         uses: coursier/setup-action@v3
         with:
           jvm: temurin:25
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2/
+            https://repo1.maven.org/maven2/=https://maven-central.storage-download.googleapis.com/maven2/
       - name: Cache
         uses: coursier/cache-action@v8
+      - name: Prime the Mill launcher from the Maven Central mirror
+        run: |
+          # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
+          # is rate limited (HTTP 429). Seed its cache from Google's Central
+          # mirror instead; if that fails the launcher falls back to its own URL.
+          set -euo pipefail
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
       - name: Check formatting
         run: chmod +x ./mill && ./mill mill.scalalib.scalafmt/checkFormatAll
 
@@ -43,6 +62,9 @@ jobs:
         uses: coursier/setup-action@v3
         with:
           jvm: temurin:25
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2/
+            https://repo1.maven.org/maven2/=https://maven-central.storage-download.googleapis.com/maven2/
       - name: Cache Coursier dependencies
         uses: actions/cache@v5
         with:
@@ -53,7 +75,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-coursier-
       - name: Run JVM release tests and validate coverage minimums
-        run: chmod +x ./mill && ./mill testJvm --scalaVersion '3.9.0'
+        run: |
+          # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
+          # is rate limited (HTTP 429). Seed its cache from Google's Central
+          # mirror instead; if that fails the launcher falls back to its own URL.
+          set -euo pipefail
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
+          chmod +x ./mill && ./mill testJvm --scalaVersion '3.9.0'
 
   docsSite:
     name: Build website
