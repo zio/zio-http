@@ -357,25 +357,31 @@ final class H1Transport[Ctx](
       try
         if (h1head.method == "CONNECT")
           reject(Method.GET, Status.NotImplemented, BodyPolicy.Discard, close = true)
-        else
-          Method.fromString(h1head.method).toOption match {
-            case None         => reject(Method.GET, Status.NotImplemented, BodyPolicy.Discard, close = true)
-            case Some(method) =>
-              // The codec guarantees exactly one non-empty Host per accepted
-              // request (see H1Decoder.validateRequestHost).
-              val hostHeader = h1head.headers.headerValues("Host").head
-              buildUrl(method, h1head.target, hostHeader) match {
-                case None      => reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
-                case Some(url) =>
-                  val headers = H1Transport.buildHeaders(h1head.headers)
-                  // Route on the pre-proxy URL: `applyProxyUrl` only rewrites scheme
-                  // and authority, never the path, and proxy resolution stays at
-                  // emission time so a rejected head never pays for it.
-                  val head    = RequestHead(method, url, headers, Version.`HTTP/1.1`)
-                  val routed  = dispatch.decideHead(head)
-                  HeadOutcome(head, routed, sendContinue(bodySink, routed))
+        else {
+          val maybeMethod = Method.fromString(h1head.method)
+          if (!maybeMethod.isPresent)
+            reject(Method.GET, Status.NotImplemented, BodyPolicy.Discard, close = true)
+          else {
+            val method     = maybeMethod.get
+            // The codec guarantees exactly one non-empty Host per accepted
+            // request (see H1Decoder.validateRequestHost).
+            val hostHeader = h1head.headers.firstHeaderValue("Host")
+            if (hostHeader == null) reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
+            else {
+              val url = buildUrl(method, h1head.target, hostHeader)
+              if (url == null) reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
+              else {
+                val headers = H1Transport.buildHeaders(h1head.headers)
+                // Route on the pre-proxy URL: `applyProxyUrl` only rewrites scheme
+                // and authority, never the path, and proxy resolution stays at
+                // emission time so a rejected head never pays for it.
+                val head    = RequestHead(method, url, headers, Version.`HTTP/1.1`)
+                val routed  = dispatch.decideHead(head)
+                HeadOutcome(head, routed, sendContinue(bodySink, routed))
               }
+            }
           }
+        }
       catch {
         case NonFatal(e) =>
           // Unexpected head-time failure (handler defects cannot happen yet):
@@ -515,16 +521,16 @@ final class H1Transport[Ctx](
    * agrees with `Host`). A trusted `X-Forwarded-Proto`/`-Host` still overrides
    * downstream via `dispatch.applyProxyUrl`, exactly like H2.
    */
-  private def buildUrl(method: Method, target: String, hostHeader: String): Option[URL] =
+  private def buildUrl(method: Method, target: String, hostHeader: String): URL | Null =
     if (target == "*") {
-      if (method == Method.OPTIONS) Some(applyHostAuthority(URL.fromPath(Path.root), hostHeader))
-      else None
+      if (method == Method.OPTIONS) applyHostAuthority(URL.fromPath(Path.root), hostHeader)
+      else null
     } else {
       URL.parse(target) match {
         case Right(url) =>
-          if (isAbsoluteForm(target)) Some(url)
-          else Some(applyHostAuthority(url, hostHeader))
-        case Left(_)    => None
+          if (isAbsoluteForm(target)) url
+          else applyHostAuthority(url, hostHeader)
+        case Left(_)    => null
       }
     }
 
@@ -545,10 +551,8 @@ final class H1Transport[Ctx](
     Header.Host.parse(hostHeader) match {
       case host: Header.Host =>
         val withHost = withScheme.host(host.host)
-        host.port.toOption match {
-          case Some(port) => withHost.port(port)
-          case None       => withHost
-        }
+        val port     = host.port
+        if (port.isPresent) withHost.port(port.get) else withHost
       case _                 => withScheme.host(hostHeader)
     }
   }

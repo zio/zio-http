@@ -51,18 +51,21 @@ private[http] final class EngineDispatch[Ctx](
 
   /**
    * Resolves the route and path variables from the request head alone, before
-   * any request body byte is read. `Right` carries the matched route and its
-   * decoded variables; `Left` is the terminal response (today: 404).
+   * any request body byte is read. The successful arm carries the matched route
+   * and its decoded variables; the rejection arm is the terminal response
+   * (today: 404).
    */
-  def decideHead(head: RequestHead): HeadDecision[Ctx] =
-    routeTree.get(head.method, head.url.path).toOption match {
-      case Some(route) =>
-        route.pattern.decode(head.method, head.url.path) match {
-          case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
-          case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
-        }
-      case None        => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+  def decideHead(head: RequestHead): HeadDecision[Ctx] = {
+    val matched = routeTree.get(head.method, head.url.path)
+    if (!matched.isPresent) HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+    else {
+      val route = matched.get
+      route.pattern.decode(head.method, head.url.path) match {
+        case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
+        case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+      }
     }
+  }
 
   /**
    * Runs a head decision against the (possibly empty) body. `Serve` invokes the
@@ -182,10 +185,8 @@ private[http] final class EngineDispatch[Ctx](
         Header.Host.parse(host) match {
           case parsed: Header.Host =>
             val withHost = withScheme.host(parsed.host)
-            parsed.port.toOption match {
-              case Some(port) => withHost.port(port)
-              case None       => withHost
-            }
+            val port     = parsed.port
+            if (port.isPresent) withHost.port(port.get) else withHost
           case _                   => withScheme.host(host)
         }
       case None       => withScheme

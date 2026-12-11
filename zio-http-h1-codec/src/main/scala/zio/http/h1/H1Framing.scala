@@ -24,35 +24,35 @@ object H1Framing {
     statusCode: Int,
     requestMethod: String,
   ): Either[H1Error, H1BodyFraming] = {
-    val contentLengths    = headers.headerValues("Content-Length")
-    val transferEncodings = headers.headerValues("Transfer-Encoding")
-    val trailerAnnounced  = headers.contains("Trailer")
+    val contentLengthCount    = headers.headerValueCount("Content-Length")
+    val transferEncodingCount = headers.headerValueCount("Transfer-Encoding")
+    val trailerAnnounced      = headers.contains("Trailer")
 
     if (isNoBodyResponse(isResponse, statusCode, requestMethod)) {
-      if (transferEncodings.nonEmpty)
+      if (transferEncodingCount > 0)
         Left(H1Error.AmbiguousFraming("Transfer-Encoding is forbidden on a bodyless response"))
       else Right(H1BodyFraming.Empty)
-    } else if (transferEncodings.nonEmpty && contentLengths.nonEmpty) {
+    } else if (transferEncodingCount > 0 && contentLengthCount > 0) {
       Left(H1Error.AmbiguousFraming("Transfer-Encoding and Content-Length must not be combined"))
-    } else if (contentLengths.length > 1) {
+    } else if (contentLengthCount > 1) {
       Left(H1Error.AmbiguousFraming("duplicate Content-Length"))
-    } else if (transferEncodings.length > 1) {
+    } else if (transferEncodingCount > 1) {
       Left(H1Error.AmbiguousFraming("duplicate Transfer-Encoding"))
-    } else if (trailerAnnounced && transferEncodings.isEmpty) {
+    } else if (trailerAnnounced && transferEncodingCount == 0) {
       Left(H1Error.AmbiguousFraming("Trailer requires chunked framing"))
-    } else if (transferEncodings.length == 1) {
-      val coding = H1Validation.trimOWS(transferEncodings.head)
+    } else if (transferEncodingCount == 1) {
+      val raw    = headers.firstHeaderValue("Transfer-Encoding")
+      val coding = H1Validation.trimOWS(if (raw == null) "" else raw)
       if (!H1Validation.equalsIgnoreCase(coding, "chunked"))
-        Left(H1Error.AmbiguousFraming("unsupported transfer coding: '" + transferEncodings.head + "'"))
+        Left(H1Error.AmbiguousFraming("unsupported transfer coding: '" + raw + "'"))
       else Right(H1BodyFraming.Chunked)
-    } else if (contentLengths.length == 1) {
-      H1Validation.parseContentLength(H1Validation.trimOWS(contentLengths.head)) match {
-        case Left(error)   => Left(error)
-        case Right(length) =>
-          if (length > limits.maxUndecodedBytes.toLong)
-            Left(H1Error.BodyTooLarge("Content-Length " + length + " exceeds the retention bound"))
-          else Right(H1BodyFraming.Fixed(length))
-      }
+    } else if (contentLengthCount == 1) {
+      val raw    = headers.firstHeaderValue("Content-Length")
+      val length = H1Validation.parseContentLength(H1Validation.trimOWS(if (raw == null) "" else raw))
+      if (length < 0L) Left(H1Error.InvalidMessage("invalid Content-Length: '" + raw + "'"))
+      else if (length > limits.maxUndecodedBytes.toLong)
+        Left(H1Error.BodyTooLarge("Content-Length " + length + " exceeds the retention bound"))
+      else Right(H1BodyFraming.Fixed(length))
     } else {
       Right(H1BodyFraming.Empty)
     }

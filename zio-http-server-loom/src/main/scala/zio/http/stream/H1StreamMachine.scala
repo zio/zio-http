@@ -265,11 +265,11 @@ private[http] final class H1StreamMachine(
     if (value <= 0L) 0 else if (value > MaxDemand.toLong) MaxDemand else value.toInt
 
   private def validateExpect(headers: H1Headers): Either[H1Error, Boolean] = {
-    val values = headers.headerValues("Expect")
-    if (values.isEmpty) Right(false)
-    else if (values.length != 1) Left(H1Error.UnsupportedExpectation("multiple Expect headers"))
-    else if (trimOws(values.head).equalsIgnoreCase("100-continue")) Right(true)
-    else Left(H1Error.UnsupportedExpectation("unsupported Expect value: '" + values.head + "'"))
+    val expect = headers.firstHeaderValue("Expect")
+    if (expect == null) Right(false)
+    else if (headers.headerValueCount("Expect") != 1) Left(H1Error.UnsupportedExpectation("multiple Expect headers"))
+    else if (trimOws(expect).equalsIgnoreCase("100-continue")) Right(true)
+    else Left(H1Error.UnsupportedExpectation("unsupported Expect value: '" + expect + "'"))
   }
 
   private def announcedTrailerNames(headers: H1Headers): Set[String] = {

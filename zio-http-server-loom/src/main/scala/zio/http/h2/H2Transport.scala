@@ -927,10 +927,8 @@ final class H2Transport[Ctx](
         Header.Host.parse(value) match {
           case host: Header.Host =>
             val withHost = withScheme.host(host.host)
-            host.port.toOption match {
-              case Some(port) => withHost.port(port)
-              case None       => withHost
-            }
+            val port     = host.port
+            if (port.isPresent) withHost.port(port.get) else withHost
           case _                 => withScheme.host(value)
         }
     }

@@ -147,10 +147,10 @@ object H1Encoder {
   }
 
   private def validateRequestHost(headers: H1Headers): Either[H1Error, Unit] = {
-    val hostValues = headers.headerValues("Host")
-    if (hostValues.isEmpty) Left(H1Error.InvalidMessage("HTTP/1.1 request requires a Host header"))
-    else if (hostValues.length > 1) Left(H1Error.InvalidMessage("multiple Host headers"))
-    else if (H1Validation.trimOWS(hostValues.head).isEmpty) Left(H1Error.InvalidMessage("empty Host header"))
+    val host = headers.firstHeaderValue("Host")
+    if (host == null) Left(H1Error.InvalidMessage("HTTP/1.1 request requires a Host header"))
+    else if (headers.headerValueCount("Host") > 1) Left(H1Error.InvalidMessage("multiple Host headers"))
+    else if (H1Validation.trimOWS(host).isEmpty) Left(H1Error.InvalidMessage("empty Host header"))
     else Right(())
   }
 
@@ -213,22 +213,22 @@ object H1Encoder {
         Left(H1Error.AmbiguousFraming("Transfer-Encoding requires chunked framing"))
       else validateBodyLength(body, framing)
     } else if (contentLengths.nonEmpty) {
-      H1Validation.parseContentLength(H1Validation.trimOWS(contentLengths.head)) match {
-        case Left(error)     => Left(error)
-        case Right(declared) =>
-          framing match {
-            case H1BodyFraming.Fixed(length)       =>
-              if (declared != length) Left(H1Error.AmbiguousFraming("Content-Length disagrees with framing"))
-              else validateBodyLength(body, framing)
-            case H1BodyFraming.Empty if isResponse =>
-              // A HEAD response is signalled by `Empty` framing plus a
-              // Content-Length describing the representation (RFC 9110 8.6);
-              // the transport emits exactly this shape.
-              validateBodyLength(body, framing)
-            case _                                 =>
-              Left(H1Error.AmbiguousFraming("Content-Length requires fixed framing"))
-          }
-      }
+      val raw      = H1Validation.trimOWS(contentLengths.head)
+      val declared = H1Validation.parseContentLength(raw)
+      if (declared < 0L) Left(H1Error.InvalidMessage("invalid Content-Length: '" + raw + "'"))
+      else
+        framing match {
+          case H1BodyFraming.Fixed(length)       =>
+            if (declared != length) Left(H1Error.AmbiguousFraming("Content-Length disagrees with framing"))
+            else validateBodyLength(body, framing)
+          case H1BodyFraming.Empty if isResponse =>
+            // A HEAD response is signalled by `Empty` framing plus a
+            // Content-Length describing the representation (RFC 9110 8.6);
+            // the transport emits exactly this shape.
+            validateBodyLength(body, framing)
+          case _                                 =>
+            Left(H1Error.AmbiguousFraming("Content-Length requires fixed framing"))
+        }
     } else validateBodyLength(body, framing)
 
   private def validateBodyLength(body: Chunk[Byte], framing: H1BodyFraming): Either[H1Error, Unit] =

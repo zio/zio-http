@@ -40,6 +40,17 @@ sealed abstract class H1Headers {
 
   def headerValues(name: String): List[String]
 
+  /**
+   * The first value of `name`, or `null` when absent. Materialises at most one
+   * value and never builds a `List`, so per-request lookups (`Host`,
+   * `Content-Length`, `Transfer-Encoding`, `Expect`) allocate nothing on the
+   * hit path. The `null` is a local sentinel; a field value is never null.
+   */
+  def firstHeaderValue(name: String): String | Null
+
+  /** How many fields are named `name`; allocation-free. */
+  def headerValueCount(name: String): Int
+
   def contains(name: String): Boolean
 
   /**
@@ -66,6 +77,26 @@ object H1Headers {
     def headerValues(name: String): List[String] =
       fields.collect { case H1Header(n, v) if n.equalsIgnoreCase(name) => v }
 
+    def firstHeaderValue(name: String): String | Null = {
+      var rest = fields
+      while (rest.nonEmpty) {
+        val field = rest.head
+        if (field.name.equalsIgnoreCase(name)) return field.value
+        rest = rest.tail
+      }
+      null
+    }
+
+    def headerValueCount(name: String): Int = {
+      var rest  = fields
+      var count = 0
+      while (rest.nonEmpty) {
+        if (rest.head.name.equalsIgnoreCase(name)) count += 1
+        rest = rest.tail
+      }
+      count
+    }
+
     def contains(name: String): Boolean = fields.exists(_.name.equalsIgnoreCase(name))
 
     def headerBlock: H1HeaderBlock = H1HeaderBlock.Empty
@@ -77,6 +108,10 @@ object H1Headers {
     def fields: List[H1Header] = block.fields
 
     def headerValues(name: String): List[String] = block.headerValues(name)
+
+    def firstHeaderValue(name: String): String | Null = block.firstValue(name)
+
+    def headerValueCount(name: String): Int = block.countOf(name)
 
     def contains(name: String): Boolean = block.contains(name)
 
@@ -200,25 +235,37 @@ private[h1] object H1Validation {
   def equalsIgnoreCase(a: String, b: String): Boolean =
     a.length == b.length && a.equalsIgnoreCase(b)
 
-  def parseContentLength(raw: String): Either[H1Error, Long] = {
-    if (raw.isEmpty) return Left(H1Error.InvalidMessage("invalid Content-Length: '" + raw + "'"))
+  /**
+   * Parses a non-negative decimal `Content-Length` value, returning `-1` when
+   * the value is empty, non-decimal or overflows. The sentinel replaces
+   * `Either[H1Error, Long]`: every failure maps to the same
+   * `H1Error.InvalidMessage("invalid Content-Length: '<raw>'")`, so the caller
+   * rebuilds it only on the (cold) error path instead of allocating a `Right`
+   * per request.
+   */
+  def parseContentLength(raw: String): Long = {
+    if (raw.isEmpty) return -1L
     var i      = 0
     var value  = 0L
     val length = raw.length
     while (i < length) {
       val c     = raw.charAt(i)
-      if (c < '0' || c > '9') return Left(H1Error.InvalidMessage("invalid Content-Length: '" + raw + "'"))
+      if (c < '0' || c > '9') return -1L
       val digit = (c - '0').toLong
-      if (value > (Long.MaxValue - digit) / 10L)
-        return Left(H1Error.InvalidMessage("invalid Content-Length: '" + raw + "'"))
+      if (value > (Long.MaxValue - digit) / 10L) return -1L
       value = value * 10L + digit
       i += 1
     }
-    Right(value)
+    value
   }
 
-  def parseChunkSize(raw: String): Either[H1Error, Long] = {
-    if (raw.isEmpty) return Left(H1Error.InvalidMessage("invalid chunk size: '" + raw + "'"))
+  /**
+   * Parses a hexadecimal chunk size, returning `-1` on an empty value, a
+   * non-hex digit or overflow. See [[parseContentLength]] for the sentinel
+   * contract; a real chunk size is never negative (zero is the terminal chunk).
+   */
+  def parseChunkSize(raw: String): Long = {
+    if (raw.isEmpty) return -1L
     var i     = 0
     var value = 0L
     while (i < raw.length) {
@@ -227,13 +274,12 @@ private[h1] object H1Validation {
         if (c >= '0' && c <= '9') (c - '0').toLong
         else if (c >= 'a' && c <= 'f') (c - 'a' + 10).toLong
         else if (c >= 'A' && c <= 'F') (c - 'A' + 10).toLong
-        else return Left(H1Error.InvalidMessage("invalid chunk size: '" + raw + "'"))
-      if ((value & 0xf000000000000000L) != 0L)
-        return Left(H1Error.InvalidMessage("invalid chunk size: '" + raw + "'"))
+        else return -1L
+      if ((value & 0xf000000000000000L) != 0L) return -1L
       value = (value << 4) | digit
       i += 1
     }
-    Right(value)
+    value
   }
 }
 

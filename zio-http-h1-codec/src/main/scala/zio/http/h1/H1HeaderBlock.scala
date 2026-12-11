@@ -68,6 +68,32 @@ final class H1HeaderBlock private[h1] (
     builder.result()
   }
 
+  /**
+   * The first value of the field named `name`, or `null` when the section has
+   * no such field; at most one value is materialised and no `List` is built.
+   * The `null` is a local sentinel with a single guard at every call site - a
+   * real field value is never null.
+   */
+  def firstValue(name: String): String | Null = {
+    var i = 0
+    while (i < nameOffsets.length) {
+      if (H1HeaderBlock.asciiEqualsIgnoreCase(bytes, nameOffsets(i), nameLengths(i), name)) return valueAt(i)
+      i += 1
+    }
+    null
+  }
+
+  /** How many fields are named `name`; allocation-free. */
+  def countOf(name: String): Int = {
+    var i     = 0
+    var count = 0
+    while (i < nameOffsets.length) {
+      if (H1HeaderBlock.asciiEqualsIgnoreCase(bytes, nameOffsets(i), nameLengths(i), name)) count += 1
+      i += 1
+    }
+    count
+  }
+
   def contains(name: String): Boolean = {
     var i     = 0
     var found = false
