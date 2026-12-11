@@ -50,7 +50,7 @@ import zio.http.codec._
  * @see
  *   [[https://zio.dev/zio-http/examples/server-sent-events-in-endpoints/ Server-Sent Events in Endpoints]]
  */
-final case class ServerSentEvent[T](
+case class ServerSentEvent[T](
   data: T,
   eventType: Option[String] = None,
   id: Option[String] = None,
@@ -91,16 +91,18 @@ final case class ServerSentEvent[T](
    * // "event: reading\ndata: temperature: 21\nid: 7\n\n"
    * }}}
    */
+  private[http] def isComment: Boolean = false
+
   def encodeWith(f: T => String): String = {
     val dataString: String = f(data)
 
     val dataLines: Array[String] = dataString.split("\n")
-    val isComment                = dataString.startsWith(":")
+    val comment                  = isComment
 
     val initialCapacity: Int =
       (
         // 6 for "data: ", the data itself, and the newlines
-        ((if (isComment) 0 else 6) + dataString.length + dataLines.length)
+        ((if (comment) 0 else 6) + dataString.length + dataLines.length)
         // 24 because 7 for "event: ", 1 for the newline, 16 for the event type itself
           + (if (eventType.isEmpty) 0 else 24)
           // 21 because 4 for "id: ", 1 for the newline, 16 for the id itself
@@ -124,7 +126,7 @@ final case class ServerSentEvent[T](
       sb.append('\n')
     }
     dataLines.foreach { line =>
-      if (isComment) sb.append(line).append('\n')
+      if (comment) sb.append(line).append('\n')
       else sb.append("data: ").append(line).append('\n')
     }
     id.foreach { i =>
@@ -319,5 +321,7 @@ object ServerSentEvent {
    * An event whose data is the comment `:heartbeat`. It is encoded as the
    * comment line `:heartbeat` followed by a blank line.
    */
-  val heartbeat: ServerSentEvent[String] = new ServerSentEvent(":heartbeat")
+  val heartbeat: ServerSentEvent[String] = new ServerSentEvent(":heartbeat") {
+    override private[http] def isComment: Boolean = true
+  }
 }
