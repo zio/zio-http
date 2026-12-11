@@ -489,6 +489,10 @@ object benchmarks extends Module {
     // API - same class of pre-existing dormant code as zio-http-example/zio-http-testkit per
     // Todo 7's findings). Only this todo's own new Scala-version-specific sources are compiled.
     override def sources = Task.Sources(r / "src" / "main" / "scala-3")
+    object test extends ScalaTests with ZioHttpTestModule {
+      override def moduleDeps = Seq(benchmarks.jvm())
+      override def sources    = Task.Sources(r / "src" / "test" / "scala-3")
+    }
   }
 }
 

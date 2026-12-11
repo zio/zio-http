@@ -307,7 +307,7 @@ final class H1Transport[Ctx](
                   writeError(output, 413, "Payload Too Large")
                   false
                 } else {
-                  val headers  = buildHeaders(h1request.headers)
+                  val headers  = H1Transport.buildHeaders(h1request.headers)
                   val proxy    = dispatch.resolveProxy(headers, peer, peerTrusted)
                   val request  = Request(
                     method,
@@ -385,17 +385,6 @@ final class H1Transport[Ctx](
         }
       case _                 => withScheme.host(hostHeader)
     }
-  }
-
-  private def buildHeaders(headers: H1Headers): Headers = {
-    val pairs   = H1ModelConversion.toFieldPairs(headers)
-    val builder = HeadersBuilder.make(pairs.length)
-    var index   = 0
-    while (index < pairs.length) {
-      builder.add(pairs(index)._1, pairs(index)._2)
-      index += 1
-    }
-    builder.build()
   }
 
   private def writeResponse(
@@ -716,6 +705,40 @@ object H1Transport {
    * once, downstream. `Trailer` goes too: request trailers are never forwarded
    * and responses never emit them.
    */
+  /**
+   * Materialises a decoded header section for the http model. The request
+   * decoder retains the section as a byte block, so the hot path wraps those
+   * arrays with `Headers.fromSlices` instead of building two `String`s per
+   * field. The codec rejects header-value bytes >= 0x80, so the section is
+   * ASCII (a strict subset of the UTF-8 `fromSlices` decodes) - the eager
+   * builder is kept as the fallback for constructed headers and as an oracle.
+   */
+  private[h1] def buildHeaders(headers: H1Headers): Headers =
+    if (headers.isSliceBacked) {
+      val block = headers.headerBlock
+      Headers.fromSlices(
+        IArray.unsafeFromArray(block.bytes),
+        IArray.unsafeFromArray(block.nameOffsets),
+        IArray.unsafeFromArray(block.nameLengths),
+        IArray.unsafeFromArray(block.valueOffsets),
+        IArray.unsafeFromArray(block.valueLengths),
+      ) match {
+        case Right(built) => built
+        case Left(_)      => buildHeadersEager(headers)
+      }
+    } else buildHeadersEager(headers)
+
+  private def buildHeadersEager(headers: H1Headers): Headers = {
+    val pairs   = H1ModelConversion.toFieldPairs(headers)
+    val builder = HeadersBuilder.make(pairs.length)
+    var index   = 0
+    while (index < pairs.length) {
+      builder.add(pairs(index)._1, pairs(index)._2)
+      index += 1
+    }
+    builder.build()
+  }
+
   private[h1] def stripFraming(pairs: List[(String, String)]): List[(String, String)] =
     pairs.filterNot { pair =>
       pair._1.equalsIgnoreCase("content-length") ||
