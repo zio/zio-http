@@ -455,11 +455,10 @@ final class H2Connection(
         // — retryable elsewhere), reusing the GOAWAY refusal path. The id
         // is consumed, so a later reuse trips the monotonicity check
         // instead of opening fresh. A refusal carries no stream to deliver
-        // to, so `deliverToStream` is skipped via the Option.
-        openStream(headers.streamId, onStream) match {
-          case Some(opened) => opened
-          case None         => return
-        }
+        // to, so `deliverOpenedFrame` returns early when the open yields null.
+        val opened = openStream(headers.streamId, onStream)
+        if (opened eq null) return
+        opened
       case _                                                       => existingStream(frame.streamId)
     }
 
@@ -812,7 +811,7 @@ final class H2Connection(
   private def openStream(
     streamId: Int,
     onStream: MuxStream[Int, H2Frame, H2Frame] => Unit,
-  ): Option[MuxStream[Int, H2Frame, H2Frame]] = {
+  ): MuxStream[Int, H2Frame, H2Frame] | Null = {
     if ((streamId & 1) == 0 || streamId <= highestStreamId)
       throw protocolError("Invalid client-initiated stream id: " + streamId)
 
@@ -825,7 +824,7 @@ final class H2Connection(
         // open is refused on the wire (retryable) instead of buffering
         // unboundedly or tearing the connection down.
         refuseStream(streamId)
-        None
+        null
       case opened                                                            =>
         val stream = toStream(opened)
         highestStreamId = streamId
@@ -861,7 +860,7 @@ final class H2Connection(
             throw error
         }
 
-        Some(stream)
+        stream
     }
   }
 

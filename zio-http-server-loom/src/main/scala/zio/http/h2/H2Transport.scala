@@ -290,7 +290,7 @@ final class H2Transport[Ctx](
   ): Unit = {
     // HEAD responses never carry a body (RFC 9110 9.3.2): headers close the stream.
     if (requestMethod == Method.HEAD) {
-      val responseHeaders = buildResponseHeaders(response, None, bodyIsEmpty = true)
+      val responseHeaders = buildResponseHeaders(response, -1L, bodyIsEmpty = true)
       writeResponseHeaders(stream, hpackCodec, connection, responseHeaders, endStream = true)
       return
     }
@@ -315,7 +315,7 @@ final class H2Transport[Ctx](
   ): Unit = {
     probeStreamOpen(stream)
     val bodyIsEmpty     = body.isEmpty
-    val responseHeaders = buildResponseHeaders(response, Some(body.length.toLong), bodyIsEmpty)
+    val responseHeaders = buildResponseHeaders(response, body.length.toLong, bodyIsEmpty)
     writeResponseHeaders(stream, hpackCodec, connection, responseHeaders, endStream = bodyIsEmpty)
 
     if (!bodyIsEmpty) {
@@ -363,7 +363,7 @@ final class H2Transport[Ctx](
     // A zero known length with no known chunk closes on HEADERS like an empty body.
     val bodyIsEmpty     = knownLength.contains(0L)
     val responseHeaders =
-      buildResponseHeaders(response, knownLength.toOption.filterNot(_ => bodyIsEmpty), bodyIsEmpty = bodyIsEmpty)
+      buildResponseHeaders(response, if (bodyIsEmpty) -1L else knownLength.getOrElse(-1L), bodyIsEmpty = bodyIsEmpty)
     writeResponseHeaders(stream, hpackCodec, connection, responseHeaders, endStream = bodyIsEmpty)
     if (bodyIsEmpty) return
 
@@ -563,20 +563,20 @@ final class H2Transport[Ctx](
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
     flowController: FlowController,
-    declaredLength: Option[Long],
+    declaredLength: Long,
     deadlineNanos: Long,
   ): Chunk[Byte] = {
     val maxBytes = connector.maxRequestBodySize
-    declaredLength.foreach { declared =>
-      if (declared > maxBytes) {
+    if (declaredLength != Long.MinValue) {
+      if (declaredLength > maxBytes) {
         // Declared over the cap: drain the wire (retaining nothing) so the
         // reset below cannot race trailing DATA delivery, then reset.
         discardRequestBody(stream, connection, flowController, deadlineNanos)
         resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
         throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
-      } else if (declared < 0L) {
+      } else if (declaredLength < 0L) {
         resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-        throw H2Transport.RequestBodyLengthMismatch(stream.id, declared, 0L)
+        throw H2Transport.RequestBodyLengthMismatch(stream.id, declaredLength, 0L)
       }
     }
 
@@ -728,44 +728,50 @@ final class H2Transport[Ctx](
   }
 
   /**
-   * Parses the declared request `content-length`, if any. Returns `Some(-1)`
-   * when the value is missing, malformed, or conflicts across duplicates, so
-   * every downstream comparison rejects it with `PROTOCOL_ERROR`. Uses a
-   * targeted single-name scan (`rawGetAll`, case-insensitive like the old
-   * `equalsIgnoreCase` walk) instead of materializing every header with
-   * `toList`; duplicate/conflict semantics are unchanged.
+   * Parses the declared request `content-length`, if any. Returns `-1L` when
+   * the value is malformed or conflicts across duplicates, so every downstream
+   * comparison rejects it with `PROTOCOL_ERROR`; returns `Long.MinValue` when
+   * no value is present. Uses a targeted single-name scan (`rawGetAll`,
+   * case-insensitive like the old `equalsIgnoreCase` walk) instead of
+   * materializing every header with `toList`; duplicate/conflict semantics are
+   * unchanged.
    */
-  private def declaredContentLength(headers: zio.http.Headers): Option[Long] = {
-    var result: Option[Long] = None
-    var conflict             = false
-    val values               = headers.rawGetAll(Header.ContentLength.name)
-    var index                = 0
+  private def declaredContentLength(headers: zio.http.Headers): Long = {
+    var result: Long = Long.MinValue
+    var conflict     = false
+    val values       = headers.rawGetAll(Header.ContentLength.name)
+    var index        = 0
     while (index < values.length) {
       values(index).toLongOption match {
         case Some(length) =>
-          if (result.exists(_ != length)) conflict = true
-          result = Some(length)
+          // Long.MinValue is the absent sentinel and can never be a real
+          // length, so a header that parses to it is malformed.
+          if (length == Long.MinValue) conflict = true
+          else {
+            if (result != Long.MinValue && result != length) conflict = true
+            result = length
+          }
         case None         => conflict = true
       }
       index += 1
     }
-    if (conflict) Some(-1L)
+    if (conflict) -1L
     else result
   }
 
   private def checkEmptyBodyLength(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
-    declaredLength: Option[Long],
+    declaredLength: Long,
   ): Unit =
-    declaredLength.foreach { declared =>
-      if (declared != 0L) {
-        if (declared > connector.maxRequestBodySize) {
+    if (declaredLength != Long.MinValue) {
+      if (declaredLength != 0L) {
+        if (declaredLength > connector.maxRequestBodySize) {
           resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
           throw H2Transport.RequestBodyTooLarge(stream.id, connector.maxRequestBodySize)
         } else {
           resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-          throw H2Transport.RequestBodyLengthMismatch(stream.id, declared, 0L)
+          throw H2Transport.RequestBodyLengthMismatch(stream.id, declaredLength, 0L)
         }
       }
     }
@@ -773,13 +779,13 @@ final class H2Transport[Ctx](
   private def checkReceivedLength(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
-    declaredLength: Option[Long],
+    declaredLength: Long,
     received: Long,
   ): Unit =
-    declaredLength.foreach { declared =>
-      if (declared != received) {
+    if (declaredLength != Long.MinValue) {
+      if (declaredLength != received) {
         resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-        throw H2Transport.RequestBodyLengthMismatch(stream.id, declared, received)
+        throw H2Transport.RequestBodyLengthMismatch(stream.id, declaredLength, received)
       }
     }
 
@@ -962,7 +968,7 @@ final class H2Transport[Ctx](
 
   private def buildResponseHeaders(
     response: Response,
-    contentLength: Option[Long],
+    contentLength: Long,
     bodyIsEmpty: Boolean,
   ): List[HeaderField] = {
     val builder = List.newBuilder[HeaderField]
@@ -971,13 +977,8 @@ final class H2Transport[Ctx](
     val normalizedResponse =
       if (bodyIsEmpty) response
       else if (response.headers.has(Header.ContentLength.name)) response
-      else
-        contentLength match {
-          // Known length (materialized chunk or stream metadata): advertise it.
-          // Unknown length: stream until END_STREAM with no Content-Length.
-          case Some(length) => response.addHeader(Header.ContentLength(length))
-          case None         => response
-        }
+      else if (contentLength >= 0L) response.addHeader(Header.ContentLength(contentLength))
+      else response
 
     val headers = normalizedResponse.headers.toList
     var index   = 0
