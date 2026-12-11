@@ -47,15 +47,25 @@ private[h1] final case class H1ParsedTrailers(headers: H1Headers, next: Int)
 final class H1Decoder(
   val limits: H1Limits = H1Limits.Default,
   onHead: H1Head => BodyPolicy = _ => BodyPolicy.Buffer,
-  bodySink: H1BodySink = null,
 ) {
 
   /**
    * The framing policy for request bodies. The default reproduces the strict
    * pre-streaming rules; the Loom server installs a sink backed by the pure
    * `H1StreamMachine`, which then owns legality, caps and trailer validation.
+   *
+   * Kept out of the constructor so the public signature never mentions the
+   * `private[h1]` [[H1BodySink]] SPI; install it with [[withBodySink]].
    */
-  private val sink: H1BodySink = if (bodySink == null) H1BodySink.assembling(limits) else bodySink
+  private[h1] var bodySink: H1BodySink = H1BodySink.assembling(limits)
+
+  /**
+   * Installs `sink` as the body framing policy; returns `this` for chaining.
+   */
+  private[h1] def withBodySink(sink: H1BodySink): H1Decoder = {
+    bodySink = sink
+    this
+  }
 
   private val CR: Byte = 13
   private val LF: Byte = 10
@@ -254,7 +264,7 @@ final class H1Decoder(
         // The head event hands framing resolution to the sink: it decides the
         // framing (and rejects ambiguous framing / an illegal Expect) with the
         // same rules the pure machine applies.
-        val head      = sink.onEvent(H1BodyEvent.Head(method, currentHeaders))
+        val head      = bodySink.onEvent(H1BodyEvent.Head(method, currentHeaders))
         val headError = firstFailure(head)
         if (headError.isDefined) Left(headError.get)
         else {
@@ -292,7 +302,7 @@ final class H1Decoder(
     if (available < bodyLength) Right(false)
     else {
       val length    = bodyLength.toInt
-      val decisions = sink.onEvent(H1BodyEvent.Data(length))
+      val decisions = bodySink.onEvent(H1BodyEvent.Data(length))
       firstFailure(decisions) match {
         case Some(error) => Left(error)
         case None        =>
@@ -317,7 +327,7 @@ final class H1Decoder(
             case Left(error) => Left(error)
             case Right(size) =>
               // The sink owns the chunk caps (per-chunk and cumulative).
-              firstFailure(sink.onEvent(H1BodyEvent.ChunkSize(size))) match {
+              firstFailure(bodySink.onEvent(H1BodyEvent.ChunkSize(size))) match {
                 case Some(error) => Left(error)
                 case None        =>
                   if (size == 0L) {
@@ -347,11 +357,11 @@ final class H1Decoder(
       else {
         // Data then ChunkEnd, exactly at the existing scan points; the sink
         // decides whether the chunk was legal.
-        val data    = sink.onEvent(H1BodyEvent.Data(chunkRemaining.toInt))
+        val data    = bodySink.onEvent(H1BodyEvent.Data(chunkRemaining.toInt))
         val dataErr = firstFailure(data)
         if (dataErr.isDefined) Left(dataErr.get)
         else {
-          val chunkEndErr = firstFailure(sink.onEvent(H1BodyEvent.ChunkEnd))
+          val chunkEndErr = firstFailure(bodySink.onEvent(H1BodyEvent.ChunkEnd))
           if (chunkEndErr.isDefined) Left(chunkEndErr.get)
           else {
             if (!discardBody) {
@@ -382,7 +392,7 @@ final class H1Decoder(
           // The whole section is handed to the sink, which owns trailer
           // validation (announcement, bounds, framing headers).
           val parsed    = trailerFields.toList
-          val decisions = sink.onEvent(H1BodyEvent.EndWithTrailers(parsed, trailerSectionBytes))
+          val decisions = bodySink.onEvent(H1BodyEvent.EndWithTrailers(parsed, trailerSectionBytes))
           firstFailure(decisions) match {
             case Some(error) => Left(error)
             case None        =>
@@ -486,7 +496,7 @@ final class H1Decoder(
     // Tell the sink the message is dead before the decoder drops every
     // per-message accumulator: the framing policy can then record its terminal
     // state (the machine abort) without ever seeing the next message.
-    sink.onEvent(H1BodyEvent.Abort(error))
+    bodySink.onEvent(H1BodyEvent.Abort(error))
     poisonedFlag = true
     start = 0
     end = 0

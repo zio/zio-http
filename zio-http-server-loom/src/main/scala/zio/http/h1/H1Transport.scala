@@ -188,8 +188,7 @@ final class H1Transport[Ctx](
     val decoder    = new H1Decoder(
       limits,
       head => onHead(head, output, decisions, bodySink),
-      bodySink,
-    )
+    ).withBodySink(bodySink)
     // One adaptive read buffer per connection, reused across keep-alive
     // requests: small for the common case, grown while a message needs more
     // bytes, then released once the connection is caught up.

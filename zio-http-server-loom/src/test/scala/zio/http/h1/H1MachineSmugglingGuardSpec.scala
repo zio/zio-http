@@ -155,7 +155,7 @@ object H1MachineSmugglingGuardSpec extends ZIOSpecDefault {
 
   private def machineDecoder(): (H1Decoder, H1MachineSink) = {
     val sink = new H1MachineSink(limits)
-    (new H1Decoder(limits, _ => BodyPolicy.Buffer, sink), sink)
+    (new H1Decoder(limits, _ => BodyPolicy.Buffer).withBodySink(sink), sink)
   }
 
   override def spec =

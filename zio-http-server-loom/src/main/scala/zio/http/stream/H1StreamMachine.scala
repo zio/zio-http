@@ -31,9 +31,9 @@ import zio.http.h1.{H1BodyFraming, H1Error, H1Framing, H1Header, H1Headers, H1Li
  * bound in [[H1Limits]] and defaults to unlimited, so the machine is unchanged
  * for callers that only pass limits.
  */
-final class H1StreamMachine(
-  val limits: H1Limits = H1Limits.Default,
-  val maxBodyBytes: Long = Long.MaxValue,
+private[http] final class H1StreamMachine(
+  private[stream] val limits: H1Limits = H1Limits.Default,
+  private[stream] val maxBodyBytes: Long = Long.MaxValue,
 ) extends StreamMachine[H1State, In, Out] {
 
   private val MaxDemand = 65536
@@ -61,6 +61,10 @@ final class H1StreamMachine(
     if (state.closed) Transition(state, Nil)
     else Transition(state.copy(phase = Phase.Closed), Nil)
 
+  /**
+   * Bytes the machine will accept next; advisory in this release (no production
+   * reader consults it yet, reads are retention-bounded).
+   */
   def demand(state: H1State): Int =
     if (state.closed) 0
     else

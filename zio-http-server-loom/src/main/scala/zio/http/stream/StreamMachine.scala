@@ -26,9 +26,9 @@ import zio.http.h2.H2Error
  * implicit stream whose remote half closes when the framed request body ends
  * and whose local half closes when the single response is written.
  */
-sealed trait Phase extends Product with Serializable
+private[http] sealed trait Phase extends Product with Serializable
 
-object Phase {
+private[http] object Phase {
 
   /** No head has been read yet (RFC 9113 "idle"). */
   case object Idle extends Phase
@@ -56,7 +56,7 @@ object Phase {
  * RST_STREAM, local+remote completion) or `Failed` (a [[StreamError]] value).
  * Terminal states absorb every further event, which makes close idempotent.
  */
-sealed trait StreamState extends Product with Serializable {
+private[http] sealed trait StreamState extends Product with Serializable {
   def phase: Phase
 
   /** Body bytes accepted from the peer so far. */
@@ -67,9 +67,9 @@ sealed trait StreamState extends Product with Serializable {
    */
   def failure: Option[StreamError]
 
-  final def closed: Boolean = failure.isDefined || phase == Phase.Closed || phase == Phase.Failed
+  private[stream] final def closed: Boolean = failure.isDefined || phase == Phase.Closed || phase == Phase.Failed
 
-  final def failed: Boolean = failure.isDefined
+  private[stream] final def failed: Boolean = failure.isDefined
 }
 
 /**
@@ -79,22 +79,22 @@ sealed trait StreamState extends Product with Serializable {
  * [[In.ChunkSize]] with exactly that many [[In.Data]] bytes and an
  * [[In.ChunkEnd]], then finish with `ChunkSize(0)` and [[In.EndWithTrailers]].
  */
-final case class H1State(
+private[http] final case class H1State(
   phase: Phase,
-  method: String,
+  private[stream] method: String,
   framing: zio.http.h1.H1BodyFraming,
-  remaining: Long,
-  chunkRemaining: Long,
-  chunksStarted: Int,
-  inChunk: Boolean,
-  sawTerminalChunk: Boolean,
+  private[stream] remaining: Long,
+  private[stream] chunkRemaining: Long,
+  private[stream] chunksStarted: Int,
+  private[stream] inChunk: Boolean,
+  private[stream] sawTerminalChunk: Boolean,
   bodyBytes: Long,
-  announcedTrailers: Set[String],
+  private[stream] announcedTrailers: Set[String],
   expectContinue: Boolean,
   failure: Option[StreamError],
 ) extends StreamState
 
-object H1State {
+private[http] object H1State {
   val initial: H1State =
     H1State(
       phase = Phase.Idle,
@@ -116,15 +116,15 @@ object H1State {
  * H2 state: RFC 9113 section 5.1 phase plus per-stream and connection send
  * windows and an optional receive window (see [[H2StreamConfig]]).
  */
-final case class H2State(
+private[http] final case class H2State(
   phase: Phase,
-  streamId: Int,
-  sendWindow: Long,
-  connectionSendWindow: Long,
+  private[stream] streamId: Int,
+  private[stream] sendWindow: Long,
+  private[stream] connectionSendWindow: Long,
   receiveWindow: Long,
-  declaredLength: Option[Long],
+  private[stream] declaredLength: Option[Long],
   bodyBytes: Long,
-  draining: Boolean,
+  private[stream] draining: Boolean,
   failure: Option[StreamError],
 ) extends StreamState
 
@@ -138,9 +138,9 @@ final case class H2State(
  * translate `H2Frame` into `H2Headers`/`Data`/`H2Trailers`/`WindowUpdate`/
  * `GoAway`/`Abort`.
  */
-sealed trait In extends Product with Serializable
+private[http] sealed trait In extends Product with Serializable
 
-object In {
+private[http] object In {
 
   /** H1 request head: the machine resolves Content-Length/chunked itself. */
   final case class H1Head(method: String, headers: H1Headers) extends In
@@ -185,9 +185,9 @@ object In {
  * One outbound effect the driver must perform. The machine never writes; it
  * returns values and the transport turns them into bytes/frames.
  */
-sealed trait Out extends Product with Serializable
+private[http] sealed trait Out extends Product with Serializable
 
-object Out {
+private[http] object Out {
 
   /** H1 interim `100 Continue` (only when the body will actually be read). */
   case object Continue100 extends Out
@@ -218,9 +218,9 @@ object Out {
 }
 
 /** Where an H2 error applies: one stream or the whole connection. */
-sealed trait ErrorScope extends Product with Serializable
+private[http] sealed trait ErrorScope extends Product with Serializable
 
-object ErrorScope {
+private[http] object ErrorScope {
   case object Stream     extends ErrorScope
   case object Connection extends ErrorScope
 }
@@ -232,7 +232,7 @@ object ErrorScope {
  * status mapping (417/413/400) exactly. H2 errors keep the RFC 9113 code and
  * its scope, which decides RST_STREAM versus GOAWAY.
  */
-sealed trait StreamError extends Product with Serializable {
+private[http] sealed trait StreamError extends Product with Serializable {
   def message: String
   def h1Error: Option[H1Error]
   def h2Code: Option[H2Error.Code]
@@ -249,7 +249,7 @@ sealed trait StreamError extends Product with Serializable {
     }
 }
 
-object StreamError {
+private[http] object StreamError {
   final case class H1(error: H1Error) extends StreamError {
     def message: String              = error.message
     def h1Error: Option[H1Error]     = Some(error)
@@ -270,8 +270,8 @@ object StreamError {
  * `state.failure` carries the error value; `out` is the ordered list of effects
  * the driver must apply. No exception path exists.
  */
-final case class Transition[S <: StreamState, O <: Out](state: S, out: List[O]) {
-  def error: Option[StreamError] = state.failure
+private[http] final case class Transition[S <: StreamState, O <: Out](state: S, out: List[O]) {
+  private[stream] def error: Option[StreamError] = state.failure
 }
 
 /**
@@ -287,13 +287,20 @@ final case class Transition[S <: StreamState, O <: Out](state: S, out: List[O]) 
  *   - `onLocalEnd` is fed by the driver once the response has been written; it
  *     closes the local half without inventing an inbound frame.
  */
-trait StreamMachine[S <: StreamState, I <: In, O <: Out] {
+private[http] trait StreamMachine[S <: StreamState, I <: In, O <: Out] {
   def initial: S
 
   def onFrame(state: S, frame: I): Transition[S, O]
 
   def onLocalEnd(state: S): Transition[S, O]
 
+  /**
+   * Inbound body demand: bytes the machine wants next.
+   *
+   * Advisory in this release: no production reader consults it yet (H1 reads
+   * are retention-bounded, H2 credit is `FlowController`-owned). `0` means
+   * "stop reading".
+   */
   def demand(state: S): Int
 
   def isClosed(state: S): Boolean = state.closed
