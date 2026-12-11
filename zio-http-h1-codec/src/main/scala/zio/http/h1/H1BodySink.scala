@@ -250,11 +250,11 @@ private[h1] object H1BodySink {
       more > limits.maxUndecodedBytes.toLong || seen > limits.maxUndecodedBytes.toLong - more
 
     private def validateExpect(headers: H1Headers): Either[H1Error, Boolean] = {
-      val values = headers.headerValues("Expect")
-      if (values.isEmpty) Right(false)
-      else if (values.length != 1) Left(H1Error.UnsupportedExpectation("multiple Expect headers"))
-      else if (H1Validation.equalsIgnoreCase(H1Validation.trimOWS(values.head), "100-continue")) Right(true)
-      else Left(H1Error.UnsupportedExpectation("unsupported Expect value: '" + values.head + "'"))
+      val expect = headers.firstHeaderValue("Expect")
+      if (expect == null) Right(false)
+      else if (headers.headerValueCount("Expect") != 1) Left(H1Error.UnsupportedExpectation("multiple Expect headers"))
+      else if (H1Validation.equalsIgnoreCase(H1Validation.trimOWS(expect), "100-continue")) Right(true)
+      else Left(H1Error.UnsupportedExpectation("unsupported Expect value: '" + expect + "'"))
     }
 
     private def announcedTrailerNames(headers: H1Headers): Set[String] = {
