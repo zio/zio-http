@@ -187,7 +187,7 @@ private[codec] object EncoderDecoder {
       decodeStatus(status, inputsBuilder.status)
       decodeMethod(method, inputsBuilder.method)
       decodeHeaders(headers, inputsBuilder.header)
-      decodeBody(config, body, inputsBuilder.content).as(constructor(inputsBuilder))
+      decodeBody(config, headers, body, inputsBuilder.content).as(constructor(inputsBuilder))
     }
 
     override def encodeWith[Z](config: CodecConfig, value: Value, outputTypes: Chunk[MediaTypeWithQFactor])(
@@ -276,11 +276,32 @@ private[codec] object EncoderDecoder {
           },
       )
 
-    private def decodeBody(config: CodecConfig, body: Body, inputs: Array[Any])(implicit
+    private def decodeBody(config: CodecConfig, headers: Headers, body: Body, inputs: Array[Any])(implicit
       trace: Trace,
     ): Task[Unit] = {
-      val isNonMultiPart = inputs.length < 2
-      if (isNonMultiPart) {
+      // The body's content type is authoritative, but in-process requests may
+      // carry the Content-Type header without it being copied to the body.
+      val contentType =
+        body.contentType.orElse(headers.header(Header.ContentType).map(Body.ContentType.fromHeader))
+
+      // Any multipart subtype uses the same boundary-delimited framing.
+      val isMultiPart = contentType.exists(_.mediaType.mainType.equalsIgnoreCase("multipart"))
+
+      if (isMultiPart && inputs.nonEmpty) {
+        // Attach the resolved content type so a header-only Content-Type can
+        // supply the boundary to the multipart parser. Some bodies, such as
+        // Body.empty, ignore the attachment, so check the boundary on the body
+        // that will actually be parsed.
+        val multipartBody = contentType.fold(body)(body.contentType)
+        multipartBody.boundary match {
+          case Some(_) =>
+            decodeForm(multipartBody.asMultipartFormStream, inputs, config) *> check(inputs)
+          case None    =>
+            ZIO.fail(
+              HttpCodecError.MalformedBody("Multipart body is missing a boundary in its Content-Type"),
+            )
+        }
+      } else if (inputs.length <= 1) {
         val codecs = flattened.content
 
         // noinspection SimplifyUnlessInspection
@@ -295,8 +316,11 @@ private[codec] object EncoderDecoder {
             )
         }
       } else {
-        // multi-part
-        decodeForm(body.asMultipartFormStream, inputs, config) *> check(inputs)
+        ZIO.fail(
+          HttpCodecError.MalformedBody(
+            s"Expected a multipart body with ${inputs.length} parts, but found ${contentType.fold("no Content-Type")(_.mediaType.fullType)}",
+          ),
+        )
       }
     }
 
@@ -324,7 +348,7 @@ private[codec] object EncoderDecoder {
         for (i <- 0 until inputs.length) {
           if (inputs(i) == null)
             throw HttpCodecError.MalformedBody(
-              s"Missing multipart/form-data field (${Try(nameByIndex(i))}",
+              s"Missing multipart/form-data field (${Try(nameByIndex(i))})",
             )
         }
       }
