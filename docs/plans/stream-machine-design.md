@@ -1,25 +1,51 @@
-# One stream machine for H1 and H2 (design 6 spike)
+# One stream machine for H1 and H2 (design 6, as built)
 
 ## Objective
 
-Prove that the inbound half of an HTTP stream can be expressed once — as a pure,
-total state machine — and that H1's `Content-Length`/chunked framing is the
-degenerate case of the RFC 9113 stream lifecycle plus flow control.
+Express the inbound half of an HTTP stream once — as a pure, total state
+machine — and treat H1's `Content-Length`/chunked framing as the degenerate case
+of the RFC 9113 stream lifecycle plus flow control.
 
-This spike delivers:
+The spike proved the shape; the `sm058-*` stack wired it into both engines. This
+document is now the **as-built** description: who owns what, what the machines
+decide, what deliberately stayed in the engines, and where the implementation
+deviates from the original design.
 
-- `zio.http.stream.StreamMachine` with `onFrame`, `demand`, `isClosed`, plus an
-  explicit `onLocalEnd` for the response half.
-- `H1StreamMachine` and `H2StreamMachine`: pure implementations with no socket,
-  thread, clock or lock.
-- A differential corpus that feeds today's H1 framings and H2 frame sequences
-  through the machines and asserts today's terminal phases and errors.
-- Model/property tests that cross every reachable `(state, event)` pair.
+Status: adopted. `H1Transport` feeds `H1StreamMachine` through the
+`H1MachineSink` SPI; `H2Connection`/`H2Transport` feed `H2StreamMachine` through
+`H2StreamLifecycle`. The machines decide protocol legality; every socket,
+thread, lock, clock and byte on the wire still belongs to an engine.
 
-Non-goals: rewiring `H1Transport` or `H2Connection`, changing public APIs,
-touching response encoding, HPACK, timers, TLS or the Loom listener.
+## As built: ownership map
 
-Status: prototype, compile- and test-green, **not wired into either transport**.
+| concern | owner |
+|---|---|
+| H1 framing legality (`Content-Length` vs chunked, duplicates, unknown codings), body caps, chunk-size/chunk-data agreement, trailer announcement and bounds, `Expect: 100-continue` legality, 413/417/400 mapping | `H1StreamMachine`, fed by `H1MachineSink` from the decoder's body events |
+| H1 request lifecycle effects (`Continue100`, `EndStream`, `Trailers`, `Respond`, `CloseConnection`) | `H1StreamMachine` `Out`, applied by `H1Transport` |
+| H2 inbound framing/classification (initial vs trailer HEADERS), remote `END_STREAM`, per-stream phase, local end | `H2StreamMachine`, through `H2StreamLifecycle` |
+| H2 request-body assembly, `maxRequestBodySize`, reset codes on cap/mismatch | `H2Transport` (`readRequestBody`/`discardRequestBody`) |
+| H1 head-first routing, body policy (`Buffer`/`Discard`), sequential turn loop, keep-alive | `H1Transport` + `H1Decoder` |
+| H1 byte scanner, header/line parsing, `Host`/`Expect` validation, chunk CRLF scanning, adaptive read buffer | `H1Decoder` |
+| Connection framing loop, preface, SETTINGS, `highestStreamId`, GOAWAY, mux capacity and `isClosed` | `H2Connection` |
+| HPACK decode order (reader thread) and encode order (write lock), CONTINUATION assembly and its caps | `H2Connection` + `hpack` |
+| PRIORITY (ignored), RST tolerance bookkeeping for closed streams | `H2Connection` |
+| Timers: idle, header-fragment, body time-to-complete, whole-request | `H2ConnectionControl` (Loom virtual threads, shared write lock) |
+| Inbound queue backpressure / shedding a stream that stops draining | `H2Connection.offerInbound` |
+| Receive windows (charged, enforced, credited) and their thresholds | `FlowController`, emitted by `H2Connection.writeWindowUpdates` |
+| Send windows (connection + stream) and the park | `FlowController.consumeSendWindow`, driven by `H2Transport` |
+| Response encoding, framing headers, chunked body writing, SSE flush, access log | `H1Transport` / `H2Transport` (`StreamSender`) |
+| TLS/ALPN selection, listener, sockets, virtual threads | `TcpListener` and the engines |
+
+Two rules keep the split honest:
+
+1. **One inbox per stream.** A stream's machine is fed from exactly one place
+   per direction: the connection reader for inbound frames
+   (`H2StreamLifecycle.onInbound`), the stream's own handler thread for the
+   local end (`onLocalEnd`). `AtomicReference` `updateAndGet` makes the pure
+   transition safe to re-run on a CAS retry.
+2. **Machines decide, engines write.** No `Out` writes a byte. `Out` is an
+   ordered effect list the driver applies; the machine has no socket, lock,
+   clock or thread.
 
 ## The trait as implemented
 
@@ -108,7 +134,7 @@ and `0` after the terminal chunk.
 | END_STREAM observed | `Out.EndStream` | request complete |
 | stream error | `Out.ResetStream(code)` | RST_STREAM |
 | connection error | `Out.GoAway(id, code) + Out.CloseConnection` | GOAWAY then close |
-| receive window consumed | `Out.WindowUpdate(n)` | only when receive flow control is enabled |
+| receive window consumed | `Out.WindowUpdate(n)` | modelled, but not used in production (`autoWindowUpdate = false`; `FlowController` owns the wire credit) |
 
 Phases are exact: `Idle` before HEADERS, `Open` after non-END_STREAM HEADERS,
 `HalfClosedRemote` on peer END_STREAM, `HalfClosedLocal` after the response,
@@ -119,6 +145,49 @@ id fails the stream with `REFUSED_STREAM` and closes the connection.
 `demand` is bounded by the receive window, the body cap and one frame.
 `sendDemand` is bounded by both send windows and one frame; `0` is exactly the
 `FlowController.consumeSendWindow` park condition.
+
+## Receive flow control: ownership and thresholds
+
+The machine models a receive window, but the **production** window is owned by
+`FlowController`, because credit has to be granted from a single accounting
+site that survives across batches and streams:
+
+| step | where | detail |
+|---|---|---|
+| advertise | `H2Connection.settingsFor` | `INITIAL_WINDOW_SIZE` from `Http2Config` (default 65535); no connection-level `WINDOW_UPDATE` at setup |
+| enforce on arrival | `H2Connection.chargeInboundData` → `FlowController.onDataReceived` | padded wire length (`payload + padLength + 1`); stream overrun → `RST_STREAM(FLOW_CONTROL_ERROR)`, connection overrun → `GOAWAY(FLOW_CONTROL_ERROR)`; windows clamp at zero, never negative |
+| record on dequeue | `H2Transport.readRequestBody` / `discardRequestBody`, `H2Connection.discardClosedStreamData` → `FlowController.onDataDequeued` | credit is computed when bytes leave the mux queue, never when a handler looks at them; a slow handler cannot stall the peer |
+| claim an increment | `FlowController.takeStreamCredit` / `takeConnectionCredit` | half a window: 32768 per stream (clamped to the advertised window, so a configured window smaller than 32768 still credits) and 32768 at the connection level; the window is restored **when the increment is claimed**, before the write |
+| write it | `H2Connection.writeWindowUpdates` | one lock acquisition and one flush for the whole dequeue batch; the single WINDOW_UPDATE send site |
+
+Three invariants fall out and are pinned by tests:
+
+1. **Bounded write amplification.** At most one per-stream `WINDOW_UPDATE` per
+   dequeue batch and one per 32768 bytes; a peer that fragments a body into
+   1-byte DATA frames gets one credit frame per ~32768 DATA frames
+   (`H2WindowUpdateFloodBoundSpec`).
+2. **No stall.** A compliant peer always holds at least half a window of
+   allowance; the longest a due increment can wait is one dequeue batch, because
+   the read loop emits at batch end before it blocks again. The 1 MiB upload
+   over 16 KiB frames (`H2UploadBeyondAdvertisedWindowSpec`,
+   `H2WindowUpdateLoadSpec`) and the 256 KiB 1-byte trickle both complete.
+3. **No credit after the stream's end.** A batch that carried the peer's
+   `END_STREAM` emits connection credit only; the stream's remaining credit is
+   already in the connection pool, so nothing is lost and no per-stream
+   `WINDOW_UPDATE` follows a half-closed(remote) stream.
+
+The connection window is the RFC default 65535 as seen by the peer (no setup
+frame), so connection credit fires at 32768 — half of what the peer can spend —
+while 1 MiB is only the *tolerance* ceiling for a non-compliant peer. Feeding
+that pool from per-stream emissions (the first implementation) deadlocked as
+soon as every stream stayed under its own half-window threshold: see
+`docs/plans/load-evidence.md`.
+
+`FlowController` also owns the inbound-queue bound's counterpart on the reader
+side: `H2Connection.offerInbound` waits for queue space (bounded, spin then
+park) instead of failing the connection when a peer spends a byte window on
+many small frames, and sheds only that stream with `ENHANCE_YOUR_CALM` if the
+handler never drains it.
 
 ## Special cases
 
@@ -132,7 +201,7 @@ id fails the stream with `REFUSED_STREAM` and closes the connection.
 | **GOAWAY** | no equivalent (`Connection: close` is connection-level) | streams above `lastStreamId` refused, others drain | per-stream `draining` / `REFUSED_STREAM` |
 | **100-continue** | sent before the next read, only for a pending body and a non-close rejection | no interim response | `Out.Continue100` |
 | **peer RST on closed/unknown stream** | n/a | tolerated via `highestStreamId` bookkeeping | connection-level; outside a per-stream machine |
-| **window exhaustion** | read window is the retention bound | send-only `FlowController` parks the VT; no receive window | send window modelled; receive window optional |
+| **window exhaustion** | read window is the retention bound | `FlowController` parks the writer on the send side and credits the receive side at half-window batches | send window modelled by the machine; receive window owned by `FlowController` (machine window stays unlimited) |
 
 ## Error model
 
@@ -221,7 +290,7 @@ stack trace. Drivers decide what to log; the machine stays silent.
 
 ## Tests
 
-New specs under `zio-http-server-loom/src/test/scala/zio/http/stream/`:
+Machine specs, unchanged by the adoption:
 
 | spec | what it pins |
 |---|---|
@@ -229,7 +298,21 @@ New specs under `zio-http-server-loom/src/test/scala/zio/http/stream/`:
 | `H2StreamMachineSpec` (31 tests) | RFC phases, half-close both ways, content-length rules, send/receive windows, trailers, RST/EOF/GOAWAY, connection-scope errors, idempotent close |
 | `StreamMachineModelSpec` (6 tests) | 6 states × 14 events per protocol are defined and terminal-safe; determinism; close absorption; split-invariance properties |
 
-74 new tests in total.
+Adoption and receive-flow-control specs added by the stack:
+
+| spec | what it pins |
+|---|---|
+| `H1BodySinkEventsSpec` (h1-codec) | every decoder body event fires once per scanned unit; the default sink reproduces `H1Request` byte-for-byte |
+| `H1MachineSinkAdapterSpec` | event → `In` → `Out` → sink decision round-trip |
+| `H1StreamingBodySpec`, `H1MachineSmugglingGuardSpec`, `H1MachineLifecycleSpec` | incremental H1 bodies, the smuggling corpus through the machine path, and `Continue100`/`EndStream`/`Trailers`/`Respond`/`CloseConnection` applied from `Out` |
+| `H2MachineOutboundAdoptionSpec` | response + terminal trailers lifecycle with the machine deciding the local end |
+| `H2ReceiveWindowAccountingSpec` | charged at wire size, windows clamp at zero, credit at dequeue only, credit ≤ consumed, RST true-up |
+| `H2WindowUpdateEmissionSpec` | the wire side: half-window credit, setup has no connection WU, no per-stream WU after `END_STREAM` |
+| `H2UploadBeyondAdvertisedWindowSpec` | 1 MiB upload completes against a window-honouring peer (the 64 KiB stall stays fixed) |
+| `H2WindowUpdateFloodBoundSpec` (3 tests) | 256 KiB 1-byte trickle completes; WU : DATA amortisation bound; no per-stream WU after `END_STREAM`; credit threshold never exceeds the advertised window |
+| `H2WindowUpdateLoadSpec` (2 tests) | reproducible 1 MiB single-stream and 8 × 1 MiB concurrent-stream evidence (numbers in `docs/plans/load-evidence.md`) |
+
+`serverLoom` at this tip: **649 tests**, 0 failures.
 
 Head-only H1 cases are cross-checked against `H1Framing.resolve` as an oracle,
 so the machine and the shipped codec cannot drift on framing without a test
@@ -239,6 +322,7 @@ Commands:
 
 ```bash
 ./mill 'serverLoom.jvm[3.9.0].test.testForked'
+./mill 'h1Codec.jvm[3.9.0].test.testForked'
 ./mill mill.scalalib.scalafmt/checkFormatAll
 ```
 
@@ -247,11 +331,15 @@ Commands:
 - H1 framing resolution: the machine calls the real `H1Framing.resolve` and the
   real `H1Limits`/`H1Error` types; no copy of the rules.
 - Fixed and chunked body accounting, trailer validation, `Expect` handling and
-  the 413/417/400 mapping.
+  the 413/417/400 mapping — applied to the wire through `H1MachineSink`.
 - H2 phases, half-close, RST/EOF/GOAWAY and content-length rules.
 - Send-window accounting and the `0` demand/park condition.
 - Backpressure as a single integer, independent of the driver (blocking Loom
   read vs future event-loop interest change).
+- Receive-side credit: the machine's window model was the right shape, but the
+  enforced window and the WU send site stayed in `FlowController` /
+  `H2Connection` (see the receive-flow-control section above) because one
+  accounting site has to span batches and streams.
 
 ## What did NOT map
 
@@ -262,10 +350,10 @@ Commands:
    framing error is connection-fatal; H2 errors are stream-local RSTs. The
    shared `Out` can express both, but a single policy cannot: H1 will always
    close where H2 resets.
-3. **Inbound H2 flow control does not exist today.** `FlowController` is
-   send-only and the server never sends a receive-side `WINDOW_UPDATE`. The
-   machine models a receive window, defaulted to unlimited so behaviour is
-   unchanged; enabling it is new wire behaviour, not a refactor.
+3. **Inbound H2 flow control is not machine-owned.** `FlowController` owns the
+   enforced receive windows and `H2Connection.writeWindowUpdates` is the only
+   emission site; the machine's own `receiveWindow` stays unlimited so the two
+   do not double count. See "Receive flow control: ownership and thresholds".
 4. **H2 204/304 has no body suppression today.** H1 suppresses it in
    `H1Transport.writeResponse`; H2 sends whatever the handler returns. The
    inbound machine cannot fix this; it needs a shared response policy.
@@ -297,124 +385,110 @@ Commands:
     choose `CANCEL`; the machine only reports what the adapter feeds it. The
     code choice remains driver policy.
 
-## Migration plan
+## Increments that produced this state
 
-### Phase 0 — this spike (done)
+| increment | bookmark | what it landed |
+|---|---|---|
+| 1 | `sm058-01-h2-rst-drain` | DATA for a reset/removed stream is dropped and connection-credited instead of failing the connection |
+| 2 | `sm058-02-h2-rx-windows` | enforced receive windows: charged at wire size on arrival, credited at dequeue, 1 MiB connection tolerance |
+| 3 | `sm058-03-h2-window-update` | the WINDOW_UPDATE send site (`H2Connection.writeWindowUpdate`), half-window credit, no WU after `END_STREAM` |
+| 4 | `sm058-04-h2-machine-rx` | `H2StreamMachine` decides initial-vs-trailer HEADERS, remote `END_STREAM` and DATA events (`H2StreamLifecycle`) |
+| 5 | `sm058-05-h2-machine-tx` | `H2StreamMachine` decides the local end; `H2Transport` applies the response/trailer effects |
+| 6–8 | `sm058-06/07/08-h1-*` | `H1BodySink` SPI, machine-owned framing/caps on the read path, machine-applied `Continue100`/`EndStream`/`Trailers`/`Respond`/`CloseConnection` |
+| 9 | `sm058-09-h2-wu-flood-load` | per-batch WU coalescing (one lock, one flush), connection credit fed at dequeue, bounded inbound-queue backpressure instead of a connection error, load evidence |
+| 10 | `sm058-10-docs-teardown` | this document at as-built state; deferred work filed as issues |
 
-New package only. No transport reads it. Tests are the differential harness.
+What remains in the engines is deliberate, not unfinished: the connection
+frame loop, HPACK encode/decode order, CONTINUATION assembly and caps,
+PRIORITY, timers, mux capacity/`isClosed`, the receive windows and their single
+WU send site, response encoding (framing headers, chunked writing, SSE flush)
+and every socket/thread concern.
 
-### Phase 1 — H1 body accounting (backend-only, no wire change)
+## Known deviations (as built)
 
-- `H1Decoder` keeps the linear byte scan, header block, `Host`/`Expect`
-  validation and limits; it emits `H1Head`, `ChunkSize`, `Data`, `ChunkEnd`,
-  `EndWithTrailers` into `H1StreamMachine`.
-- Delete the per-message body accumulators and states from `H1Decoder`:
-  `RequestState.BodyFixed`, `ChunkSize`, `ChunkData`, `ChunkTrailer`,
-  `bodyLength`, `bodyStart`, `bodySeenBytes`, `chunkRemaining`, `dataStart`,
-  `bodyBuffer`, `trailerFields`, `trailerCount`, `trailerSectionBytes`,
-  `announcedTrailers`, `discardBody`, and the body-assembly half of
-  `emitRequest`.
-- Keep `H1Framing`, `H1Error`, `H1Limits`; they become the machine's single
-  framing policy.
+1. **DATA on a never-opened stream is connection-fatal.** RFC 9113 section 5.1
+   leaves such a stream "idle" and the connection cannot account for the bytes,
+   so `H2Connection` raises a connection error. DATA for a stream that *was*
+   opened and is now closed/reset is dropped and connection-credited.
+2. **No connection-level WINDOW_UPDATE is sent at setup.** The peer sees the
+   RFC default 65535, so connection credit fires at 32768 rather than at half of
+   the 1 MiB tolerance ceiling. Announcing 1 MiB at setup would add a frame to
+   every connection and change the wire for existing flows.
+3. **Connection credit threshold is 32768, stream threshold 32768.** The stream
+   threshold is clamped to the advertised window (a configured
+   `INITIAL_WINDOW_SIZE` below 32768 credits at that window instead of never),
+   so no configuration can hold a permanently zero window.
+4. **H1 chunked body over the cap on a discard route is 413 at the crossing
+   byte.** The machine applies `maxRequestBodySize` to decoded chunk data while
+   the body is being discarded, so the rejection lands on the byte that crosses
+   the cap rather than after the terminal chunk. Buffered routes have the same
+   crossing-byte semantics; only the declared-`Content-Length` case is rejected
+   at the head.
+5. **The machine's receive window is unlimited in production.**
+   `H2StreamLifecycle.open` keeps `receiveWindow = Long.MaxValue` and
+   `autoWindowUpdate = false`; `FlowController` owns the enforced windows and
+   `H2Connection.writeWindowUpdates` is the only emission site. Letting both
+   account would double count and create a second WU site from a pure machine.
+6. **H2 204/304 response bodies are still not suppressed.** That is response
+   policy, not inbound framing; H1 suppresses it in `H1Transport.writeResponse`,
+   H2 does not. Unchanged by the adoption.
+7. **H1 demand is advisory today.** The machine reports `demand`, but
+   `H1Transport` still drives reads through the decoder's own buffering; the
+   integer is pinned by tests and is not yet the read-size contract.
+8. **H2 request bodies are still materialized before the handler.** The machine
+   sees DATA events, but `H2Transport` assembles the body into a `Chunk` and
+   hands the handler a materialized `Body`; streaming H2 request bodies is
+   deferred (§ Deferred work).
 
-### Phase 2 — H1 driver (no wire change)
+## Deferred work
 
-- `H1Transport` reads exactly `machine.demand` bytes, applies `Out` values
-  (100, trailers, end, respond+close), and drops `hasPendingBody`,
-  `sendContinue`, `applyBodyLimit` and the post-decode size check.
-- Response writing (`writeResponse`, `writeChunked`, `writeEncoded`) stays
-  untouched until a response-side machine exists.
+Filed as issue notes, each stating scope, why it is deferred and what would
+have to change:
 
-### Phase 3 — H2 request side (backend-only, one deliberate wire change)
+- `docs/plans/issues/h2-receive-window-violation-across-streams.md` — wire-level
+  test of the connection receive-window violation with many live streams.
+- `docs/plans/issues/h2-streaming-request-bodies.md` — hand H2 request bodies to
+  handlers incrementally, as H1 already does.
+- `docs/plans/issues/h1-demand-gating.md` — make `H1StreamMachine.demand` the
+  actual read-size contract.
 
-- `H2Transport.readRequestBody`, `discardRequestBody`, `checkReceivedLength`,
-  `checkEmptyBodyLength` and `declaredContentLength` move into the adapter that
-  feeds `H2StreamMachine`.
-- `H2Connection` keeps HPACK, mux, CONTINUATION, timers and the frame loop.
-- Enable receive flow control as an explicit change: finite window, connection
-  window accounting, receive-side `WINDOW_UPDATE`. This is the only step that
-  changes bytes on the wire.
+Two behaviours are documented rather than deferred because they are
+intentional: H1's connection-fatal framing errors (single implicit stream) and
+the connection-fatal treatment of DATA on a never-opened stream id.
 
-### Phase 4 — one error mapping
+## Dead code: removed and kept
 
-- Replace `H1Transport.statusFor`/`reasonFor` and the duplicated H2 code
-  choices with the `StreamError` mapping. Internal only.
+Adoption moved enough code that a few paths became unreachable. Removed only
+what is provably uncalled, with the full matrix re-run afterwards:
 
-### Phase 5 — cleanup
-
-- Delete `H2Transport.RequestBodyTooLarge` / `RequestBodyLengthMismatch` in
-  favour of `StreamError` values (internal types).
-- Keep `FlowController` as the outbound window owner until the driver adopts
-  `sendDemand`; then it can shrink to a connection-level accountant.
-
-### What can be deleted
-
-- H1 body states and accumulators listed in Phase 1.
-- H2 body read/discard/mismatch helpers listed in Phase 3.
-- Duplicated status/reason mapping in `H1Transport`.
-- Per-stream body-cap and content-length checks currently spread across
-  `H2Transport` and `readRequestBody`.
-
-### What must stay
-
-- `H1Decoder`'s byte scanner, header parser, `Host` validation and bounds.
-- `H1Encoder`, `H1Transport`'s response writer.
-- `H1Framing`, `H1Error`, `H1Limits`, `H1Headers`/`H1HeaderBlock`.
-- `H2Connection`'s frame loop, HPACK, mux, `CONTINUATION` assembly and timers.
-- `H2Transport`'s response sender, `StreamSender`, SSE path and response HEADERS
-  ordering.
-- `FlowController`, `EngineDispatch`, `Routes`/`Handler`, all public APIs.
-- TLS/ALPN selection, the Loom listener and every socket/thread concern.
-
-## API review notes
-
-### What a user/AI would see if this became public
-
-`zio.http.stream` would expose `StreamMachine`, `StreamState`, `H1State`,
-`H2State`, `Phase`, `In`, `Out`, `StreamError` and `Transition`. A user could
-reason about protocol lifecycle without reading the transport, which is the
-point. An AI would see the exact state fields (`remaining`, `sendWindow`,
-`receiveWindow`, `draining`) and could:
-
-- build a third driver, which is desirable, but also depend on incidental
-  fields that should stay private (`chunksStarted`, `inChunk`,
-  `sawTerminalChunk`);
-- treat `Out` as a stable wire-effect API before H1's connection-fatal asymmetry
-  is decided;
-- infer that `demand` is optional, when it is the only backpressure contract.
-
-Recommendation: keep the package `private[http]` for now. If it becomes public,
-publish only `Phase`, `StreamError` and a read-only `StreamState` view, and keep
-`In`/`Out` constructors internal so drivers are written against an adapter, not
-against raw events.
-
-### Three decisions needed to productionize
-
-1. **Error containment policy.** Does H1 gain a per-request reset (and a
-   recoverable 4xx without closing), or does it keep connection-fatal errors?
-   This decides whether `StreamError` is genuinely shared or merely a union of
-   two policies.
-2. **H2 receive flow control.** Enable a finite receive window with
-   receive-side `WINDOW_UPDATE` (correct for large uploads, changes wire
-   behaviour and needs connection-level accounting), or keep the send-only
-   window and document the limit? This is the only phase that changes bytes.
-3. **Public surface and demand units.** Publish `zio.http.stream` or keep it
-   internal? And is `demand` bytes (chosen here) or frames? Bytes make Loom and
-   an event loop agree; frames would leak the protocol into the driver.
-
-### Cost estimate
-
-| work | estimate |
+| removed | why it was unreachable |
 |---|---|
-| Phase 1 H1 body extraction + differential tests | 3–5 engineer-days |
-| Phase 2 H1 driver adoption | 2–3 days |
-| Phase 3 H2 request side | 4–6 days |
-| H2 receive flow control (window accounting, WINDOW_UPDATE, tests) | 3–5 days |
-| Error-mapping consolidation + cleanup | 2 days |
-| Coverage/format/CI stabilization and review | 2–3 days |
-| **Total** | **~3–4 engineer-weeks**, or ~2 weeks if receive flow control is deferred |
+| `H2Connection.flushOutput` | the last caller was the per-connection writer thread that response DATA writes replaced; it has no remaining reference |
+| `H2Connection.toUnit` (in `sm058-09`) | replaced by the null-based `offerError` probe, which the inbound-queue backpressure loop needs on a hot path without allocating an `Option` per frame |
 
-The estimate assumes the existing tests stay as the acceptance oracle and no
-public API changes. The prototype itself is ~800 lines of main code and ~1100
-lines of tests; the migration work is dominated by deleting duplicated rules and
-proving wire parity, not by new abstractions.
+Kept, with the reason:
+
+| kept | why it is not dead |
+|---|---|
+| `H1Decoder.bodyBuffer` / `trailerSectionBytes` | the decoder still assembles the chunk it emits for the emitted `H1Request`; the machine sink decides legality, not the byte buffer |
+| `H2Transport.RequestBodyTooLarge` / `RequestBodyLengthMismatch` | thrown by the body loop and mapped by the stream handler to the reset code plus the access-log entry; they are the transport's error contract, not a duplicate of `StreamError` |
+| `H2Transport` body-cap and declared-length checks | the machine runs with `maxBodyBytes = Long.MaxValue` because `Connector.maxRequestBodySize` is enforced, with the exact reset codes, while the body is read; enabling it in both places would double-report |
+| `H2StreamMachine`'s `receiveWindow` / `autoWindowUpdate` / `Out.WindowUpdate` | the machine's window model is part of its tested contract (`H2StreamMachineSpec`) and the opt-in path for a future driver; production keeps it unlimited so it cannot double count with `FlowController` (see known deviations) |
+| `H1MachineSink.demand` | the machine's read-size contract is tested and is the prerequisite for demand-gated reads; the driver does not consult it yet (deferred issue) |
+| `FlowController` send side | still the outbound window owner and park for response writes; `sendDemand` adoption is not part of this stack |
+
+Two duplicate-looking rules that stay duplicated on purpose: H1's
+`H1Framing`/`H1Limits` are *shared* with the machine (one policy, two callers),
+and the H1 status/reason mapping is now single-sourced through
+`StreamError.H1.h1Status` — `H1Transport.statusFor` was already deleted in the
+lifecycle increment.
+
+## Public surface
+
+`zio.http.stream` stays `private[http]`. The spike's review question ("publish
+it?") was answered no: publishing would make `Out` a wire-effect API before
+H1's connection-fatal asymmetry and the receive-window split are settled, and
+would expose incidental state (`chunksStarted`, `inChunk`, `sawTerminalChunk`)
+that is deliberately not part of any contract. `demand` remains **bytes**, not
+frames: bytes let a blocking Loom read and an event-loop interest change agree,
+frames would leak the protocol into the driver.
