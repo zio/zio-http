@@ -44,7 +44,10 @@ private[h1] final case class H1ParsedTrailers(headers: H1Headers, next: Int)
  * and [[bufferedBytes]] stay coherent for either path. A single instance must
  * not be interleaved between the two paths.
  */
-final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete: H1Headers => Unit = _ => ()) {
+final class H1Decoder(
+  val limits: H1Limits = H1Limits.Default,
+  onHead: H1Head => BodyPolicy = _ => BodyPolicy.Buffer,
+) {
   private val CR: Byte = 13
   private val LF: Byte = 10
 
@@ -79,6 +82,7 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   private var framing: H1BodyFraming         = H1BodyFraming.Empty
   private var bodyLength: Long               = 0L
   private var bodyStart: Int                 = 0
+  private var bodySeenBytes: Long            = 0L
   private var chunkRemaining: Long           = 0L
   private var dataStart: Int                 = 0
   private val bodyBuffer                     = ArrayBuffer.empty[Byte]
@@ -88,10 +92,11 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
   private var announcedTrailers: Set[String] = Set.empty[String]
 
   /**
-   * Guards the Expect hook so a request blocked on its body fires it exactly
-   * once.
+   * When set for the current message, body bytes are counted and validated but
+   * never copied: the emitted [[H1Request]] carries an empty body. Set by the
+   * head policy (see [[H1Decoder.onHead]]); reset with the message.
    */
-  private var headersCompleteFired: Boolean = false
+  private var discardBody: Boolean = false
 
   def poisoned: Boolean   = poisonedFlag
   def bufferedBytes: Int  = end - start
@@ -253,10 +258,8 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
               case Left(error)           => Left(error)
               case Right(expectContinue) =>
                 framing = resolved
-                if (expectContinue && hasPendingBody(resolved) && !headersCompleteFired) {
-                  onHeadersComplete(currentHeaders)
-                  headersCompleteFired = true
-                }
+                val policy = onHead(H1Head(method, target, currentHeaders, resolved, expectContinue))
+                discardBody = policy == BodyPolicy.Discard
                 resolved match {
                   case H1BodyFraming.Empty         =>
                     emitRequest(messages, lineStart, emptyChunk, H1Headers.Empty)
@@ -282,7 +285,8 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     if (available < bodyLength) Right(false)
     else {
       val length = bodyLength.toInt
-      val body   = copyChunk(bodyStart, length)
+      val body   = if (discardBody) emptyChunk else copyChunk(bodyStart, length)
+      bodySeenBytes += bodyLength
       scannedBytesCount += length.toLong
       emitRequest(messages, bodyStart + length, body, H1Headers.Empty)
       Right(true)
@@ -303,7 +307,7 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
             case Right(size) =>
               if (size > limits.maxUndecodedBytes.toLong)
                 Left(H1Error.BodyTooLarge("chunk size exceeds the retention bound"))
-              else if (bodyBuffer.length.toLong + size > limits.maxUndecodedBytes.toLong)
+              else if (bodySeenBytes + size > limits.maxUndecodedBytes.toLong)
                 Left(H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
               else if (size == 0L) {
                 lineStart = next
@@ -329,11 +333,14 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
       if (buffer(dataEnd) != CR || buffer(dataEnd + 1) != LF)
         Left(H1Error.InvalidMessage("chunk data terminator must be CRLF"))
       else {
-        var i = dataStart
-        while (i < dataEnd) {
-          bodyBuffer += buffer(i)
-          i += 1
+        if (!discardBody) {
+          var i = dataStart
+          while (i < dataEnd) {
+            bodyBuffer += buffer(i)
+            i += 1
+          }
         }
+        bodySeenBytes += chunkRemaining
         scannedBytesCount += chunkRemaining + 2L
         lineStart = dataEnd + 2
         scanFrom = dataEnd + 2
@@ -355,7 +362,12 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
           unannounced match {
             case Some(header) => Left(H1Error.AmbiguousFraming("unannounced trailer field: '" + header.name + "'"))
             case None         =>
-              emitRequest(messages, next, Chunk.fromArray(bodyBuffer.toArray), H1Headers(parsed))
+              emitRequest(
+                messages,
+                next,
+                if (discardBody) emptyChunk else Chunk.fromArray(bodyBuffer.toArray),
+                H1Headers(parsed),
+              )
               Right(true)
           }
         } else
@@ -450,6 +462,8 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     framing = H1BodyFraming.Empty
     bodyLength = 0L
     bodyStart = 0
+    bodySeenBytes = 0L
+    discardBody = false
     chunkRemaining = 0L
     dataStart = 0
     bodyBuffer.clear()
@@ -457,7 +471,6 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     trailerCount = 0
     trailerSectionBytes = 0
     announcedTrailers = Set.empty[String]
-    headersCompleteFired = false
   }
 
   private def poison(error: H1Error): Either[H1Error, Nothing] = {
@@ -629,13 +642,6 @@ final class H1Decoder(val limits: H1Limits = H1Limits.Default, onHeadersComplete
     else if (H1Validation.equalsIgnoreCase(H1Validation.trimOWS(values.head), "100-continue")) Right(true)
     else Left(H1Error.UnsupportedExpectation("unsupported Expect value: '" + values.head + "'"))
   }
-
-  private def hasPendingBody(framing: H1BodyFraming): Boolean =
-    framing match {
-      case H1BodyFraming.Fixed(length) => length > 0L
-      case H1BodyFraming.Chunked       => true
-      case H1BodyFraming.Empty         => false
-    }
 
   /**
    * Lowercased field names announced by the Trailer header; empty when the

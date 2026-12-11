@@ -8,6 +8,7 @@ import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider, SpanKind, metric, trace}
 
+import zio.http.h1.BodyPolicy
 import zio.http.h2.PeerInfo
 
 /**
@@ -44,28 +45,68 @@ private[http] final class EngineDispatch[Ctx](
    * defect mapping. Identical dispatch semantics for every protocol.
    */
   def handleRequest(request: Request): Response = {
-    routeTree.get(request.method, request.path).toOption match {
-      case Some(route) =>
-        route.pattern.decode(request.method, request.path) match {
-          case Right(vars) =>
-            val openScope = Scope.global.open()
-            try {
-              toResponse(invokeHandler(route, request, vars, openScope.scope), request)
-            } finally {
-              openScope.close().orThrow()
-            }
-          case Left(_)     => Response.notFound
-        }
-      case None        => Response.notFound
-    }
+    val head = headOf(request)
+    dispatch(head, request.body, decideHead(head))
   }
+
+  /**
+   * Resolves the route and path variables from the request head alone, before
+   * any request body byte is read. `Right` carries the matched route and its
+   * decoded variables; `Left` is the terminal response (today: 404).
+   */
+  def decideHead(head: RequestHead): HeadDecision[Ctx] =
+    routeTree.get(head.method, head.url.path).toOption match {
+      case Some(route) =>
+        route.pattern.decode(head.method, head.url.path) match {
+          case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
+          case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+        }
+      case None        => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+    }
+
+  /**
+   * Runs a head decision against the (possibly empty) body. `Serve` invokes the
+   * pre-matched route without a second route lookup; `Reject` returns the
+   * stored response. `RequestHead` -> `Request` materialisation happens here.
+   */
+  def dispatch(head: RequestHead, body: Body, decision: HeadDecision[Ctx]): Response =
+    dispatch(Request(head.method, head.url, head.headers, body, head.version), decision)
+
+  /**
+   * Runs a pre-matched decision against a fully materialised request (the
+   * engine may have applied proxy resolution to it after routing).
+   */
+  def dispatch(request: Request, decision: HeadDecision[Ctx]): Response =
+    decision match {
+      case HeadDecision.Serve(route, vars, _)  =>
+        val scope = Scope.global.open()
+        try toResponse(invokeHandler(route, request, vars, scope.scope), request)
+        finally scope.close().orThrow()
+      case HeadDecision.Reject(response, _, _) =>
+        response
+    }
+
+  /** The eager adapter for engines that materialise a whole `Request` first. */
+  def headOf(request: Request): RequestHead =
+    RequestHead(request.method, request.url, request.headers, request.version)
 
   /**
    * Wraps request handling in the request span, the request counter, and the
    * access-log line. Callers gate this on connector telemetry so the
    * telemetry-disabled path stays allocation-free.
    */
-  def instrumentRequest(request: Request, protocolName: String, activeConnections: () => Long): Response = {
+  def instrumentRequest(request: Request, protocolName: String, activeConnections: () => Long): Response =
+    instrumentResponse(request, protocolName, activeConnections)(handleRequest(request))
+
+  /**
+   * The telemetry wrapper around an already-decided response: used by engines
+   * that route from the head and invoke the pre-matched route themselves.
+   */
+  def instrumentResponse(
+    request: Request,
+    protocolName: String,
+    activeConnections: () => Long,
+  )(run: => Response): Response = {
     val startedAtNanos = System.nanoTime()
     val requestPath    = request.url.path.encode
 
@@ -74,7 +115,7 @@ private[http] final class EngineDispatch[Ctx](
       span.setAttribute("url.path", requestPath)
       span.setAttribute("network.protocol.name", protocolName)
 
-      val response   = handleRequest(request)
+      val response   = run
       val durationMs = nanosToMillis(System.nanoTime() - startedAtNanos)
 
       span.setAttribute("http.response.status_code", response.status.code.toLong)
