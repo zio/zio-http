@@ -181,20 +181,50 @@ zio-http-server-loom/.../stream/StreamMachine.scala
 
 ## Waves
 
-* **Wave 1 (this change set) — H1 request decode/dispatch control flow.**
+* **Wave 1 (this change set) — H1 request decode/head control flow.**
   `H1Decoder` step results, request/status-line and header-field parses,
-  host validation, content-length/chunk-size parsing, `H1Framing.resolve`, the
-  body-sink decision protocol (list → single decision), and the per-request
-  `Maybe`→`Option` detours in `H1Transport`/`EngineDispatch`. All private or
-  `private[h1]`: no public signature changes.
+  host validation, content-length/chunk-size parsing, list-free per-name header
+  lookups, and the per-request `Option`/`Some` detours in
+  `H1Transport`/`EngineDispatch`/`H2Transport`. All private or `private[h1]`:
+  no public signature changes.
 * **Wave 2 — H2 codec frame path.** `FrameCodec`/`Hpack`/`IntegerCodec`
   internal `Either[String, (x, Int)]` → unions; `StaticTable/DynamicTable.get`
-  → `HeaderField | Null`. Needs a compat note for the published
-  `FrameCodec.decode`.
-* **Wave 3 — H2 engine stream tables.** `H2Connection`/`H2Transport`/
+  → `HeaderField | Null`; `HpackDecoder.pendingMinSize/pendingFinalSize`
+  `Option[Int]` → `Int` + `-1`. Needs a compat note for the published
+  `FrameCodec.decode: Either[H2Error, (H2Frame, Chunk[Byte])]`.
+* **Wave 3 — the body-sink decision protocol.** `H1BodySink.onEvent` returns
+  `List[H1BodyDecision]`; every event therefore allocates 1-2 cons cells plus
+  the decision case class, and the decoder then allocates an `Option` per
+  `firstFailure`/`collectFirst`. Measured cost is ~5 objects per request
+  (~120 B of the 4296 B/op above). Collapsing to one decision
+  (`Deliver(bytes, last)`, `Trailers(fields, last)`, `Fail(error)`,
+  `Continue`/`End`/`Continue100`) removes those, but it changes the ordered
+  decision contract of the SPI and rewrites the assertions of
+  `H1BodySinkEventsSpec` (~18 KB of decision-list expectations), so it is a
+  separate increment rather than part of wave 1.
+* **Wave 4 — H2 engine stream tables.** `H2Connection`/`H2Transport`/
   `H2StreamLifecycle` `Option[Long]` declared length → `Long` + `-1` sentinel;
-  `StreamError` accessors → unions.
-* **Wave 4 — client-java pool + response body input.** Cold-ish; lowest value.
+  `StreamError` accessors (`h1Error`, `h2Code`, `h2Scope`, `failure`) → unions
+  or null sentinels; `H2Connection.deliverToStream` `Option[MuxStream]` →
+  `MuxStream | Null`.
+* **Wave 5 — client-java pool + response body input.** `PooledH2Connection`
+  `bodyInput: Option[H2BodyInput]`, `popLiveLocked`, `streamTimeoutMs`. Cold-ish;
+  lowest value.
+
+### Known risks
+
+* `Maybe` → `Option` conversions still at model edges: `EngineDispatch.parseForwarded`
+  and the cookie/session middleware call `.toOption` on `Headers.rawGet`. Those
+  are proxy-trust and auth paths, i.e. one `Some` per forwarded request, not per
+  header. Wave 2 material.
+* `H1Headers` gained two abstract methods. It is `sealed`, so no user subclass
+  can break, and the additions are source- and binary-compatible for callers.
+* The `| Null` contract is by convention only (no `-Yexplicit-nulls`). Every new
+  sentinel is documented at its declaration and guarded by a single `null`/`eq
+  null` check; the compiler cannot enforce that the guard exists.
+* Allocation on the remaining per-header slope is inside `Headers.fromSlices`
+  (zio-blocks). Going further needs a zio-blocks change, which this work
+  deliberately does not make.
 
 ## Wave 1 as built
 
@@ -240,29 +270,86 @@ one commit; the per-increment measurements are below.
 
 ## Measurements
 
-Host: same machine for baseline and after; `-prof gc`, `avgt`.
+Host: same machine for baseline and after; `-prof gc`, `avgt`. The machine is
+shared (load average 4-5 during the runs from other workspaces), so **allocation
+(B/op) is the reliable metric**; the nanosecond columns are shown with their
+confidence intervals and should be read as "no regression" rather than as a
+precise speed-up.
 
-Baseline `6dbeda78`, `H1HeaderPipelineBenchmark.pipeline` (shipped decoder +
-`Headers.fromSlices`):
+### `H1HeaderPipelineBenchmark.pipeline` (shipped decoder + `Headers.fromSlices`)
 
-| arm | headers | ns/op | B/op |
-|---|---:|---:|---:|
-| production | 8 | 853.8 ± 21.7 | 2300.0 ± 19.1 |
-| production | 32 | 2433.5 ± 78.8 | 6136.1 ± 0.0 |
-| slice (reference) | 8 | 772.0 | 1912.0 |
-| slice (reference) | 32 | 2409.4 | 5664.1 |
-| eager (oracle) | 8 | 1257.9 | 4424.0 |
-| eager (oracle) | 32 | 3461.8 | 14872.1 |
+`production` arm, 8 and 32 request headers, 1 KB wire, `arm=production`:
 
-`H1ReadBenchmark` (1 KB POST, 8 headers, 64 B body) baseline: see
-`target/logs/bench-baseline-read.txt`.
+| headers | phase | ns/op | B/op |
+|---:|---|---:|---:|
+| 8 | baseline `6dbeda78` | 853.8 ± 21.7 | 2300.0 |
+| 8 | wave 1 (increment 1 only) | 814.6 ± 28.9 | 1592.0 |
+| 8 | wave 1 (final) | 877.4 ± 150.8 | **1544.0** |
+| 32 | baseline `6dbeda78` | 2433.5 ± 78.8 | 6136.1 |
+| 32 | wave 1 (increment 1 only) | 2256.6 ± 76.1 | 3108.1 |
+| 32 | wave 1 (final) | 3307.3 ± 1880.2 | **3056.1** |
 
-After: filled in below once wave 1 lands.
+Allocation: **−32.9% @ 8 headers, −50.2% @ 32 headers**; the per-header slope
+drops from 160 B to 63 B, and the remaining slope is `Headers.fromSlices`
+(zio-blocks, out of scope). Time: **−4.6% / −7.3%** on the low-variance
+increment-1 run; the final run's wide CI is host contention, not a regression
+(see the e2e table below, measured interleaved).
+
+Reference arms for the same corpus (unchanged by this work): `slice` 1912/5664
+B/op, `eager` 4424/14872 B/op.
+
+### `H1ReadBenchmark.decodeOneRequest` (1 KB POST, 8 headers, 64 B body)
+
+`base=array` (the shipped transport shape: reused read array + slice feed):
+
+| reads | phase | ns/op | B/op |
+|---:|---|---:|---:|
+| 1 | baseline | 1445.0 ± 29.2 | 5152.0 |
+| 1 | wave 1 (increment 1) | 1440.1 ± 77.2 | 4344.0 |
+| 1 | wave 1 (final) | 1526.3 ± 168.3 | **4296.0** |
+| 16 | baseline | 1656.1 ± 23.8 | 5936.0 |
+| 16 | wave 1 (increment 1) | 1574.7 ± 51.2 | 5012.0 |
+| 16 | wave 1 (final) | 1669.6 ± 310.2 | **4976.0** |
+
+Allocation: **−16.6% (one read), −16.2% (16 reads)** per complete request.
+The `base` arm (fresh 8 KB buffer + copy per request) is unchanged at
+14440/15936 B/op, which is the read-buffer cost this migration does not touch.
+
+### e2e: `H1LoadHarness` (real Loom H1 server + 8 keep-alive sockets, 20 000 requests)
+
+Runs interleaved AFTER/BEFORE/AFTER/BEFORE on the same host, 2 samples each
+(`allocB/req` is process-wide, client + server + harness, from
+`ThreadMXBean.getThreadAllocatedBytes`):
+
+| scenario | phase | rps (2 samples) | p50 µs | p99 µs | alloc B/req |
+|---|---|---:|---:|---:|---:|
+| get-small | before | 49269, 46227 | 124.0, 127.8 | 507.6, 646.8 | 4218.0, 4308.1 |
+| get-small | after | 55991, 53327 | 113.5, 118.9 | 456.6, 494.8 | 4138.1, 4085.9 |
+| post-fixed | before | 64823, 58248 | 95.7, 97.9 | 348.7, 765.5 | 8499.6, 8510.1 |
+| post-fixed | after | 63456, 64873 | 102.0, 97.5 | 351.7, 350.6 | 8121.3, 8228.8 |
+
+Throughput +14.5% / +4.3% (sample means), p50 −8% on `get-small`, allocation
+−5.6% / −4.8% end-to-end (the harness counts client-side allocation too, which
+dilutes the server-side delta the component benchmarks isolate).
+
+### Test counts (Scala 3, `testForked`)
+
+| module | tests | result |
+|---|---:|---|
+| h1Codec | 248 (241 before + 7 new `H1HeaderLookupSpec`) | pass |
+| serverLoom | 692 | pass (4 ignored, pre-existing) |
+| clientJava | 83 | pass |
+| core, endpoint | unchanged, not rebuilt | — |
+
 
 ## Status
 
 - [x] Inventory + classification
 - [x] Policy doc
-- [x] Baseline benchmarks
-- [ ] Wave 1 implementation + tests + benchmarks
-- [ ] Wave 1 commit(s) on `api-unions-v4` bookmark, pushed to `fork`
+- [x] Baseline benchmarks (JMH + e2e harness, baseline at `6dbeda78`)
+- [x] Wave 1 implementation + tests + benchmarks
+- [x] Wave 1 commit + bookmark `api-unions-v4-wave1` pushed to `fork`
+- [ ] Wave 2 (H2 codec frame path)
+- [ ] Wave 3 (body-sink decision protocol)
+- [ ] Wave 4 (H2 engine stream tables)
+- [ ] Wave 5 (client-java pool / body input)
