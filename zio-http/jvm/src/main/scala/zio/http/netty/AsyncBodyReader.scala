@@ -233,10 +233,13 @@ private[netty] abstract class AsyncBodyReader(
   // matches it fills the buffer exactly and `result` needs no copy. Past it, `ArrayBuilder` grows on its own.
   private def growTowards(knownContentLength: Option[Long], size: Int): Unit =
     knownContentLength match {
-      case Some(contentLength) if size > bufferCapacity && size <= contentLength =>
-        bufferCapacity = math.min(math.max(bufferCapacity * MaxGrowthFactor, size.toLong), contentLength).toInt
-        buffer.sizeHint(bufferCapacity)
-      case _                                                                     =>
+      case Some(contentLength) =>
+        val capacity = nextCapacity(bufferCapacity, size, contentLength)
+        if (capacity != bufferCapacity) {
+          bufferCapacity = capacity
+          buffer.sizeHint(capacity)
+        }
+      case None                =>
     }
 
   private def createTimeOutTask(): Unit = {
@@ -329,6 +332,16 @@ private[netty] object AsyncBodyReader {
    * than this many times what it sent.
    */
   private final val MaxGrowthFactor = 4L
+
+  /**
+   * The capacity an aggregating buffer of `capacity` needs to hold `size`
+   * bytes: at most `MaxGrowthFactor` times `capacity`, never past
+   * `contentLength`, and unchanged once `size` exceeds `contentLength`.
+   */
+  private[netty] def nextCapacity(capacity: Int, size: Int, contentLength: Long): Int =
+    if (size > capacity && size <= contentLength)
+      math.min(math.max(capacity * MaxGrowthFactor, size.toLong), contentLength).toInt
+    else capacity
 
   sealed trait State
 

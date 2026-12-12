@@ -156,5 +156,38 @@ object AsyncBodyReaderSpec extends ZIOHttpSpec {
           }
         },
       ),
+      suite("nextCapacity")(
+        test("grows at most 4 times at once when the content length is bogus") {
+          val size = 120 * 1024
+          assertTrue(
+            AsyncBodyReader
+              .nextCapacity(capacity = 100 * 1024, size = size, contentLength = Long.MaxValue) == 400 * 1024,
+            AsyncBodyReader
+              .nextCapacity(capacity = 100 * 1024, size = size, contentLength = 8L * 1024 * 1024) == 400 * 1024,
+          )
+        },
+        test("reaches exactly the content length of a body that matches it") {
+          val contentLength = 3900 * 1000
+          val sizes         = (16 * 1024 until contentLength by 16 * 1024) :+ contentLength
+          val capacities    = sizes.scanLeft(100 * 1024) { (capacity, size) =>
+            AsyncBodyReader.nextCapacity(capacity, size, contentLength.toLong)
+          }
+          val steps         = capacities.zip(capacities.tail)
+          assertTrue(
+            sizes.zip(capacities.tail).forall { case (size, capacity) => capacity >= size },
+            steps.forall { case (before, after) => after <= before * 4 },
+            capacities.last == contentLength,
+          )
+        },
+        test("does not grow past the content length") {
+          assertTrue(
+            AsyncBodyReader.nextCapacity(
+              capacity = 100 * 1024,
+              size = 300 * 1024,
+              contentLength = 200L * 1024,
+            ) == 100 * 1024,
+          )
+        },
+      ),
     )
 }
