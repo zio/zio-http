@@ -333,15 +333,20 @@ private[netty] object AsyncBodyReader {
    */
   private final val MaxGrowthFactor = 4L
 
+  // The largest array most JVMs can allocate, the limit Scala's own collections use.
+  private final val MaxArraySize = Int.MaxValue - 8
+
   /**
    * The capacity an aggregating buffer of `capacity` needs to hold `size`
    * bytes: at most `MaxGrowthFactor` times `capacity`, never past
-   * `contentLength`, and unchanged once `size` exceeds `contentLength`.
+   * `contentLength`, and unchanged once `size` exceeds `contentLength` or the
+   * next capacity would not fit in an array.
    */
   private[netty] def nextCapacity(capacity: Int, size: Int, contentLength: Long): Int =
-    if (size > capacity && size <= contentLength)
-      math.min(math.max(capacity * MaxGrowthFactor, size.toLong), contentLength).toInt
-    else capacity
+    if (size > capacity && size <= contentLength) {
+      val next = math.min(math.max(capacity * MaxGrowthFactor, size.toLong), contentLength)
+      if (next > MaxArraySize) capacity else next.toInt
+    } else capacity
 
   sealed trait State
 

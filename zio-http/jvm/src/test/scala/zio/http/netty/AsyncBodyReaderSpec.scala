@@ -188,6 +188,21 @@ object AsyncBodyReaderSpec extends ZIOHttpSpec {
             ) == 100 * 1024,
           )
         },
+        test("stops growing once the next capacity would not fit in an array") {
+          val capacity                           = 1638400000
+          val sizes                              = (1 to 8).map(step => 1638400000 + step * 16 * 1024)
+          def capacitiesFor(contentLength: Long) =
+            sizes.scanLeft(capacity)((capacity, size) => AsyncBodyReader.nextCapacity(capacity, size, contentLength))
+          def changes(capacities: Seq[Int])      = capacities.zip(capacities.tail).count { case (a, b) => a != b }
+          val bogus                              = capacitiesFor(Long.MaxValue)
+          val threeGigabytes                     = capacitiesFor(3L * 1000 * 1000 * 1000)
+          assertTrue(
+            bogus.forall(_ > 0),
+            threeGigabytes.forall(_ > 0),
+            changes(bogus) <= 1,
+            changes(threeGigabytes) <= 1,
+          )
+        },
       ),
     )
 }
