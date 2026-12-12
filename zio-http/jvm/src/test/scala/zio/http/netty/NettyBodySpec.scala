@@ -18,7 +18,7 @@ package zio.http.netty
 
 import zio.test.Assertion.equalTo
 import zio.test._
-import zio.{Chunk, Scope}
+import zio.{Chunk, Scope, Task}
 
 import zio.http.{Charsets, ZIOHttpSpec}
 
@@ -38,6 +38,28 @@ object NettyBodySpec extends ZIOHttpSpec {
           val exception = new RuntimeException("Some Error")
           val error     = NettyBody.fromAsync(_ => throw exception, knownContentLength = None).asChunk.flip
           assertZIO(error)(equalTo(exception))
+        },
+        test("sizes the aggregating buffer to the content length, up to 100kB") {
+          def initialSize(knownContentLength: Option[Long]): Task[Int] = {
+            var initialSize = -1
+            NettyBody
+              .fromAsync(
+                {
+                  case aggregating: NettyBody.UnsafeAsync.Aggregating =>
+                    initialSize = aggregating.bufferInitialSize
+                    aggregating(Chunk.empty, isLast = true)
+                  case other => other.fail(new IllegalStateException("Not aggregating"))
+                },
+                knownContentLength,
+              )
+              .asChunk
+              .as(initialSize)
+          }
+          for {
+            small   <- initialSize(Some(50000L))
+            large   <- initialSize(Some(3900000L))
+            unknown <- initialSize(None)
+          } yield assertTrue(small == 50000, large == 100 * 1024, unknown == 4096)
         },
       ),
       test("FromASCIIString: toHttp") {

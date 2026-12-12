@@ -172,8 +172,9 @@ object NettyBody {
     override def asChunk(implicit trace: Trace): Task[Chunk[Byte]] =
       ZIO.async { cb =>
         try {
-          // Cap at 100kB as a precaution in case the server sends an invalid content length
-          unsafeAsync(UnsafeAsync.Aggregating(bufferSize(1024 * 100))(cb))
+          // Cap at 100kB as a precaution in case the server sends an invalid content length;
+          // AsyncBodyReader grows the buffer towards it as the body arrives.
+          unsafeAsync(UnsafeAsync.Aggregating(bufferSize(1024 * 100), knownContentLength)(cb))
         } catch {
           case e: Throwable => cb(ZIO.fail(e))
         }
@@ -191,13 +192,9 @@ object NettyBody {
       )
     }
 
-    // No need to create a large buffer when we know the response is small
-    private[this] def bufferSize(maxSize: Int): Int = {
-      val cl = knownContentLength.getOrElse(4096L)
-      if (cl <= 16L) 16
-      else if (cl >= maxSize) maxSize
-      else Integer.highestOneBit(cl.toInt - 1) << 1 // Round to next power of 2
-    }
+    // The exact content length, so that a buffer that fills up needs no copy to be handed over
+    private[this] def bufferSize(maxSize: Int): Int =
+      math.min(knownContentLength.getOrElse(4096L), maxSize.toLong).toInt
 
     override def isComplete: Boolean = false
 
@@ -266,7 +263,9 @@ object NettyBody {
   private[zio] object UnsafeAsync {
     private val FailNone = Exit.fail(None)
 
-    final case class Aggregating(bufferInitialSize: Int)(callback: Task[Chunk[Byte]] => Unit)(implicit trace: Trace)
+    final case class Aggregating(bufferInitialSize: Int, knownContentLength: Option[Long])(
+      callback: Task[Chunk[Byte]] => Unit,
+    )(implicit trace: Trace)
         extends UnsafeAsync {
 
       def apply(message: Chunk[Byte], isLast: Boolean): Unit = {
