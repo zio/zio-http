@@ -42,10 +42,12 @@ private[netty] abstract class AsyncBodyReader(
 
   private var state: State                    = State.Buffering
   private val buffer                          = new mutable.ArrayBuilder.ofByte()
-  // Tracks `buffer` size while in `State.Buffering` so we can apply back-pressure
-  // before the consumer connects. `ArrayBuilder#knownSize` is unreliable on
-  // Scala 2.12, so we count bytes ourselves.
+  // Tracks `buffer` size while in `State.Buffering`, so we can apply back-pressure
+  // before the consumer connects, and while aggregating. `ArrayBuilder#knownSize`
+  // is unreliable on Scala 2.12, so we count bytes ourselves.
   private var bufferedBytes: Int              = 0
+  // A lower bound of `buffer`'s capacity while aggregating; see growTowards.
+  private var bufferCapacity: Int             = 0
   // Budget left for throwing away an unconsumed request body; see discardRemainingBody.
   private var discardableBytes: Long          = 0L
   private var previousAutoRead: Boolean       = false
@@ -69,8 +71,10 @@ private[netty] abstract class AsyncBodyReader(
             callback(result(buffer0), isLast = true)
           } else if (ctx.channel().isOpen) {
             callback match {
-              case UnsafeAsync.Aggregating(bufSize) => buffer.sizeHint(bufSize)
-              case cb                               => cb(result(buffer0), isLast = false)
+              case UnsafeAsync.Aggregating(bufSize, _) =>
+                buffer.sizeHint(bufSize)
+                bufferCapacity = math.max(bufSize, bufferedBytes)
+              case cb                                  => cb(result(buffer0), isLast = false)
             }
 
             // Schedule timeout task if configured
@@ -201,7 +205,10 @@ private[netty] abstract class AsyncBodyReader(
             false
           case State.Direct(callback: UnsafeAsync.Aggregating)            =>
             // We're aggregating the full response, only call the callback on the last message
-            buffer0.addAll(content)
+            val bytes = content
+            bufferedBytes += bytes.length
+            growTowards(callback.knownContentLength, bufferedBytes)
+            buffer0.addAll(bytes)
             if (isLast) callback(result(buffer0), isLast = true)
             !isLast
           case State.Direct(callback: UnsafeAsync.Streaming)              =>
@@ -221,6 +228,16 @@ private[netty] abstract class AsyncBodyReader(
       if (readMore) ctx.read(): Unit
     }
   }
+
+  // Grows `buffer` towards the content length, by at most `MaxGrowthFactor` at once, so that a body that
+  // matches it fills the buffer exactly and `result` needs no copy. Past it, `ArrayBuilder` grows on its own.
+  private def growTowards(knownContentLength: Option[Long], size: Int): Unit =
+    knownContentLength match {
+      case Some(contentLength) if size > bufferCapacity && size <= contentLength =>
+        bufferCapacity = math.min(math.max(bufferCapacity * MaxGrowthFactor, size.toLong), contentLength).toInt
+        buffer.sizeHint(bufferCapacity)
+      case _                                                                     =>
+    }
 
   private def createTimeOutTask(): Unit = {
     timeoutMillis.foreach { timeoutMillis =>
@@ -305,6 +322,13 @@ private[netty] object AsyncBodyReader {
    * relying on Netty's TCP back-pressure until the consumer drains the buffer.
    */
   final val DefaultMaxPreConnectBufferSize: Int = 64 * 1024
+
+  /**
+   * How much an aggregating buffer may grow at once towards the content length,
+   * so that a peer that announces more than it sends makes us allocate no more
+   * than this many times what it sent.
+   */
+  private final val MaxGrowthFactor = 4L
 
   sealed trait State
 

@@ -16,7 +16,7 @@
 
 package zio.http.netty
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import zio._
 import zio.test._
@@ -26,7 +26,7 @@ import zio.http.ZIOHttpSpec
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.channel.{ChannelHandlerContext, ChannelOutboundHandlerAdapter}
-import io.netty.handler.codec.http.DefaultHttpContent
+import io.netty.handler.codec.http.{DefaultHttpContent, DefaultLastHttpContent}
 
 /**
  * Regression test for the pre-connect Buffering window in `AsyncBodyReader`.
@@ -74,6 +74,35 @@ object AsyncBodyReaderSpec extends ZIOHttpSpec {
     }
   }
 
+  /**
+   * Aggregates a `bodySize` body sent in 8 KB chunks, announced as
+   * `contentLength`.
+   */
+  private def aggregate(bodySize: Int, contentLength: Option[Long]): Task[(Chunk[Byte], Chunk[Byte])] = {
+    val payload   = Chunk.fromArray(Array.tabulate[Byte](bodySize)(i => (i % 251).toByte))
+    val reader    = new TestReader(AsyncBodyReader.DefaultMaxPreConnectBufferSize)
+    val ch        = new EmbeddedChannel(reader)
+    val connected = new AtomicBoolean(false)
+    val body      = NettyBody.fromAsync(
+      { callback =>
+        reader.connect(callback)
+        connected.set(true)
+      },
+      contentLength,
+    )
+    for {
+      fiber  <- body.asChunk.fork
+      _      <- ZIO.succeed(connected.get).repeatUntil(identity)
+      _      <- ZIO.succeed {
+        payload.grouped(8 * 1024).foreach { chunk =>
+          ch.writeInbound(new DefaultHttpContent(Unpooled.wrappedBuffer(chunk.toArray)))
+        }
+        ch.writeInbound(new DefaultLastHttpContent())
+      }
+      result <- fiber.join
+    } yield (payload, result)
+  }
+
   override def spec: Spec[TestEnvironment with Scope, Any] =
     suite("AsyncBodyReader")(
       test("Buffering state stops requesting reads once pre-connect cap is reached") {
@@ -105,5 +134,27 @@ object AsyncBodyReaderSpec extends ZIOHttpSpec {
           assertTrue(reads == 4)
         }
       },
+      suite("aggregating")(
+        test("a body that matches its content length") {
+          aggregate(bodySize = 1024 * 1024, contentLength = Some(1024L * 1024)).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+        test("a body longer than its content length") {
+          aggregate(bodySize = 1024 * 1024, contentLength = Some(200L * 1024)).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+        test("a body shorter than its content length") {
+          aggregate(bodySize = 200 * 1024, contentLength = Some(1024L * 1024)).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+        test("a body without a content length") {
+          aggregate(bodySize = 1024 * 1024, contentLength = None).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+      ),
     )
 }
