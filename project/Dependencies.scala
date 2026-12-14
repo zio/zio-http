@@ -5,7 +5,7 @@ object Dependencies {
   val NettyVersion                 = "4.2.22.Final"
   val BouncyCastleVersion          = "1.87"
   val ScalaCompatCollectionVersion = "2.14.0"
-  val ZioVersion                   = "2.1.27"
+  val ZioVersion                   = "2.1.28"
   // zio-test 2.1.27 overflows the stack when a ZTestLogger.LogEntry is printed (zio/zio#11297).
   // Keep the test libraries on 2.1.26 while the runtime is on 2.1.27.
   val ZioTestVersion               = "2.1.26"
