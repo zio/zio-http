@@ -16,7 +16,7 @@
 
 package zio.http.netty
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import zio._
 import zio.test._
@@ -26,7 +26,7 @@ import zio.http.ZIOHttpSpec
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.channel.{ChannelHandlerContext, ChannelOutboundHandlerAdapter}
-import io.netty.handler.codec.http.DefaultHttpContent
+import io.netty.handler.codec.http.{DefaultHttpContent, DefaultLastHttpContent}
 
 /**
  * Regression test for the pre-connect Buffering window in `AsyncBodyReader`.
@@ -74,6 +74,35 @@ object AsyncBodyReaderSpec extends ZIOHttpSpec {
     }
   }
 
+  /**
+   * Aggregates a `bodySize` body sent in 8 KB chunks, announced as
+   * `contentLength`.
+   */
+  private def aggregate(bodySize: Int, contentLength: Option[Long]): Task[(Chunk[Byte], Chunk[Byte])] = {
+    val payload   = Chunk.fromArray(Array.tabulate[Byte](bodySize)(i => (i % 251).toByte))
+    val reader    = new TestReader(AsyncBodyReader.DefaultMaxPreConnectBufferSize)
+    val ch        = new EmbeddedChannel(reader)
+    val connected = new AtomicBoolean(false)
+    val body      = NettyBody.fromAsync(
+      { callback =>
+        reader.connect(callback)
+        connected.set(true)
+      },
+      contentLength,
+    )
+    for {
+      fiber  <- body.asChunk.fork
+      _      <- ZIO.succeed(connected.get).repeatUntil(identity)
+      _      <- ZIO.succeed {
+        payload.grouped(8 * 1024).foreach { chunk =>
+          ch.writeInbound(new DefaultHttpContent(Unpooled.wrappedBuffer(chunk.toArray)))
+        }
+        ch.writeInbound(new DefaultLastHttpContent())
+      }
+      result <- fiber.join
+    } yield (payload, result)
+  }
+
   override def spec: Spec[TestEnvironment with Scope, Any] =
     suite("AsyncBodyReader")(
       test("Buffering state stops requesting reads once pre-connect cap is reached") {
@@ -105,5 +134,75 @@ object AsyncBodyReaderSpec extends ZIOHttpSpec {
           assertTrue(reads == 4)
         }
       },
+      suite("aggregating")(
+        test("a body that matches its content length") {
+          aggregate(bodySize = 1024 * 1024, contentLength = Some(1024L * 1024)).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+        test("a body longer than its content length") {
+          aggregate(bodySize = 1024 * 1024, contentLength = Some(200L * 1024)).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+        test("a body shorter than its content length") {
+          aggregate(bodySize = 200 * 1024, contentLength = Some(1024L * 1024)).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+        test("a body without a content length") {
+          aggregate(bodySize = 1024 * 1024, contentLength = None).map { case (payload, result) =>
+            assertTrue(result == payload)
+          }
+        },
+      ),
+      suite("nextCapacity")(
+        test("grows at most 4 times at once when the content length is bogus") {
+          val size = 120 * 1024
+          assertTrue(
+            AsyncBodyReader
+              .nextCapacity(capacity = 100 * 1024, size = size, contentLength = Long.MaxValue) == 400 * 1024,
+            AsyncBodyReader
+              .nextCapacity(capacity = 100 * 1024, size = size, contentLength = 8L * 1024 * 1024) == 400 * 1024,
+          )
+        },
+        test("reaches exactly the content length of a body that matches it") {
+          val contentLength = 3900 * 1000
+          val sizes         = (16 * 1024 until contentLength by 16 * 1024) :+ contentLength
+          val capacities    = sizes.scanLeft(100 * 1024) { (capacity, size) =>
+            AsyncBodyReader.nextCapacity(capacity, size, contentLength.toLong)
+          }
+          val steps         = capacities.zip(capacities.tail)
+          assertTrue(
+            sizes.zip(capacities.tail).forall { case (size, capacity) => capacity >= size },
+            steps.forall { case (before, after) => after <= before * 4 },
+            capacities.last == contentLength,
+          )
+        },
+        test("does not grow past the content length") {
+          assertTrue(
+            AsyncBodyReader.nextCapacity(
+              capacity = 100 * 1024,
+              size = 300 * 1024,
+              contentLength = 200L * 1024,
+            ) == 100 * 1024,
+          )
+        },
+        test("stops growing once the next capacity would not fit in an array") {
+          val capacity                           = 1638400000
+          val sizes                              = (1 to 8).map(step => 1638400000 + step * 16 * 1024)
+          def capacitiesFor(contentLength: Long) =
+            sizes.scanLeft(capacity)((capacity, size) => AsyncBodyReader.nextCapacity(capacity, size, contentLength))
+          def changes(capacities: Seq[Int])      = capacities.zip(capacities.tail).count { case (a, b) => a != b }
+          val bogus                              = capacitiesFor(Long.MaxValue)
+          val threeGigabytes                     = capacitiesFor(3L * 1000 * 1000 * 1000)
+          assertTrue(
+            bogus.forall(_ > 0),
+            threeGigabytes.forall(_ > 0),
+            changes(bogus) <= 1,
+            changes(threeGigabytes) <= 1,
+          )
+        },
+      ),
     )
 }
