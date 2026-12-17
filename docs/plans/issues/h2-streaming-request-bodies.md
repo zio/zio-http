@@ -1,5 +1,7 @@
 # H2 streaming request bodies
 
+> Status: implemented by the stream-default work (`docs/plans/h2-streaming-request-bodies-design.md`). The "Today" and dequeue-credit notes below are the original problem statement; the implemented design streams both protocols by default with documented consumer-paced per-stream credit and connection credit at queue time.
+
 ## Scope
 
 Hand an H2 request body to the handler incrementally instead of materializing
