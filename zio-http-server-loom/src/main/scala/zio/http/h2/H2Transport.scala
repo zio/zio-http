@@ -7,6 +7,7 @@ import scala.util.control.NonFatal
 import zio.blocks.chunk.Chunk
 import zio.blocks.context.Context
 import zio.blocks.mux.{MuxEmpty, MuxError, MuxStream}
+import zio.blocks.streams.RequestBodyChunkStream
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider, metric}
 
 import zio.http.h2.H2Frame.{Data, Headers, WindowUpdate}
@@ -14,16 +15,22 @@ import zio.http.h2.hpack.{HeaderField, HpackCodec}
 import zio.http.{
   BindAddress,
   Body,
+  BodyDeliveryPolicy,
+  BodyForwarding,
+  BodyStream,
   BoundAddress,
   BoundConnector,
   BoundConnectorHandle,
   Connector,
   DefectHandler,
   EngineDispatch,
+  HeadDecision,
   Header,
   Method,
   Protocol,
   Request,
+  RequestBodyException,
+  RequestHead,
   Response,
   Routes,
   Scheme,
@@ -157,32 +164,125 @@ final class H2Transport[Ctx](
           stream.id,
           connector.bodyTimeoutMs,
           H2Error.Code.CANCEL,
-          () => !bodyDone.get(),
+          () => !bodyDone.get() && !connection.peerEnded(stream.id),
         )
       else null
+    var cursor: H2RequestBody   = null
+    var body: Body              = Body.empty
     try {
       val requestFrame = awaitHeaders(stream, connection)
-      val request      =
-        decodeRequest(
-          requestFrame,
-          stream,
-          connection,
-          flowController,
-          bodyDeadlineNanos(streamStartNanos),
-          peer,
-          peerTrusted,
+      val decoded      = decodeRequestHead(stream, connection, peer, peerTrusted)
+      val routed       = dispatch.decideHead(decoded.head)
+      // The route may narrow the connector cap for every body on this route;
+      // the effective limit is always the smaller of the two.
+      val routeLimit   = routed match {
+        case HeadDecision.Serve(route, _) => route.bodyLimitBytes
+        case _                            => None
+      }
+      val isServe      = routed.isInstanceOf[HeadDecision.Serve[?]]
+      val bodyLimit    = BodyDeliveryPolicy.effectiveLimit(connector, routeLimit)
+      val deadline     = bodyDeadlineNanos(streamStartNanos)
+      val declared     = decoded.declaredLength
+
+      // Declared over the effective limit or malformed content-length resets
+      // the stream immediately at the head; closed-stream DATA frames arriving
+      // afterwards are dropped and credited by the reader.
+      validateDeclaredLength(stream, connection, declared, bodyLimit)
+
+      val prefetch                     =
+        BodyDeliveryPolicy.shouldPrefetch(
+          connector = connector,
+          bodyLimit = bodyLimit,
+          routeMatched = isServe,
+          hasBody = !requestFrame.endStream,
+          declaredLength = declared,
         )
-      if (bodyDone != null) bodyDone.set(true)
-      if (bodyTimer != null) bodyTimer.cancel(true)
-      val response     = instrumentRequest(request)
+      val streaming                    = !requestFrame.endStream && !prefetch
+      val declaredOption: Option[Long] =
+        if (declared == Long.MinValue) None else Some(declared)
+
+      if (prefetch) {
+        flowController.markBuffered(stream.id)
+        emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = false)
+      }
+
+      def bodyReader(onEnd: () => Unit): H2RequestBody =
+        new H2RequestBody(
+          streamId = stream.id,
+          declaredLength = declared,
+          maxBytes = bodyLimit,
+          flowController = flowController,
+          pullFrame = () => awaitFrame(stream, connection, deadline),
+          reset = code => resetStream(stream, connection, code),
+          emitCredit = allowStreamCredit =>
+            emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit),
+          onBodyEnd = onEnd,
+        )
+
+      cursor = if (streaming) {
+        flowController.markStreaming(stream.id)
+        flowController.claimStreamingConnectionCredit(stream.id)
+        emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = false)
+        bodyReader(() => if (bodyDone != null) bodyDone.set(true))
+      } else null
+
+      body = if (requestFrame.endStream) {
+        checkEmptyBodyLength(stream, connection, declared)
+        if (declared != Long.MinValue) BodyStream.emptyDeclared(declared) else Body.empty
+      } else if (cursor != null) BodyStream.streamed(() => cursor.next(), declaredOption)
+      else {
+        val chunk = bodyReader(() => ()).readAll(() => pollFrame(stream))
+        BodyStream.prefetched(chunk)
+      }
+      val request         = requestFrom(decoded, body)
+      // Prefetched/empty bodies are complete here; a streamed body completes
+      // when its cursor reaches END_STREAM (or the response-first reset below).
+      if (cursor == null) {
+        if (bodyDone != null) bodyDone.set(true)
+        if (bodyTimer != null) bodyTimer.cancel(true)
+      }
+      val response        =
+        if (!connector.requestTelemetry) dispatch.dispatch(request, routed)
+        else
+          dispatch.instrumentResponse(request, protocolName, () => activeConnectionCount.get())(
+            dispatch.dispatch(request, routed),
+          )
+      // Response-first disposition (RFC 9113 section 8.1): when the handler
+      // returned before the peer's END_STREAM, answer with the complete response
+      // and then cancel the rest of the upload with RST_STREAM(NO_ERROR).
+      // Forwarding `request.body` as the response body is the exception: the
+      // response writer consumes the live body, so the upload is not cancelled.
+      val forwardingBody  = cursor != null && (BodyForwarding.rootOf(response.body) eq body)
+      val cancelRemaining = cursor != null && !cursor.isEnded && !forwardingBody
+      if (cancelRemaining) {
+        if (bodyDone != null) bodyDone.set(true)
+        if (bodyTimer != null) bodyTimer.cancel(true)
+      }
       sendResponse(stream, request.method, response, flowController, hpackCodec, connection)
+      if (!stream.isClosed && (cancelRemaining || (forwardingBody && !cursor.isEnded))) {
+        resetStream(stream, connection, H2Error.Code.NO_ERROR)
+      }
     } catch {
-      case ResponseAborted =>
+      case failure: RequestBodyException =>
+        // A cursor failure has already reset the stream; a failure raised by
+        // the handler/awaitHeaders/prefetch path might not have, so ensure the
+        // stream cannot stay half-open silently.
+        if (!stream.isClosed) {
+          val code = failure match {
+            case _: RequestBodyException.TooLarge  => H2Error.Code.FLOW_CONTROL_ERROR
+            case _: RequestBodyException.Aborted   => H2Error.Code.CANCEL
+            case _: RequestBodyException.Malformed => H2Error.Code.PROTOCOL_ERROR
+          }
+          resetStream(stream, connection, code)
+        }
+      case ResponseAborted               =>
         () // Response HEADERS already on the wire and RST_STREAM already sent
       // (see StreamSender): an error response now would emit a second HEADERS
       // block and corrupt the peer's HPACK dynamic table. Fall through to the
       // `finally` (request-timer cancel, flow deregistration).
       case e: Throwable =>
+        if (bodyDone != null) bodyDone.set(true)
+        if (bodyTimer != null) bodyTimer.cancel(true)
         logger.error(
           "H2 stream error",
           "stream_id"     -> AttributeValue.LongValue(stream.id.toLong),
@@ -202,62 +302,75 @@ final class H2Transport[Ctx](
           } catch {
             case _: Throwable => () // Best effort: if error response also fails, give up silently
           }
+          if (cursor != null && !cursor.isEnded && !stream.isClosed) {
+            try resetStream(stream, connection, H2Error.Code.NO_ERROR)
+            catch { case _: Throwable => () }
+          }
         }
     } finally {
       if (bodyDone != null) bodyDone.set(true)
       if (bodyTimer != null) bodyTimer.cancel(true)
       requestTimer.cancel(true)
       releaseStream(flowController, connection, stream.id)
+      val _ = connection.takeDecodedRequestHeaders(stream.id)
     }
   }
-
-  private def instrumentRequest(request: Request): Response =
-    if (!connector.requestTelemetry) dispatch.handleRequest(request)
-    else dispatch.instrumentRequest(request, protocolName, () => activeConnectionCount.get())
 
   private def awaitHeaders(stream: MuxStream[Int, H2Frame, H2Frame], connection: H2Connection): Headers =
     awaitFrame(stream, connection, Long.MaxValue) match {
       case headers: Headers => headers
-      case other            => throw new IllegalStateException("Expected HTTP/2 HEADERS frame but received: " + other)
+      case other            =>
+        resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
+        throw RequestBodyException.Malformed("Expected HTTP/2 HEADERS frame but received: " + other)
     }
 
-  private def decodeRequest(
-    initialHeaders: Headers,
+  /**
+   * Decodes the request head that routing needs, before any body byte is read:
+   * pseudo-headers, request headers, declared `content-length`, the proxy view,
+   * and the routing URL. The proxy rewrite is applied only when the `Request`
+   * is materialised, so routing always sees the wire path exactly like H1.
+   */
+  private def decodeRequestHead(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
-    flowController: FlowController,
-    bodyDeadlineNanos: Long,
     peer: PeerInfo,
     peerTrusted: Boolean,
-  ): Request = {
+  ): H2Transport.DecodedHead = {
     // Decoded on the reader thread in wire order (see H2Connection.takeDecodedRequestHeaders);
     // decoding here would desync the shared decoder across concurrent streams (RFC 7541 2.3.2).
     val decodedHeaders = connection.takeDecodedRequestHeaders(stream.id)
+    if (decodedHeaders == null)
+      throw RequestBodyException.Aborted(
+        "HTTP/2 stream " + stream.id + " was reset before its request headers could be dispatched",
+      )
     val pseudoHeaders  = collectPseudoHeaders(decodedHeaders)
     val httpHeaders    = buildRequestHeaders(decodedHeaders, pseudoHeaders.authority)
     val declaredLength = declaredContentLength(httpHeaders)
-    val body           =
-      if (initialHeaders.endStream) {
-        checkEmptyBodyLength(stream, connection, declaredLength)
-        Body.empty
-      } else Body.fromChunk(readRequestBody(stream, connection, flowController, declaredLength, bodyDeadlineNanos))
     val proxy          = dispatch.resolveProxy(httpHeaders, peer, peerTrusted)
-
-    Request(
-      method = parseMethod(pseudoHeaders.method),
-      url = dispatch.applyProxyUrl(
-        parseUrl(
+    H2Transport.DecodedHead(
+      RequestHead(
+        method = parseMethod(pseudoHeaders.method),
+        url = parseUrl(
           pseudoHeaders.path,
           pseudoHeaders.scheme,
           pseudoHeaders.authority,
         ),
-        proxy,
+        headers = httpHeaders,
+        version = Version.`HTTP/2.0`,
       ),
-      headers = proxy.headers,
-      body = body,
-      version = Version.`HTTP/2.0`,
+      declaredLength,
+      proxy,
     )
   }
+
+  private def requestFrom(decoded: H2Transport.DecodedHead, body: Body): Request =
+    Request(
+      method = decoded.head.method,
+      url = dispatch.applyProxyUrl(decoded.head.url, decoded.proxy),
+      headers = decoded.proxy.headers,
+      body = body,
+      version = decoded.head.version,
+    )
 
   /**
    * Writes the response for one stream.
@@ -359,7 +472,13 @@ final class H2Transport[Ctx](
   ): Unit = {
     probeStreamOpen(stream)
     val frameSize       = Math.max(1, http2Config.maxFrameSize)
-    val knownLength     = response.body.length
+    // Use the remaining framed length for a one-shot request-origin stream: once
+    // a consumer has claimed it, forwarding the same body yields no bytes.
+    val knownLength     =
+      response.body.stream match {
+        case requestStream: RequestBodyChunkStream => requestStream.framedLength
+        case _                                     => response.body.length.toOption
+      }
     // A zero known length with no known chunk closes on HEADERS like an empty body.
     val bodyIsEmpty     = knownLength.contains(0L)
     val responseHeaders =
@@ -470,20 +589,21 @@ final class H2Transport[Ctx](
 
   /**
    * Sends one DATA frame under flow control, converting any post-headers
-   * failure (peer close, interrupt, deregistered stream, flow-control timeout)
-   * into a single RST_STREAM plus a [[H2Transport.Aborted]] control exception.
-   * The caller maps that to [[ResponseAborted]] so `handleStream` skips its
-   * error-response attempt: response HEADERS are already on the wire, so a
-   * second HEADERS block would corrupt the peer's HPACK dynamic table.
-   * Idempotent: the first abort wins, later failures are silent.
+   * failure into a [[H2Transport.Aborted]] control exception (the caller maps
+   * that to [[ResponseAborted]] so `handleStream` skips its error-response
+   * attempt: response HEADERS are already on the wire, so a second HEADERS
+   * block would corrupt the peer's HPACK dynamic table). Idempotent: the first
+   * abort wins, later failures are silent.
    *
-   * RST code choice: a genuine window-overflow violation
-   * ([[FlowController.FlowControlException]], RFC 9113 section 6.9.1) surfaces
-   * as FLOW_CONTROL_ERROR; every other send failure — including a bounded
-   * flow-control wait expiring ([[FlowController.FlowControlTimeout]], a local
-   * abort rather than a peer violation) — surfaces as CANCEL. Both go through
-   * the single T5 `H2ConnectionControl.sendRstStream` send site; no duplicate
-   * RST machinery lives here.
+   * A stream that is already closed, reset, or deregistered (peer RST/close,
+   * `StreamClosed`, `StreamCancelled`, `NoSuchElementException`) aborts quietly
+   * with no RST echo. A genuine window-overflow violation
+   * ([[FlowController.FlowControlException]], RFC 9113 section 6.9.1) resets
+   * with FLOW_CONTROL_ERROR; a bounded flow-control wait expiring
+   * ([[FlowController.FlowControlTimeout]], a local abort rather than a peer
+   * violation) and other send failures reset with CANCEL. Resets go through the
+   * single `H2ConnectionControl.sendRstStream` site; no duplicate RST machinery
+   * lives here.
    */
   private final class StreamSender(
     stream: MuxStream[Int, H2Frame, H2Frame],
@@ -496,23 +616,23 @@ final class H2Transport[Ctx](
       try {
         // A remotely-reset (or torn-down) stream must not consume window or
         // queue doomed DATA: abort promptly instead of waiting for a send
-        // failure. Both checks are single volatile reads (isClosed).
-        if (stream.isClosed) {
-          abort()
-          throw new H2Transport.Aborted
-        }
+        // failure. Both checks are single volatile reads (isClosed). A peer
+        // reset already ended the stream: no RST echo is owed.
+        if (stream.isClosed) throw new H2Transport.Aborted
         flowController.consumeSendWindow(stream.id, chunk.length, http2Config.sendWindowTimeoutMs)
         connection.writeDataFrame(stream, Data(stream.id, chunk, endStream = endStream))
         // A local END_STREAM legitimately moves a remotely-half-closed stream to
         // CLOSED; only a non-terminal frame closing means the peer reset us, in
-        // which case abort. Without this guard every response would emit a
-        // spurious RST_STREAM(CANCEL) after its final DATA.
-        if (!endStream && stream.isClosed) {
-          abort()
-          throw new H2Transport.Aborted
-        }
+        // which case abort without echoing an RST.
+        if (!endStream && stream.isClosed) throw new H2Transport.Aborted
       } catch {
         case error: H2Transport.Aborted             => throw error
+        case _: H2Connection.StreamClosed           =>
+          throw new H2Transport.Aborted
+        case _: FlowController.StreamCancelled      =>
+          throw new H2Transport.Aborted
+        case _: NoSuchElementException              =>
+          throw new H2Transport.Aborted
         case _: FlowController.FlowControlException =>
           abort(H2Error.Code.FLOW_CONTROL_ERROR)
           throw new H2Transport.Aborted
@@ -528,7 +648,7 @@ final class H2Transport[Ctx](
 
     private def abort(errorCode: H2Error.Code): Unit =
       if (aborted.compareAndSet(false, true)) {
-        try connection.connectionControl.sendRstStream(stream.id, errorCode)
+        try connection.sendReset(stream.id, errorCode)
         catch {
           case NonFatal(_) => ()
         }
@@ -546,128 +666,32 @@ final class H2Transport[Ctx](
   }
 
   /**
-   * Reads the request body DATA stream incrementally against the
-   * `Connector.maxRequestBodySize` cap: each DATA payload is accounted BEFORE
-   * it is buffered, so the byte that crosses the cap is never retained and an
-   * over-cap body never lands on the heap in full. On exceed the stream is
-   * reset with `RST_STREAM(FLOW_CONTROL_ERROR)` — the same code the response
-   * abort path uses for window-overflow violations — and the connection
-   * survives for sibling streams. A `content-length` that disagrees with the
-   * bytes actually received resets with `PROTOCOL_ERROR` instead.
-   *
-   * The reset reuses the single upstream send site
-   * (`H2ConnectionControl.sendRstStream`, shared with the response abort and
-   * timer paths): no parallel RST machinery lives here.
+   * Enforces the declared `content-length` before any body byte is retained,
+   * for both the buffered and the streamed path. A declared body over the
+   * effective limit is reset immediately with `FLOW_CONTROL_ERROR` (no drain;
+   * trailing DATA is credited on the closed-stream path); a malformed or
+   * conflicting (`-1`) length resets with `PROTOCOL_ERROR`. Both surface as
+   * public [[RequestBodyException]] values.
    */
-  private def readRequestBody(
+  private def validateDeclaredLength(
     stream: MuxStream[Int, H2Frame, H2Frame],
     connection: H2Connection,
-    flowController: FlowController,
     declaredLength: Long,
-    deadlineNanos: Long,
-  ): Chunk[Byte] = {
-    val maxBytes = connector.maxRequestBodySize
+    maxBytes: Long,
+  ): Unit = {
     if (declaredLength != Long.MinValue) {
       if (declaredLength > maxBytes) {
-        // Declared over the cap: drain the wire (retaining nothing) so the
-        // reset below cannot race trailing DATA delivery, then reset.
-        discardRequestBody(stream, connection, flowController, deadlineNanos)
+        // Declared over the effective limit: reset immediately. Any trailing
+        // DATA the peer already put on the wire is dropped and credited by the
+        // closed-stream data path, so no drain is needed before resetting.
         resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
-        throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
+        throw RequestBodyException.TooLarge(maxBytes)
       } else if (declaredLength < 0L) {
         resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-        throw H2Transport.RequestBodyLengthMismatch(stream.id, declaredLength, 0L)
+        throw RequestBodyException.Malformed(
+          "HTTP/2 request body on stream " + stream.id + " has an invalid content-length " + declaredLength,
+        )
       }
-    }
-
-    val builder  = Chunk.newBuilder[Byte]
-    var received = 0L
-    var done     = false
-
-    while (!done) {
-      // One dequeue batch: the frame that unblocked the read plus every frame
-      // already queued behind it. Credit is emitted once for the whole batch
-      // (see `emitDequeuedCredit`), so the peer's DATA-frame count - not the
-      // bytes it sent - cannot drive the server's WINDOW_UPDATE count.
-      var frame    = awaitFrame(stream, connection, deadlineNanos)
-      var terminal = false
-      var more     = true
-      while (more && !done) {
-        frame match {
-          case data: Data       =>
-            // Credit at the dequeue point, not at handler consumption: the peer
-            // must be able to keep the wire busy while the handler works.
-            flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
-            val size = data.data.length.toLong
-            // Account BEFORE buffering: the byte that crosses the cap is never retained.
-            if (received + size > maxBytes) {
-              resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
-              throw H2Transport.RequestBodyTooLarge(stream.id, maxBytes)
-            }
-            builder ++= data.data
-            received += size
-            if (data.endStream) {
-              done = true
-              terminal = true
-              checkReceivedLength(stream, connection, declaredLength, received)
-            }
-          case headers: Headers =>
-            done = headers.endStream
-            if (headers.endStream) {
-              terminal = true
-              checkReceivedLength(stream, connection, declaredLength, received)
-            }
-          case _: WindowUpdate  => ()
-          case other => throw new IllegalStateException("Unexpected HTTP/2 frame while reading request body: " + other)
-        }
-        if (!done) {
-          frame = pollFrame(stream)
-          more = frame != null
-        } else more = false
-      }
-      emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = !terminal)
-    }
-
-    builder.result()
-  }
-
-  /**
-   * Reads until end-of-stream, retaining no bytes. Used when the declared
-   * `content-length` already exceeds the cap: draining keeps connection-level
-   * framing intact so the subsequent reset cannot race trailing DATA delivery.
-   * Retention stays at zero throughout; the peer's flow-control window bounds
-   * how much can arrive, and every drained frame is credited at the dequeue
-   * point exactly like a retained one - once per batch, like the retaining
-   * path.
-   */
-  private def discardRequestBody(
-    stream: MuxStream[Int, H2Frame, H2Frame],
-    connection: H2Connection,
-    flowController: FlowController,
-    deadlineNanos: Long,
-  ): Unit = {
-    var done = false
-    while (!done) {
-      var frame    = awaitFrame(stream, connection, deadlineNanos)
-      var terminal = false
-      var more     = true
-      while (more && !done) {
-        frame match {
-          case data: Data       =>
-            flowController.onDataDequeued(stream.id, FlowController.paddedLength(data))
-            done = data.endStream
-            terminal = done
-          case headers: Headers => done = headers.endStream; terminal = done
-          case _: WindowUpdate  => ()
-          case other            =>
-            throw new IllegalStateException("Unexpected HTTP/2 frame while discarding request body: " + other)
-        }
-        if (!done) {
-          frame = pollFrame(stream)
-          more = frame != null
-        } else more = false
-      }
-      emitDequeuedCredit(flowController, connection, stream.id, allowStreamCredit = !terminal)
     }
   }
 
@@ -764,29 +788,11 @@ final class H2Transport[Ctx](
     connection: H2Connection,
     declaredLength: Long,
   ): Unit =
-    if (declaredLength != Long.MinValue) {
-      if (declaredLength != 0L) {
-        if (declaredLength > connector.maxRequestBodySize) {
-          resetStream(stream, connection, H2Error.Code.FLOW_CONTROL_ERROR)
-          throw H2Transport.RequestBodyTooLarge(stream.id, connector.maxRequestBodySize)
-        } else {
-          resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-          throw H2Transport.RequestBodyLengthMismatch(stream.id, declaredLength, 0L)
-        }
-      }
-    }
-
-  private def checkReceivedLength(
-    stream: MuxStream[Int, H2Frame, H2Frame],
-    connection: H2Connection,
-    declaredLength: Long,
-    received: Long,
-  ): Unit =
-    if (declaredLength != Long.MinValue) {
-      if (declaredLength != received) {
-        resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
-        throw H2Transport.RequestBodyLengthMismatch(stream.id, declaredLength, received)
-      }
+    if (declaredLength != Long.MinValue && declaredLength != 0L) {
+      resetStream(stream, connection, H2Error.Code.PROTOCOL_ERROR)
+      throw RequestBodyException.Malformed(
+        "HTTP/2 request body on stream " + stream.id + " declared content-length " + declaredLength + " but received 0 bytes",
+      )
     }
 
   /**
@@ -817,7 +823,7 @@ final class H2Transport[Ctx](
     connection: H2Connection,
     errorCode: H2Error.Code,
   ): Unit =
-    try connection.connectionControl.sendRstStream(stream.id, errorCode)
+    try connection.sendReset(stream.id, errorCode)
     catch {
       case NonFatal(_) => ()
     }
@@ -830,7 +836,7 @@ final class H2Transport[Ctx](
    */
   private def pollFrame(stream: MuxStream[Int, H2Frame, H2Frame]): H2Frame =
     toReceivedFrame(stream.receive()) match {
-      case Left(error) => throw new IllegalStateException("HTTP/2 stream receive failed: " + error)
+      case Left(error) => throw RequestBodyException.Aborted("HTTP/2 stream receive failed: " + error)
       case Right(next) => next
     }
 
@@ -843,17 +849,17 @@ final class H2Transport[Ctx](
     while (frame == null) {
       // Fused off path: the far-future sentinel means timeouts are disabled,
       // so skip the per-iteration nanoTime read entirely.
-      if (deadlineNanos != Long.MaxValue && System.nanoTime() > deadlineNanos) {
+      if (deadlineNanos != Long.MaxValue && System.nanoTime() > deadlineNanos && !connection.peerEnded(stream.id)) {
         // Time-to-complete exceeded: reset with CANCEL on the single shared
         // control path, then surface the timeout (the 500 guard below skips
         // reset streams, so no HEADERS follows the RST). Skipped when the
         // stream is already closed (the virtual-thread timer won the race and
         // its RST is on the wire): never RST a closed stream twice.
         if (!stream.isClosed) resetStream(stream, connection, H2Error.Code.CANCEL)
-        throw H2Transport.StreamTimeout(stream.id, deadlineNanos)
+        throw RequestBodyException.Aborted("HTTP/2 stream " + stream.id + " exceeded body time-to-complete deadline")
       }
       toReceivedFrame(stream.receive()) match {
-        case Left(error) => throw new IllegalStateException("HTTP/2 stream receive failed: " + error)
+        case Left(error) => throw RequestBodyException.Aborted("HTTP/2 stream receive failed: " + error)
         case Right(next) => frame = next
         case null        => park()
       }
@@ -956,15 +962,19 @@ final class H2Transport[Ctx](
     responseHeaders: List[HeaderField],
     endStream: Boolean,
   ): Unit =
-    connection.writeHeadersDirect(
-      stream,
-      Headers(
-        stream.id,
-        hpackCodec.encode(responseHeaders),
-        endStream = endStream,
-        endHeaders = true,
-      ),
-    )
+    try
+      connection.writeHeadersDirect(
+        stream,
+        Headers(
+          stream.id,
+          hpackCodec.encode(responseHeaders),
+          endStream = endStream,
+          endHeaders = true,
+        ),
+      )
+    catch {
+      case _: H2Connection.StreamClosed => throw ResponseAborted
+    }
 
   private def buildResponseHeaders(
     response: Response,
@@ -1040,31 +1050,28 @@ final class H2Transport[Ctx](
 object H2Transport {
 
   /**
-   * Thrown after resetting the stream when a request body crosses
-   * `Connector.maxRequestBodySize`.
+   * The routing view of a request head plus what body materialisation needs:
+   * the declared length and the proxy-resolved header/host view. Built before
+   * any body byte is read so a streaming route can decide without buffering.
    */
-  final case class RequestBodyTooLarge(streamId: Int, maxBytes: Long)
-      extends java.io.IOException(
-        s"HTTP/2 request body on stream $streamId exceeded maxRequestBodySize of $maxBytes bytes",
-      )
+  private final case class DecodedHead(
+    head: RequestHead,
+    declaredLength: Long,
+    proxy: EngineDispatch.ResolvedProxy,
+  )
 
   /**
-   * Thrown after resetting the stream when `content-length` disagrees with the
-   * bytes actually received.
+   * Wraps a mux/receive failure raised while the handler is pulling a streamed
+   * body so it crosses dispatch as an engine-level body failure, not a defect.
    */
-  final case class RequestBodyLengthMismatch(streamId: Int, declared: Long, received: Long)
-      extends java.io.IOException(
-        s"HTTP/2 request body on stream $streamId declared content-length $declared but received $received bytes",
-      )
-
-  /**
-   * Thrown after resetting the stream with `RST_STREAM(CANCEL)` when body
-   * completion exceeds its time-to-complete deadline.
-   */
-  final case class StreamTimeout(streamId: Int, deadlineNanos: Long)
-      extends java.util.concurrent.TimeoutException(
-        s"HTTP/2 stream $streamId exceeded body time-to-complete deadline",
-      )
+  private[h2] def asBodyFailure(error: Throwable): RequestBodyException =
+    error match {
+      case failure: RequestBodyException => failure
+      case other                         =>
+        RequestBodyException.Aborted(
+          "HTTP/2 request body read failed: " + Option(other.getMessage).getOrElse(other.getClass.getSimpleName),
+        )
+    }
 
   /**
    * Per-stream abort marker: lives on the companion (static, stable prefix)

@@ -16,7 +16,7 @@
 
 package zio.http.h2
 
-import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.concurrent.locks.{Condition, ReentrantLock}
 import java.util.concurrent.TimeUnit
 
@@ -26,22 +26,27 @@ import java.util.concurrent.TimeUnit
  *
  * Send side: `consumeSendWindow` parks the calling Loom virtual thread on a
  * Condition under backpressure (no spin, no ZIO fiber involved). The park is
- * always bounded (see `DefaultSendWindowTimeoutMs`): apart from WINDOW_UPDATE
- * and `removeStream` there is no other external signaler, so an unbounded wait
- * would let a dead peer park a virtual thread forever. On expiry the waiter
- * gets a [[FlowController.FlowControlTimeout]] and the caller is expected to
- * reset the stream; windows are untouched.
+ * always bounded (see `DefaultSendWindowTimeoutMs`) and also wakes on
+ * WINDOW_UPDATE, stream reset/cancellation ([[cancelStream]] /
+ * [[removeStream]]) and connection-level updates, so a dead or reset peer
+ * cannot park a virtual thread forever. On expiry the waiter gets a
+ * [[FlowController.FlowControlTimeout]] and the caller is expected to reset the
+ * stream; windows are untouched. A reset stream wakes with
+ * [[FlowController.StreamCancelled]] and the sender aborts quietly without
+ * echoing an RST.
  *
  * Receive side: the connection window
  * ([[FlowController.ConnectionReceiveWindow]]) and each stream's advertised
- * `INITIAL_WINDOW_SIZE` are charged on arrival ([[onDataReceived]]) and
- * credited back when the transport dequeues the bytes ([[onDataDequeued]]) -
- * never when a handler looks at the body, so a slow handler cannot stall an
- * upload. Credit is only handed out once half a window has been consumed; the
- * emitted increment restores the internal window ([[onCreditEmitted]]), so the
- * window never runs ahead of what the peer was told. Windows are never allowed
- * to go negative: an overrun clamps to zero and is reported to the caller,
- * which resets the stream or fails the connection.
+ * `INITIAL_WINDOW_SIZE` are charged on arrival ([[onDataReceived]]). Connection
+ * credit is returned as frames are queued (for streamed and marked-buffered
+ * streams) or dequeued/dropped; per-stream credit is returned only when the
+ * buffered body is dequeued or the streaming handler pulls the frame, so a slow
+ * streaming consumer stalls only its own stream. Credit is only handed out once
+ * half a window has been consumed; the emitted increment restores the internal
+ * window ([[onCreditEmitted]]), so the window never runs ahead of what the peer
+ * was told. Windows are never allowed to go negative: an overrun clamps to zero
+ * and is reported to the caller, which resets the stream or fails the
+ * connection.
  *
  * jvm-perf notes: the wait stays a Condition park (no spinning); lengths and
  * deadlines are primitive `long`/`int` (no boxing); the hot consume/charge
@@ -112,33 +117,140 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
    */
   def onDataReceived(streamId: Int, paddedLength: Int): FlowController.ReceiveOutcome = {
     if (paddedLength <= 0) return FlowController.ReceiveOutcome.Allowed
-    val connectionOk = FlowController.charge(connectionReceiveValue, paddedLength)
-    val state        = streamStates.get(streamId)
-    val streamOk     = if (state.eq(null)) true else FlowController.charge(state.receiveWindow, paddedLength)
-    if (connectionOk && streamOk) FlowController.ReceiveOutcome.Allowed
-    else new FlowController.ReceiveOutcome(streamExceeded = !streamOk, connectionExceeded = !connectionOk)
+    lock.lock()
+    try {
+      val connectionOk = FlowController.charge(connectionReceiveValue, paddedLength)
+      val state        = streamStates.get(streamId)
+      val streamOk     = if (state.eq(null)) true else FlowController.charge(state.receiveWindow, paddedLength)
+      if (connectionOk && streamOk) FlowController.ReceiveOutcome.Allowed
+      else new FlowController.ReceiveOutcome(streamExceeded = !streamOk, connectionExceeded = !connectionOk)
+    } finally lock.unlock()
   }
 
   /**
-   * Records inbound DATA that has left the mux queue and is being consumed by
-   * the stream's body assembler. Credit is computed at this dequeue point, not
-   * at handler consumption: a handler that is slow to look at the bytes must
-   * not stall the peer's window.
-   *
-   * The bytes join the connection pool immediately and unconditionally, and
-   * separately the stream's own credit. The two levels are independent: the
-   * peer needs credit on both windows for the same bytes, so keeping the
-   * connection pool fed only by *stream* emissions (as an earlier revision did)
-   * starves it whenever every stream stays under its half-window threshold - a
-   * connection-window deadlock with several concurrent small uploads, where no
-   * stream ever owes an increment and the connection therefore never gets one.
+   * Records inbound DATA that has left the mux queue and is being consumed by a
+   * buffered/prefetch body assembler. For a stream marked buffered, the
+   * connection-level credit was already settled at queue/mark time, so only the
+   * per-stream credit is added here; unmarked callers (legacy/unit paths) still
+   * credit both levels. A removed stream (`state == null`) adds nothing:
+   * teardown already settled its connection credit, avoiding double credit.
    */
   def onDataDequeued(streamId: Int, paddedLength: Int): Unit = {
     if (paddedLength <= 0) return
     totalDequeued.addAndGet(paddedLength.toLong)
-    connectionCreditPool.addAndGet(paddedLength.toLong)
-    val state = streamStates.get(streamId)
-    if (state.ne(null)) state.credit.addAndGet(paddedLength.toLong)
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.ne(null)) {
+        if (!state.buffered.get()) connectionCreditPool.addAndGet(paddedLength.toLong)
+        state.credit.addAndGet(paddedLength.toLong)
+      }
+    } finally lock.unlock()
+  }
+
+  // ---------------------------------------------------------------- streaming
+  // A streamed request body is consumer-paced on purpose: the per-stream
+  // receive window is only credited when the handler pulls a frame, so a slow
+  // consumer stops the peer at its advertised window instead of growing the
+  // inbound queue. The *connection* window is not consumer-paced, because one
+  // slow stream must never starve its siblings: it is credited when the frame
+  // is queued for an already-marked streaming stream. Frames queued before the
+  // mark are tracked in `uncredited` and moved to the connection pool when the
+  // cursor first pulls (or when the stream is released), so every byte is
+  // credited exactly once.
+
+  /**
+   * Marks `streamId` as consumer-paced. Idempotent; a stream that is already
+   * gone is simply not marked.
+   */
+  private[h2] def markStreaming(streamId: Int): Unit = {
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.ne(null)) state.streaming.set(true)
+    } finally lock.unlock()
+  }
+
+  /**
+   * Declares `streamId` non-streaming (prefetch/read-before-dispatch): its
+   * connection-level credit is settled immediately for every frame already
+   * queued, and subsequent queued frames are credited immediately on arrival.
+   * Per-stream credit is still granted at [[onDataDequeued]].
+   *
+   * Must be called before the transport dequeues body frames so no frame can be
+   * both settled here and credited again by [[onDataDequeued]].
+   */
+  private[h2] def markBuffered(streamId: Int): Unit = {
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.ne(null)) {
+        state.buffered.set(true)
+        val pending = state.uncredited.getAndSet(0L)
+        if (pending > 0L) connectionCreditPool.addAndGet(pending)
+      }
+    } finally lock.unlock()
+  }
+
+  /**
+   * Atomically classifies one DATA frame that reached a stream's queue for
+   * connection-credit accounting: an already-streaming or already-marked
+   * buffered stream is credited to the connection pool now (returns `true`). A
+   * stream whose delivery mode is still undecided records the bytes as
+   * uncredited for later claim/mark/teardown, or, if the stream has already
+   * been removed, credits the connection pool immediately so the bytes are
+   * never dropped by a publication/teardown race.
+   */
+  private[h2] def onStreamingDelivery(streamId: Int, paddedLength: Int): Boolean = {
+    if (paddedLength <= 0) return false
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.eq(null) || state.streaming.get() || state.buffered.get()) {
+        connectionCreditPool.addAndGet(paddedLength.toLong)
+        true
+      } else {
+        state.uncredited.addAndGet(paddedLength.toLong)
+        false
+      }
+    } finally lock.unlock()
+  }
+
+  /**
+   * Moves every byte queued before the streaming mark into the connection
+   * credit pool. Called when the cursor is created (the mark is already set)
+   * and again on each pull, so a frame that raced the mark is not missed.
+   */
+  private[h2] def claimStreamingConnectionCredit(streamId: Int): Unit = {
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.ne(null)) {
+        val pending = state.uncredited.getAndSet(0L)
+        if (pending > 0L) connectionCreditPool.addAndGet(pending)
+      }
+    } finally lock.unlock()
+  }
+
+  /**
+   * Records one frame the streaming consumer pulled from the mux queue. The
+   * stream-level credit becomes due here - this is the demand signal - while
+   * connection credit was already granted at queuing time. `allowStreamCredit`
+   * is false for the terminal frame: no per-stream WINDOW_UPDATE may follow the
+   * peer's END_STREAM.
+   */
+  private[h2] def onStreamingDataPulled(streamId: Int, paddedLength: Int, allowStreamCredit: Boolean): Unit = {
+    if (paddedLength <= 0) return
+    totalDequeued.addAndGet(paddedLength.toLong)
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.ne(null)) {
+        val pending = state.uncredited.getAndSet(0L)
+        if (pending > 0L) connectionCreditPool.addAndGet(pending)
+        if (allowStreamCredit) state.credit.addAndGet(paddedLength.toLong)
+      }
+    } finally lock.unlock()
   }
 
   /**
@@ -185,23 +297,49 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
    * leaves the local window slightly more tolerant than the peer's, which is
    * safe: a peer cannot send against credit it was never told about.
    *
-   * A stream's bytes are already in the connection pool (see
-   * [[onDataDequeued]]), so a stream-level increment never changes the
-   * connection's pending credit: the two windows are credited independently for
-   * the same bytes.
+   * Per-stream bytes and connection-pool bytes are credited independently for
+   * the same frames (see [[onStreamingDataPulled]] and [[markBuffered]]), so a
+   * stream-level increment never changes the connection's pending credit.
    */
   def takeStreamCredit(streamId: Int): Int = {
-    val state = streamStates.get(streamId)
-    if (state.eq(null)) 0
-    else {
-      val pending = state.credit.get()
-      if (pending < streamCreditThreshold) 0
-      else if (state.credit.compareAndSet(pending, 0L)) {
-        val increment = FlowController.toIncrement(pending)
-        FlowController.refund(state.receiveWindow, increment, initialStreamWindow)
-        increment
-      } else takeStreamCredit(streamId)
-    }
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.eq(null)) 0
+      else {
+        var result = 0
+        var done   = false
+        while (!done) {
+          val pending = state.credit.get()
+          if (pending < streamCreditThreshold) {
+            result = 0
+            done = true
+          } else if (state.credit.compareAndSet(pending, 0L)) {
+            result = FlowController.toIncrement(pending)
+            FlowController.refund(state.receiveWindow, result, initialStreamWindow)
+            done = true
+          }
+        }
+        result
+      }
+    } finally lock.unlock()
+  }
+
+  /**
+   * Marks `streamId` cancelled and wakes a sender parked in
+   * [[consumeSendWindow]]. Called by the local reset path and on peer
+   * RST_STREAM so the parked response writer aborts quietly instead of waiting
+   * out the send-window timeout or emitting a second RST.
+   */
+  private[h2] def cancelStream(streamId: Int): Unit = {
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.ne(null)) {
+        state.cancelled.set(true)
+        state.updated.signalAll()
+      }
+    } finally lock.unlock()
   }
 
   /**
@@ -212,13 +350,19 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
    * immediately is never charged against a stale zero window.
    */
   def takeConnectionCredit(): Int = {
-    val pending = connectionCreditPool.get()
-    if (pending < FlowController.ConnectionCreditThreshold) 0
-    else if (connectionCreditPool.compareAndSet(pending, 0L)) {
-      val increment = FlowController.toIncrement(pending)
-      FlowController.refund(connectionReceiveValue, increment, FlowController.ConnectionReceiveWindow)
-      increment
-    } else takeConnectionCredit()
+    var result = 0
+    var done   = false
+    while (!done) {
+      val pending = connectionCreditPool.get()
+      if (pending < FlowController.ConnectionCreditThreshold) done = true
+      else if (connectionCreditPool.compareAndSet(pending, 0L)) {
+        val increment = FlowController.toIncrement(pending)
+        FlowController.refund(connectionReceiveValue, increment, FlowController.ConnectionReceiveWindow)
+        result = increment
+        done = true
+      }
+    }
+    result
   }
 
   /**
@@ -251,8 +395,11 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
 
   /** Test accessor: the per-stream credit awaiting an increment. */
   private[http] def pendingStreamCreditBytes(streamId: Int): Long = {
-    val state = streamStates.get(streamId)
-    if (state.eq(null)) 0L else state.credit.get()
+    lock.lock()
+    try {
+      val state = streamStates.get(streamId)
+      if (state.eq(null)) 0L else state.credit.get()
+    } finally lock.unlock()
   }
 
   def consumeSendWindow(streamId: Int, bytes: Int): Unit =
@@ -263,7 +410,8 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
    * connection- and stream-level window, then throws
    * [[FlowController.FlowControlTimeout]] leaving both windows untouched. A
    * late WINDOW_UPDATE still resumes the waiter normally as long as the
-   * deadline has not passed (no spurious timeout).
+   * deadline has not passed (no spurious timeout). A stream reset while parked
+   * wakes with [[FlowController.StreamCancelled]] instead.
    */
   def consumeSendWindow(streamId: Int, bytes: Int, timeoutMs: Long): Unit = {
     require(bytes >= 0, "Flow-control bytes must be non-negative")
@@ -274,12 +422,14 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
       val state    = requireStreamState(streamId)
       val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.max(0L))
       while (connectionWindowValue.get() < bytes || state.window.get() < bytes) {
+        if (state.cancelled.get()) throw new FlowController.StreamCancelled(streamId)
         val remaining = deadline - System.nanoTime()
         if (remaining <= 0L) throw new FlowController.FlowControlTimeout(streamId, bytes, timeoutMs)
         // Await on the window that is actually short so a WINDOW_UPDATE for
         // the other level cannot wake us spuriously; the loop re-checks both.
         if (connectionWindowValue.get() < bytes) connectionUpdated.awaitNanos(remaining)
         else state.updated.awaitNanos(remaining)
+        if (state.cancelled.get()) throw new FlowController.StreamCancelled(streamId)
         ensureStreamRegistered(streamId, state)
       }
       connectionWindowValue.addAndGet(-bytes)
@@ -321,20 +471,26 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   }
 
   /**
-   * Removes `streamId` from flow control. Its received-but-uncredited bytes are
-   * already in the connection credit pool ([[onDataDequeued]] credits both
-   * levels), so nothing is lost when the stream disappears: no WINDOW_UPDATE
-   * may follow a removed stream, and the connection-level increment covers
-   * them. Returns the connection-level increment this true-up made due, or 0;
-   * the caller emits it.
+   * Removes `streamId` from flow control and wakes any sender parked in
+   * [[consumeSendWindow]] with [[StreamCancelled]]. No per-stream WINDOW_UPDATE
+   * may follow a removed stream: its remaining per-stream credit is discarded,
+   * while bytes queued before the delivery mode was decided are moved into the
+   * connection credit pool here so nothing leaks. Returns the connection-level
+   * increment this true-up made due, or 0; the caller emits it.
    */
   def removeStream(streamId: Int): Int = {
     lock.lock()
     try {
       val state = streamStates.remove(streamId)
       if (state.ne(null)) {
-        state.updated.signalAll()
+        state.cancelled.set(true)
         state.credit.set(0L)
+        state.updated.signalAll()
+        // Any bytes queued before the delivery mode was decided (or before the
+        // streaming cursor claimed them) were never connection-credited; the
+        // stream is going away, so credit them now instead of leaking them.
+        val uncredited = state.uncredited.getAndSet(0L)
+        if (uncredited > 0L) connectionCreditPool.addAndGet(uncredited)
       }
       connectionUpdated.signalAll()
     } finally lock.unlock()
@@ -464,8 +620,8 @@ object FlowController {
 
   /**
    * A `consumeSendWindow` park outlived its bound with no WINDOW_UPDATE and no
-   * `removeStream`. Local abort signal, not a peer protocol violation: the send
-   * path maps it to RST_STREAM(CANCEL), reusing the single T5 RST send site.
+   * reset. Local abort signal, not a peer protocol violation: the send path
+   * maps it to RST_STREAM(CANCEL), reusing the single shared RST send site.
    */
   final class FlowControlTimeout(streamId: Int, bytes: Int, timeoutMs: Long)
       extends IllegalStateException(
@@ -474,9 +630,30 @@ object FlowController {
     override def fillInStackTrace(): Throwable = this
   }
 
+  /** A reset/closed stream woke a parked sender; no RST echo is owed. */
+  final class StreamCancelled(streamId: Int)
+      extends IllegalStateException(s"HTTP/2 stream $streamId was reset while waiting for the send window") {
+    override def fillInStackTrace(): Throwable = this
+  }
+
   private final class StreamState(initialWindow: Int, val updated: Condition) {
     val window: AtomicInteger        = new AtomicInteger(initialWindow)
     val receiveWindow: AtomicInteger = new AtomicInteger(initialWindow)
     val credit: AtomicLong           = new AtomicLong(0L)
+
+    /** Consumer-paced receive credit (see [[markStreaming]]). */
+    val streaming: AtomicBoolean = new AtomicBoolean(false)
+
+    /** Prefetch/read-before-dispatch mode: connection credit at queue time. */
+    val buffered: AtomicBoolean = new AtomicBoolean(false)
+
+    /** Set on reset so a parked sender wakes and aborts without an RST echo. */
+    val cancelled: AtomicBoolean = new AtomicBoolean(false)
+
+    /**
+     * DATA queued before the delivery mode was decided, awaiting connection
+     * credit.
+     */
+    val uncredited: AtomicLong = new AtomicLong(0L)
   }
 }

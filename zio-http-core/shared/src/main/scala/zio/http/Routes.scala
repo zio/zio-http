@@ -25,6 +25,15 @@ final class Routes[-Ctx] private (private[http] val routes: Chunk[Route[Ctx]]) {
     middleware(this)
 
   /**
+   * Transforms every route's handler while preserving route metadata such as
+   * [[Route#bodyLimit]]. Middleware that wraps handlers should use this method
+   * (or [[Route#withHandler]]) instead of rebuilding routes with
+   * `Route(route.pattern, wrapped)`.
+   */
+  def mapHandlers[Ctx2](f: Handler[Ctx, Any] => Handler[Ctx2, Any]): Routes[Ctx2] =
+    new Routes(routes.map(route => route.withHandler(f(route.handler))))
+
+  /**
    * Context-neutral composition: applies a middleware that neither consumes nor
    * alters the context (it only wraps handlers / passes `ctx` through), keeping
    * this Routes' type parameters unchanged.

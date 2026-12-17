@@ -53,7 +53,7 @@ object H1SmokeSpec extends ZIOSpecDefault {
     Route(
       RoutePattern(Method.POST, "/echo"),
       handler { (req: Request) =>
-        responseAsResult(Response(status = Status.Ok, body = req.body))
+        responseAsResult(Response(status = Status.Ok, body = Body.fromChunk(req.body.toChunk)))
       },
     ),
     Route(

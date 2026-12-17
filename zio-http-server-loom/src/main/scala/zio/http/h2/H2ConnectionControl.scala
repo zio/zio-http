@@ -30,6 +30,7 @@ final class H2ConnectionControl(
   lastStreamId: () => Int = () => 0,
   drainTimeoutMs: Long = 1000,
   onGracefulShutdown: () => Unit = () => (),
+  timerResetHandler: (Int, H2Error.Code) => Unit = null,
 ) {
   // Single shared writer lock: the live H2Connection passes its own
   // writeLock here so GOAWAY/RST_STREAM bytes and the connection's response
@@ -64,6 +65,16 @@ final class H2ConnectionControl(
     writeFrame(H2Frame.RstStream(streamId, errorCode), flush = true)
     mux.cancel(streamId, MuxError.Cancelled(streamId, errorCode.toString))
   }
+
+  /**
+   * Timer-initiated stream reset. The live connection supplies a handler that
+   * routes through its single reset path so stream bookkeeping (active streams,
+   * lifecycle, decoded headers, locally-reset tracking) is cleaned up; unit
+   * tests without a connection fall back to the raw wire reset.
+   */
+  private def resetFromTimer(streamId: Int, errorCode: H2Error.Code): Unit =
+    if (timerResetHandler != null) timerResetHandler(streamId, errorCode)
+    else sendRstStream(streamId, errorCode)
 
   def handleRstStream(frame: H2Frame.RstStream): Unit =
     mux.cancel(frame.streamId, MuxError.Cancelled(frame.streamId, frame.errorCode.toString))
@@ -144,7 +155,7 @@ final class H2ConnectionControl(
                 // Re-check at send time: the stream may have completed between
                 // the deadline firing and the wire write below.
                 if (!future.isCancelled && stillPending() && (!requireOpenStream || isStreamOpen(streamId))) {
-                  try sendRstStream(streamId, errorCode)
+                  try resetFromTimer(streamId, errorCode)
                   catch { case NonFatal(_) => () }
                 }
                 future.complete()
@@ -177,7 +188,7 @@ final class H2ConnectionControl(
             .name("zio-http-h2-request-timeout-" + streamId)
             .unstarted(runnable {
               try {
-                if (!future.isCancelled && isStreamOpen(streamId)) sendRstStream(streamId, H2Error.Code.CANCEL)
+                if (!future.isCancelled && isStreamOpen(streamId)) resetFromTimer(streamId, H2Error.Code.CANCEL)
                 future.complete()
               } catch {
                 case NonFatal(error) => future.fail(error)
