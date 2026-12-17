@@ -14,6 +14,23 @@ object HandlerAspectSpec extends ZIOSpecDefault {
           bodyString <- response.body.asString
         } yield assertTrue(bodyString == "1")
       },
+      test("HandlerAspect with generic tagged context preserves the remaining environment") {
+        def applyAspect[Env, Ctx: Tag](
+          handler0: Handler[Env & Ctx, Nothing, Request, Response],
+          aspect: HandlerAspect[Env, Ctx],
+        ): Handler[Env, Response, Request, Response] =
+          handler0.@@[Env](aspect)
+
+        val handlerAspect = HandlerAspect.interceptIncomingHandler(handler((req: Request) => (req, req.headers.size)))
+        val handler0: Handler[Boolean & Int, Nothing, Request, Response] =
+          handler((_: Request) => withContext((b: Boolean, i: Int) => Response.text(s"$b $i")))
+        val handler1 = applyAspect[Boolean, Int](handler0, handlerAspect)
+
+        for {
+          response <- handler1(Request(headers = Headers("accept", "*"))).provideSomeEnvironment[Scope](_.add(true))
+          body     <- response.body.asString
+        } yield assertTrue(body == "true 1")
+      },
       // format: off
       test("HandlerAspect with context can eliminate environment type partially") {
         val handlerAspect = HandlerAspect.interceptIncomingHandler(handler((req: Request) => (req, req.headers.size)))
