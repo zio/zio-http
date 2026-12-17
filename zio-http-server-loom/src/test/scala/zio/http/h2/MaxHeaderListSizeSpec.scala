@@ -1,9 +1,5 @@
 package zio.http.h2
 
-import java.io.EOFException
-import java.net.Socket
-import java.nio.charset.StandardCharsets
-
 import zio._
 import zio.blocks.chunk.Chunk
 import zio.blocks.context.Context
@@ -11,6 +7,7 @@ import zio.blocks.endpoint.RoutePattern
 import zio.test.TestAspect.sequential
 import zio.test._
 
+import zio.http.ResultType._
 import zio.http.h2.H2Frame._
 import zio.http.h2.hpack.{HeaderField, Hpack, HpackDecoder}
 import zio.http.{
@@ -20,10 +17,13 @@ import zio.http.{
   Handler,
   Http2Config,
   LoomServer,
+  Method,
   Protocol,
+  Request,
   Response,
   Route,
   Routes,
+  handler,
 }
 
 /**
@@ -167,7 +167,13 @@ object MaxHeaderListSizeSpec extends ZIOSpecDefault {
   // ─── helpers ──────────────────────────────────────────────────────────────
 
   private val SimpleRoutes: Routes[Any] =
-    Routes(Route(RoutePattern.GET, Handler.succeed(Response.ok)))
+    Routes(
+      Route(RoutePattern.GET, Handler.succeed(Response.ok)),
+      Route(
+        RoutePattern(Method.POST, "/"),
+        handler { (req: Request) => req.body.toChunk; responseAsResult(Response.ok) },
+      ),
+    )
 
   private def withServer[R](
     http2Config: Http2Config,
@@ -194,24 +200,10 @@ object MaxHeaderListSizeSpec extends ZIOSpecDefault {
    * RST_STREAM error code (or GOAWAY code on connection error) and fails the
    * fiber if the stream is ever served normally — proving no header leak.
    */
-  private final class RejectProbeClient(port: Int) extends AutoCloseable {
-    private val PrefaceBytes =
-      "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
-
-    private val socket = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(8000)
-    private val out    = socket.getOutputStream
-    private val rawIn  = socket.getInputStream
-    private var buffer = Chunk.empty[Byte]
-
+  private final class RejectProbeClient(port: Int) extends H2RawClientFixture.RawWireH2Client(port, 8000) {
     private val decoder = new HpackDecoder()
 
     handshake()
-
-    def sendFrame(frame: H2Frame): Unit = {
-      out.write(FrameCodec.encode(frame).toArray)
-      out.flush()
-    }
 
     def awaitReject(streamId: Int): Either[H2Error.Code, H2Error.Code] = {
       var done: Either[H2Error.Code, H2Error.Code] = null
@@ -256,36 +248,6 @@ object MaxHeaderListSizeSpec extends ZIOSpecDefault {
       status.get
     }
 
-    override def close(): Unit = socket.close()
-
-    private def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buffer) match {
-          case Right((frame, rest))           =>
-            buffer = rest
-            return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp  = new Array[Byte](8192)
-            val read = rawIn.read(tmp)
-            if (read < 0) throw new EOFException("Connection closed")
-            buffer = buffer ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, read))
-          case Left(error)                    =>
-            throw new AssertionError("Frame decode error: " + error)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => sendFrame(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected Settings(false,_): " + other)
-      }
-      readFrame()
-    }
   }
 
 }

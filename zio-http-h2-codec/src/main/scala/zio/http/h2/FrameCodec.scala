@@ -52,7 +52,12 @@ object FrameCodec {
     val encoded                               = frame match {
       case Data(streamId, data, endStream, padLength)                                  =>
         val flags = if (endStream) FlagEndStream else 0
-        (0x0, flagsWithPadding(flags, padLength), streamId, addPadding(data, padLength))
+        if (padLength < 0)
+          (0x0, flags, streamId, data)
+        else {
+          require(padLength <= 255, "HTTP/2 pad length must fit in one byte")
+          (0x0, flags | FlagPadded, streamId, addDataPadding(data, padLength))
+        }
       case Headers(streamId, headerBlock, endStream, endHeaders, priority, padLength)  =>
         val flags  = (if (endStream) FlagEndStream else 0) | (if (endHeaders) FlagEndHeaders else 0) |
           (if (priority.isDefined) FlagPriority else 0)
@@ -114,7 +119,7 @@ object FrameCodec {
       val padLength = unsigned(payload(0))
       val content   = payload.drop(1)
       Data(streamId, content.take(content.length - padLength), (flags & FlagEndStream) != 0, padLength)
-    } else Data(streamId, payload, (flags & FlagEndStream) != 0, 0)
+    } else Data(streamId, payload, (flags & FlagEndStream) != 0, -1)
   }
 
   private def decodeHeaders(flags: Int, streamId: Int, payload: Chunk[Byte]): H2Frame | H2Error = {
@@ -307,6 +312,12 @@ object FrameCodec {
     else if (payload.isEmpty) InvalidFrameSize(frameName + " padded payload must include pad length")
     else if (unsigned(payload(0)) > payload.length - 1) InvalidPadding
     else null
+
+  private def addDataPadding(content: Chunk[Byte], padLength: Int): Chunk[Byte] = {
+    require(padLength >= 0 && padLength <= 255, "HTTP/2 pad length must fit in one byte")
+    val padded = if (padLength == 0) content else content ++ fromArray(new Array[Byte](padLength))
+    Chunk.single(padLength.toByte) ++ padded
+  }
 
   private def addPadding(content: Chunk[Byte], padLength: Int): Chunk[Byte] = {
     require(padLength >= 0 && padLength <= 255, "HTTP/2 pad length must fit in one byte")

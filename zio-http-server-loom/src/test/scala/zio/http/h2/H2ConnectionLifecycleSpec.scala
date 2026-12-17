@@ -11,9 +11,10 @@ import zio.blocks.mux.{Mux, MuxStream}
 import zio.test.TestAspect.sequential
 import zio.test._
 
-import zio.http.{BindAddress, Connector, Handler, LoomServer, Response, Route, Routes}
+import zio.http.ResultType._
+import zio.http.{BindAddress, Connector, Handler, LoomServer, Method, Request, Response, Route, Routes, handler}
 import zio.http.h2.H2Frame._
-import zio.http.h2.H2RawClientFixture.{RawH2Client, SimpleRoutes, withRawServer}
+import zio.http.h2.H2RawClientFixture.{RawH2Client, SimpleRoutes, toStreamHelper, withRawServer}
 import zio.http.h2.hpack.{HeaderField, Hpack}
 
 /**
@@ -132,9 +133,15 @@ object H2ConnectionLifecycleSpec extends ZIOSpecDefault {
           assertTrue(completed.get())
         }
       },
-      // ── H2Connection.writerLoop: drain Left(MuxError) via goaway ─────────
+      // ── H2Connection.writerLoop: drain MuxError via goaway ─────────────
       test("goaway while stream active exercises writerLoop error drain path") {
-        withRawServer { port =>
+        val bodyRoutes = Routes(
+          Route(
+            RoutePattern(Method.POST, "/"),
+            handler { (req: Request) => req.body.toChunk; responseAsResult(Response.ok) },
+          ),
+        )
+        withRawServer(bodyRoutes) { port =>
           ZIO.attemptBlocking {
             val client = new RawH2Client(port)
             try {
@@ -272,7 +279,7 @@ object H2ConnectionLifecycleSpec extends ZIOSpecDefault {
           val fakeOut      = new ByteArrayOutputStream()
           val conn         = new H2Connection(fakeIn, fakeOut, maxConcurrentStreams = 10, drainTimeoutMs = 10000L)
           val mux          = Mux[Int, H2Frame, H2Frame](10)
-          val opened       = mux.open(1).asInstanceOf[MuxStream[Int, H2Frame, H2Frame]]
+          val opened       = toStreamHelper(mux.open(1))
           val field        = classOf[H2Connection].getDeclaredField("activeStreams")
           field.setAccessible(true)
           val streams      = field.get(conn).asInstanceOf[H2IntTable[MuxStream[Int, H2Frame, H2Frame]]]

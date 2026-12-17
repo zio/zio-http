@@ -68,6 +68,10 @@ private[h2] final class H2StreamLifecycle private (val streamId: Int, machine: H
 
   /**
    * True once a transition observed the peer's END_STREAM (`Out.EndStream`).
+   * The flag is set inside the CAS update, before the new state is published,
+   * so a concurrent body-deadline check cannot observe HalfClosedRemote/Closed
+   * before the sticky flag is assigned. A peer RST closes the stream with
+   * `Closed` phase without END_STREAM and keeps this false.
    */
   def remoteEnded: Boolean = endedByPeer
 
@@ -153,9 +157,9 @@ private[h2] final class H2StreamLifecycle private (val streamId: Int, machine: H
     stateRef.updateAndGet { current =>
       val next = machine.onFrame(current, frame)
       result = next
+      if (next.out.contains(Out.EndStream)) endedByPeer = true
       next.state
     }
-    if (result.out.contains(Out.EndStream)) endedByPeer = true
     result
   }
 }

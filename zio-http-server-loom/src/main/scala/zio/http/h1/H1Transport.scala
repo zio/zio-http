@@ -26,6 +26,9 @@ import zio.http.stream.Out
 import zio.http.{
   BindAddress,
   Body,
+  BodyDeliveryPolicy,
+  BodyForwarding,
+  BodyStream,
   BoundAddress,
   BoundConnector,
   BoundConnectorHandle,
@@ -39,8 +42,10 @@ import zio.http.{
   Method,
   Path,
   Request,
+  RequestBodyException,
   RequestHead,
   Response,
+  Route,
   Routes,
   Scheme,
   Status,
@@ -51,12 +56,13 @@ import zio.http.{
 /**
  * Loom HTTP/1.1 engine: strict codec plus the shared application dispatcher.
  *
- * One [[H1Decoder]] per connection feeds fully-decoded [[H1Request]] values to
- * one shared [[EngineDispatch]]; routes never see bytes. Requests on a
- * connection are served strictly sequentially in wire order (keep-alive); there
- * is no concurrent or out-of-order pipelined execution. Every connection runs
- * on its own Loom virtual thread owned by [[TcpListener]]; blocking reads and
- * writes park that thread, never a ZIO fiber.
+ * One [[H1Decoder]] per connection routes from the request head through one
+ * shared [[EngineDispatch]]; handlers never parse bytes, but streamed bodies
+ * pull de-framed chunks from the decoder through [[H1RequestBody]]. Requests on
+ * a connection are served strictly sequentially in wire order (keep-alive);
+ * there is no concurrent or out-of-order pipelined execution. Every connection
+ * runs on its own Loom virtual thread owned by [[TcpListener]]; blocking reads
+ * and writes park that thread, never a ZIO fiber.
  *
  * Request/response confinement: the decoder is per-connection (never shared),
  * the dispatcher holds only the immutable route tree, and [[EngineDispatch]]
@@ -110,10 +116,11 @@ final class H1Transport[Ctx](
     LoggerProvider.builder.addLogRecordProcessor(new ConsoleLogRecordProcessor).build().get("zio.http.h1.H1Transport")
 
   /**
-   * Retention bound for the per-connection decoder: a body within
-   * `maxRequestBodySize` (plus headroom for framing overhead) always decodes,
-   * so the terminal 413 in `handleAndRespond` is the only body-size failure
-   * mode a well-formed request can hit.
+   * Retention bound for the per-connection decoder. Non-prefetched bodies are
+   * streamed incrementally and bounded by the read buffer; fixed-length
+   * prefetched bodies are bounded by `prefetchThresholdBytes` (clamped by the
+   * effective limit), and a declared over-limit head is answered `413` before
+   * dispatch.
    */
   private val maxBody: Int =
     math.min(connector.maxRequestBodySize, Int.MaxValue.toLong - 65536L).toInt
@@ -180,30 +187,41 @@ final class H1Transport[Ctx](
     // interim 100. Decisions are queued in head order and paired with emitted
     // requests in emission order by the same single thread, so a pipelined
     // burst keeps `Serve`/`Reject` aligned with its requests.
-    val decisions   = new java.util.ArrayDeque[HeadOutcome]()
+    val decisions          = new java.util.ArrayDeque[HeadOutcome]()
     // The framing authority for request bodies: the pure H1StreamMachine, fed
     // by the decoder's body events through the sink SPI. It is constructed with
     // the same H1Limits the decoder enforces and the connector's body cap, so
     // neither the codec caps nor `maxRequestBodySize` can drift from the wire
     // behaviour the transport promises.
-    val bodySink    = new H1MachineSink(limits, connector.maxRequestBodySize)
-    val decoder     = new H1Decoder(
+    val bodySink           = new H1MachineSink(limits, connector.maxRequestBodySize)
+    val decoder: H1Decoder = new H1Decoder(
       limits,
       head => onHead(head, output, decisions, bodySink),
     ).withBodySink(bodySink)
     // One adaptive read buffer per connection, reused across keep-alive
     // requests: small for the common case, grown while a message needs more
     // bytes, then released once the connection is caught up.
-    val readBuffer  = new H1Transport.ReadBuffer()
+    val readBuffer         = new H1Transport.ReadBuffer()
     // One staging buffer per connection for chunked frames: reused across
     // turns, so a response costs no per-frame array.
-    val writeBuffer = new WriteBuffer()
-    var alive       = true
+    val writeBuffer        = new WriteBuffer()
+    var alive              = true
     while (alive) {
       val cancelRequest = newRequestGuard(input, output)
       try {
         readOneRequest(decoder, input, readBuffer, output, decisions) match {
           case H1Transport.InboundClosed                       => alive = false
+          case H1Transport.InboundStreamingHead                =>
+            alive = handleStreamingAndRespond(
+              decoder,
+              input,
+              readBuffer,
+              decisions.poll(),
+              output,
+              writeBuffer,
+              peer,
+              peerTrusted,
+            )
           case H1Transport.InboundMalformed(error)             =>
             // The machine's ordered Out is the authority for the terminal
             // response: Respond(status) then CloseConnection. A decoder-level
@@ -283,38 +301,67 @@ final class H1Transport[Ctx](
   ): H1Transport.Inbound = {
     var outcome: H1Transport.Inbound = null
     while (outcome == null) {
-      val buf = readBuffer.current
-      val n   =
-        try input.read(buf, 0, buf.length)
-        catch {
-          case NonFatal(_) => -2
+      if (decoder.takeStreamingHead()) outcome = H1Transport.InboundStreamingHead
+      else {
+        // A streamed body can leave a pipelined request (or its head) in the
+        // buffer; decode that before blocking on another socket read.
+        if (decoder.bufferedBytes > 0) {
+          decoder.feed(H1Transport.EmptyRead, 0, 0) match {
+            case Left(error)     => outcome = H1Transport.InboundMalformed(error)
+            case Right(Nil)      =>
+              val pendingOutcome = handlePendingHead(decoder, decisions, output)
+              if (pendingOutcome != null) outcome = pendingOutcome
+            case Right(requests) => outcome = H1Transport.InboundRequests(requests)
+          }
         }
-      if (n < 0) outcome = H1Transport.InboundClosed
-      else if (n > 0) {
-        val filled = n == buf.length
-        decoder.feed(buf, 0, n) match {
-          case Left(error)     => outcome = H1Transport.InboundMalformed(error)
-          case Right(Nil)      =>
-            if (filled) readBuffer.grow()
-            // Body still pending: the in-flight head is at the queue head.
-            // Apply the interim 100 before the next blocking read (the client
-            // may be waiting for it to send the body), then answer a
-            // close-now rejection without reading that body.
-            val pending = decisions.peek()
-            if (pending != null) {
-              sendPendingContinue(pending, output)
-              pending.decision match {
-                case HeadDecision.Reject(response, _, true) =>
-                  outcome = H1Transport.InboundHeadRejected(response.status.code, response.status.text)
-                case _                                      => ()
-              }
+        if (outcome == null) {
+          val buf = readBuffer.current
+          val n   =
+            try input.read(buf, 0, buf.length)
+            catch {
+              case NonFatal(_) => -2
             }
-          case Right(requests) => outcome = H1Transport.InboundRequests(requests)
+          if (n < 0) outcome = H1Transport.InboundClosed
+          else if (n > 0) {
+            val filled = n == buf.length
+            decoder.feed(buf, 0, n) match {
+              case Left(error)     => outcome = H1Transport.InboundMalformed(error)
+              case Right(Nil)      =>
+                if (filled) readBuffer.grow()
+                val pendingOutcome = handlePendingHead(decoder, decisions, output)
+                if (pendingOutcome != null) outcome = pendingOutcome
+              case Right(requests) => outcome = H1Transport.InboundRequests(requests)
+            }
+          }
         }
       }
     }
     readBuffer.release(decoder.bufferedBytes)
     outcome
+  }
+
+  /**
+   * After a feed that produced no complete request, apply the pending head's
+   * interim `100 Continue` before another blocking read, answer a close-now
+   * rejection immediately, or hand a streamed body's head to the dispatcher.
+   */
+  private def handlePendingHead(
+    decoder: H1Decoder,
+    decisions: java.util.ArrayDeque[HeadOutcome],
+    output: OutputStream,
+  ): H1Transport.Inbound = {
+    if (decoder.takeStreamingHead()) return H1Transport.InboundStreamingHead
+    var result: H1Transport.Inbound = null
+    val pending                     = decisions.peek()
+    if (pending != null) {
+      sendPendingContinue(pending, output)
+      pending.decision match {
+        case HeadDecision.Reject(response, true) =>
+          result = H1Transport.InboundHeadRejected(response.status.code, response.status.text)
+        case _                                   => ()
+      }
+    }
+    result
   }
 
   private def sendPendingContinue(outcome: HeadOutcome, output: OutputStream): Unit =
@@ -334,18 +381,19 @@ final class H1Transport[Ctx](
     head: RequestHead,
     decision: HeadDecision[Ctx],
     sendContinue: Boolean,
+    h1head: H1Head,
   ) {
     var continueSent: Boolean = false
   }
 
   /**
    * Head-first decision: build the routing view from the head alone, resolve
-   * the route before any body byte is read, and choose the body policy.
-   * `Expect: 100-continue` and the declared-body cap are applied by the
-   * machine: its head `Out` already contains `Continue100` only for a legal
-   * Expect with a pending body, and `Respond(413)` for a declared body over
-   * `maxRequestBodySize`, which the decoder has already turned into a poisoned
-   * connection before this callback runs.
+   * the route before any body byte is read, apply the effective body limit, and
+   * choose the body delivery policy.
+   *
+   * Prefetch is disabled for a zero threshold; chunked, unknown-length, and
+   * larger declared bodies stream. A declared body over the effective limit is
+   * rejected at the head before any handler or `100 Continue` runs.
    */
   private def onHead(
     h1head: H1Head,
@@ -356,20 +404,20 @@ final class H1Transport[Ctx](
     val outcome =
       try
         if (h1head.method == "CONNECT")
-          reject(Method.GET, Status.NotImplemented, BodyPolicy.Discard, close = true)
+          reject(Method.GET, Status.NotImplemented, close = true)
         else {
           val maybeMethod = Method.fromString(h1head.method)
           if (!maybeMethod.isPresent)
-            reject(Method.GET, Status.NotImplemented, BodyPolicy.Discard, close = true)
+            reject(Method.GET, Status.NotImplemented, close = true)
           else {
             val method     = maybeMethod.get
             // The codec guarantees exactly one non-empty Host per accepted
             // request (see H1Decoder.validateRequestHost).
             val hostHeader = h1head.headers.firstHeaderValue("Host")
-            if (hostHeader == null) reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
+            if (hostHeader == null) reject(method, Status.BadRequest, close = true)
             else {
               val url = buildUrl(method, h1head.target, hostHeader)
-              if (url == null) reject(method, Status.BadRequest, BodyPolicy.Discard, close = true)
+              if (url == null) reject(method, Status.BadRequest, close = true)
               else {
                 val headers = H1Transport.buildHeaders(h1head.headers)
                 // Route on the pre-proxy URL: `applyProxyUrl` only rewrites scheme
@@ -377,7 +425,18 @@ final class H1Transport[Ctx](
                 // emission time so a rejected head never pays for it.
                 val head    = RequestHead(method, url, headers, Version.`HTTP/1.1`)
                 val routed  = dispatch.decideHead(head)
-                HeadOutcome(head, routed, sendContinue(bodySink, routed))
+                routed match {
+                  case HeadDecision.Serve(route, _) =>
+                    val limit = effectiveBodyLimit(route)
+                    h1head.framing match {
+                      case H1BodyFraming.Fixed(length) if length > limit =>
+                        reject(method, Status.PayloadTooLarge, close = true)
+                      case _                                             =>
+                        HeadOutcome(head, routed, sendContinue(bodySink, routed), h1head)
+                    }
+                  case rejection                    =>
+                    HeadOutcome(head, rejection, sendContinue(bodySink, rejection), h1head)
+                }
               }
             }
           }
@@ -393,23 +452,43 @@ final class H1Transport[Ctx](
             "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
             "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
           )
-          reject(Method.GET, Status.InternalServerError, BodyPolicy.Discard, close = true)
+          reject(Method.GET, Status.InternalServerError, close = true)
       }
     queue.add(outcome)
     outcome.decision match {
-      case HeadDecision.Serve(_, _, policy)  => policy
-      case HeadDecision.Reject(_, policy, _) => policy
+      case HeadDecision.Serve(route, _) =>
+        val limit = effectiveBodyLimit(route)
+        h1head.framing match {
+          case H1BodyFraming.Fixed(length) if length > 0L   =>
+            val prefetch = BodyDeliveryPolicy.shouldPrefetch(
+              connector = connector,
+              bodyLimit = limit,
+              routeMatched = true,
+              hasBody = true,
+              declaredLength = length,
+            )
+            if (prefetch) BodyPolicy.Buffer else BodyPolicy.Stream
+          case H1BodyFraming.Chunked                        =>
+            BodyPolicy.Stream
+          case H1BodyFraming.Fixed(_) | H1BodyFraming.Empty =>
+            BodyPolicy.Buffer
+        }
+      case HeadDecision.Reject(_, _)    =>
+        BodyPolicy.Discard
     }
   }
 
-  private def reject(
-    method: Method,
-    status: Status,
-    policy: BodyPolicy,
-    close: Boolean,
-  ): HeadOutcome = {
+  private def effectiveBodyLimit(route: Route[Ctx]): Long =
+    BodyDeliveryPolicy.effectiveLimit(connector, route.bodyLimitBytes)
+
+  private def reject(method: Method, status: Status, close: Boolean): HeadOutcome = {
     val head = RequestHead(method, URL.fromPath(Path.root), Headers.empty, Version.`HTTP/1.1`)
-    HeadOutcome(head, HeadDecision.Reject(Response(status), policy, close), sendContinue = false)
+    HeadOutcome(
+      head,
+      HeadDecision.Reject(Response(status), close),
+      sendContinue = false,
+      H1Transport.EmptyH1Head,
+    )
   }
 
   /**
@@ -420,8 +499,8 @@ final class H1Transport[Ctx](
    */
   private def sendContinue(bodySink: H1MachineSink, decision: HeadDecision[Ctx]): Boolean =
     bodySink.out.contains(Out.Continue100) && !(decision match {
-      case HeadDecision.Reject(_, _, close) => close
-      case _                                => false
+      case HeadDecision.Reject(_, close) => close
+      case _                             => false
     })
 
   /**
@@ -472,13 +551,19 @@ final class H1Transport[Ctx](
       val method = outcome.head.method
       sendPendingContinue(outcome, output)
       outcome.decision match {
-        case HeadDecision.Reject(response, _, close) =>
+        case HeadDecision.Reject(response, close) =>
           if (close) {
             H1ResponseWriter.writeError(output, response.status.code, response.status.text)
             false
           } else H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer)
-        case HeadDecision.Serve(_, _, _)             =>
-          val body     = Body.fromChunk(h1request.body)
+        case HeadDecision.Serve(_, _)             =>
+          val body     =
+            if (h1request.body.isEmpty) {
+              h1request.framing match {
+                case H1BodyFraming.Fixed(0L) => BodyStream.emptyDeclared(0L)
+                case _                       => Body.empty
+              }
+            } else BodyStream.prefetched(h1request.body)
           val proxy    = dispatch.resolveProxy(outcome.head.headers, peer, peerTrusted)
           val request  =
             Request(
@@ -512,6 +597,153 @@ final class H1Transport[Ctx](
         H1ResponseWriter.writeError(output, 500, "Internal Server Error")
         false
     }
+
+  /**
+   * Serves one head-matched route whose request body is streamed. The handler
+   * runs before the body is read: `Request.body` is a one-shot stream over
+   * [[H1RequestBody]], and each pull parks this connection's virtual thread in
+   * a socket read until the decoder has the next de-framed chunk.
+   *
+   * After the handler returns, an unread remainder is drained so the connection
+   * stays framed for keep-alive exactly like a buffered request. A body that
+   * fails while draining is answered here (413 for a limit, 400 for malformed
+   * framing) because the buffered path would have answered it before dispatch;
+   * a vanished peer just closes. A poisoned decoder always closes.
+   */
+  private def handleStreamingAndRespond(
+    decoder: H1Decoder,
+    input: InputStream,
+    readBuffer: H1Transport.ReadBuffer,
+    outcome: HeadOutcome,
+    output: OutputStream,
+    writeBuffer: WriteBuffer,
+    peer: PeerInfo,
+    peerTrusted: Boolean,
+  ): Boolean = {
+    val method          = outcome.head.method
+    // Once response bytes have started, an error must close the connection
+    // rather than append a second error response to the same stream.
+    var responseStarted = false
+    try {
+      sendPendingContinue(outcome, output)
+      outcome.decision match {
+        case HeadDecision.Serve(route, _)         =>
+          val limit        = effectiveBodyLimit(route)
+          val cursor       = new H1RequestBody(decoder, () => readMoreBody(decoder, input, readBuffer), limit)
+          val declared     = outcome.h1head.framing match {
+            case H1BodyFraming.Fixed(length) => Some(length)
+            case _                           => None
+          }
+          val body         = BodyStream.streamed(() => cursor.next(), declared)
+          val proxy        = dispatch.resolveProxy(outcome.head.headers, peer, peerTrusted)
+          val request      =
+            Request(
+              method,
+              dispatch.applyProxyUrl(outcome.head.url, proxy),
+              proxy.headers,
+              body,
+              outcome.head.version,
+            )
+          val response     =
+            if (!connector.requestTelemetry) dispatch.dispatch(request, outcome.decision)
+            else
+              dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
+                dispatch.dispatch(request, outcome.decision),
+              )
+          val forwardsBody = BodyForwarding.rootOf(response.body) eq body
+          // A caught cursor failure is still terminal: never skip it just
+          // because the handler returned the claimed request body.
+          val drainFailure = if (forwardsBody) cursor.terminalFailure else cursor.drain()
+          if (drainFailure != null) respondStreamFailure(method, drainFailure, output)
+          else {
+            val requestForWriter =
+              H1Request(
+                outcome.h1head.method,
+                outcome.h1head.target,
+                outcome.h1head.headers,
+                H1Transport.EmptyBody,
+                outcome.h1head.framing,
+                H1Headers.Empty,
+              )
+            responseStarted = true
+            val keepAlive        =
+              H1ResponseWriter.writeResponse(method, requestForWriter, response, output, writeBuffer) &&
+                !decoder.poisoned
+            if (forwardsBody && keepAlive && !cursor.isEnded) {
+              // Response bytes are already on the wire; a drain failure can
+              // only close the connection, never emit a trailing error response.
+              if (cursor.drain() != null) false else keepAlive
+            } else keepAlive
+          }
+        case HeadDecision.Reject(response, close) =>
+          // Unreachable: a reject head never selects BodyPolicy.Stream. Kept
+          // total and conservative (answer, then close).
+          if (close) {
+            H1ResponseWriter.writeError(output, response.status.code, response.status.text)
+            false
+          } else H1ResponseWriter.writeResponse(method, H1Transport.emptyRequest(method), response, output, writeBuffer)
+      }
+    } catch {
+      case failure: RequestBodyException =>
+        if (responseStarted) false else respondStreamFailure(method, failure, output)
+      case NonFatal(e)                   =>
+        logger.error(
+          "H1 request error",
+          "method"        -> AttributeValue.StringValue(outcome.h1head.method),
+          "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
+          "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
+          "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
+        )
+        if (!responseStarted) H1ResponseWriter.writeError(output, 500, "Internal Server Error")
+        false
+    } finally readBuffer.release(decoder.bufferedBytes)
+  }
+
+  /**
+   * How a streamed body's terminal failure reaches the wire. A limit failure is
+   * `413` and an invalid framing is `400`, the same statuses the buffered path
+   * uses; a vanished peer has nobody to answer and just closes.
+   */
+  private def respondStreamFailure(method: Method, failure: Throwable, output: OutputStream): Boolean =
+    failure match {
+      case _: RequestBodyException.TooLarge  => H1ResponseWriter.writeError(output, 413, "Payload Too Large"); false
+      case _: RequestBodyException.Malformed => H1ResponseWriter.writeError(output, 400, "Bad Request"); false
+      case _: RequestBodyException.Aborted   => false
+      case other                             =>
+        logger.error(
+          "H1 streamed body error",
+          "method"        -> AttributeValue.StringValue(method.toString),
+          "error_type"    -> AttributeValue.StringValue(other.getClass.getSimpleName),
+          "error_message" -> AttributeValue.StringValue(Option(other.getMessage).getOrElse("")),
+        )
+        H1ResponseWriter.writeError(output, 500, "Internal Server Error")
+        false
+    }
+
+  /**
+   * Reads more socket bytes into the streamed body's decoder buffer. Returns
+   * false on EOF or a closed socket; the cursor then reports an aborted body.
+   */
+  private def readMoreBody(decoder: H1Decoder, input: InputStream, readBuffer: H1Transport.ReadBuffer): Boolean = {
+    val buf = readBuffer.current
+    val n   =
+      try input.read(buf, 0, buf.length)
+      catch {
+        case NonFatal(_) => -1
+      }
+    if (n <= 0) false
+    else {
+      if (n == buf.length) readBuffer.grow()
+      // A retention overflow sets the decoder's terminal failure and poisons
+      // it; returning true lets the next pullBody() replay that failure
+      // (TooLarge) instead of being mistaken for a closed peer (Aborted).
+      decoder.feedStreamingBody(buf, 0, n) match {
+        case Left(_)  => ()
+        case Right(_) => ()
+      }
+      true
+    }
+  }
 
   /**
    * URL parity with H2 (`H2Transport.parseUrl`): every accepted request's URL
@@ -576,9 +808,26 @@ object H1Transport {
 
   private val Continue100: Array[Byte] = "HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1)
 
+  /** Empty feed for draining bytes already buffered by the decoder. */
+  private val EmptyRead: Array[Byte] = new Array[Byte](0)
+
+  /** Empty body chunk for the response writer's request view. */
+  private[h1] val EmptyBody: Chunk[Byte] = Chunk.fromArray(new Array[Byte](0))
+
+  /** Synthetic head for reject shapes that never carry a body. */
+  private[h1] val EmptyH1Head: H1Head =
+    H1Head("GET", "/", H1Headers.Empty, H1BodyFraming.Empty, expectContinue = false)
+
+  /** Minimal request view for a writer call with no decoded body. */
+  private[h1] def emptyRequest(method: Method): H1Request =
+    H1Request(method.toString, "/", H1Headers.Empty, EmptyBody, H1BodyFraming.Empty, H1Headers.Empty)
+
   private[h1] sealed trait Inbound
 
   private[h1] case object InboundClosed extends Inbound
+
+  /** A `Stream` route's head completed; its body is pulled by the handler. */
+  private[h1] case object InboundStreamingHead extends Inbound
 
   private[h1] final case class InboundMalformed(error: H1Error) extends Inbound
 

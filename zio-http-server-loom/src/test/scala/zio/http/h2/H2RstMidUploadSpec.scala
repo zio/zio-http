@@ -1,7 +1,5 @@
 package zio.http.h2
 
-import java.io.{EOFException, IOException}
-import java.net.Socket
 import java.nio.charset.StandardCharsets
 
 import scala.collection.mutable
@@ -14,7 +12,7 @@ import zio.test.TestAspect.sequential
 import zio.test._
 
 import zio.http.h2.H2Frame._
-import zio.http.h2.hpack.{HeaderField, HpackDecoder, HpackEncoder}
+import zio.http.h2.hpack.HeaderField
 import zio.http.ResultType._
 import zio.http.{
   BindAddress,
@@ -46,9 +44,8 @@ import zio.http.{
  * neither delivered nor reset again, and sibling streams complete normally.
  *
  * The client is a raw socket (preface, SETTINGS, HPACK, hand-built frames) so
- * the exact frame order after RST_STREAM is controlled and observable. Frame
- * helpers are copied from `H2RawBodySpec`/`Http2SettingsWireSpec`; those specs
- * stay untouched.
+ * the exact frame order after RST_STREAM is controlled and observable. Raw wire
+ * plumbing comes from `H2RawClientFixture.RawWireH2Client`.
  */
 object H2RstMidUploadSpec extends ZIOSpecDefault {
 
@@ -158,6 +155,43 @@ object H2RstMidUploadSpec extends ZIOSpecDefault {
           }
         }
       },
+      test("trailing HEADERS after a peer RST_STREAM are dropped and the sibling survives") {
+        withServer { port =>
+          ZIO.attemptBlocking {
+            val client = new RstMidUploadClient(port)
+            try {
+              client.sendHeaders("POST", "/echo", streamId = 1, endStream = false)
+              client.sendData(streamId = 1, bytes(8), endStream = false)
+              client.send(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
+              // The peer's trailing block races the abort: decode it in HPACK
+              // order and drop it instead of re-opening the reset stream or
+              // killing the connection.
+              client.sendTrailingHeaders(streamId = 1)
+              val sibling = client.roundTrip("GET", "/", streamId = 3)
+              assertTrue(
+                sibling.status == 200,
+                client.resets.isEmpty,
+                !client.sawGoAway,
+              )
+            } finally client.close()
+          }
+        }
+      },
+      test("peer RST immediately after request HEADERS cancels cleanly and sibling survives") {
+        withServer { port =>
+          ZIO.attemptBlocking {
+            val client = new RstMidUploadClient(port)
+            try {
+              client.sendHeaders("POST", "/echo", streamId = 1, endStream = false)
+              // Abort before any DATA: the decoded request headers entry must
+              // be removed with the stream and the handler must unwind.
+              client.send(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
+              val sibling = client.roundTrip("GET", "/", streamId = 3)
+              assertTrue(sibling.status == 200, client.resets.isEmpty, !client.sawGoAway)
+            } finally client.close()
+          }
+        }
+      },
     ) @@ sequential
 
   private def bytes(count: Int): Chunk[Byte] =
@@ -192,19 +226,7 @@ object H2RstMidUploadSpec extends ZIOSpecDefault {
    * RST_STREAM and post-RST DATA. Records every reset and GOAWAY the server
    * sends so "no duplicate reset" and "connection survived" are observable.
    */
-  private final class RstMidUploadClient(val port: Int) extends AutoCloseable {
-    private val PrefaceBytes =
-      "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
-
-    val socket        = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(10000)
-    private val out   = socket.getOutputStream
-    private val rawIn = socket.getInputStream
-    private var buf   = Chunk.empty[Byte]
-
-    private val encoder = new HpackEncoder()
-    private val decoder = new HpackDecoder()
-
+  private final class RstMidUploadClient(port: Int) extends H2RawClientFixture.RawWireH2Client(port, 10000) {
     private val frameBuffer: mutable.Map[Int, mutable.Queue[H2Frame]] = mutable.Map.empty
     private val resetCodes: mutable.ListBuffer[(Int, H2Error.Code)]   = mutable.ListBuffer.empty
     private var goAwayCode: Option[H2Error.Code]                      = None
@@ -242,23 +264,15 @@ object H2RstMidUploadSpec extends ZIOSpecDefault {
     def sendData(streamId: Int, data: Chunk[Byte], endStream: Boolean): Unit =
       send(Data(streamId, data, endStream))
 
-    def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest
-            return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp  = new Array[Byte](8192)
-            val read = rawIn.read(tmp)
-            if (read < 0) throw new EOFException("Connection closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, read))
-          case Left(error)                    =>
-            throw new AssertionError("Frame decode error: " + error)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
+    def sendTrailingHeaders(streamId: Int): Unit =
+      send(
+        Headers(
+          streamId = streamId,
+          headerBlock = encoder.encode(List(HeaderField("x-checksum", "abc"))),
+          endStream = true,
+          endHeaders = true,
+        ),
+      )
 
     def roundTrip(method: String, path: String, streamId: Int): RawResult = {
       sendHeaders(method, path, streamId, endStream = true)
@@ -330,21 +344,6 @@ object H2RstMidUploadSpec extends ZIOSpecDefault {
         }
       }
       throw new AssertionError("unreachable")
-    }
-
-    override def close(): Unit =
-      try socket.close()
-      catch { case _: IOException => () }
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => send(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected server SETTINGS but received: " + other)
-      }
-      readFrame() // server ACK for our SETTINGS
     }
   }
 

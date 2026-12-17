@@ -55,7 +55,7 @@ private[http] object MiddlewareMacro {
                       Handler.extracted[Any, Any] { (req: Request, ctx: Context[Any], vars: Any, scope: Scope) =>
                         ${ genBody(using q)(inTypes, outTypes, fnTerm, '_next, 'req, 'ctx, 'vars, 'scope) }
                       }
-                    Route(route.pattern, _wrapped)
+                    route.withHandler(_wrapped)
                   })
               }
             }.asExprOf[Middleware[?, ?]]

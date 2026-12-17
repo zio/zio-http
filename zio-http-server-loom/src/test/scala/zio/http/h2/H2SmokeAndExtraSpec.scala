@@ -249,11 +249,12 @@ object H2SmokeAndExtraSpec extends ZIOSpecDefault {
         use(port)
       }
 
-  private def toStream(result: Any): zio.blocks.mux.MuxStream[Int, H2Frame, H2Frame] =
+  private def toStream(
+    result: zio.blocks.mux.MuxStream[Int, H2Frame, H2Frame] | zio.blocks.mux.MuxError,
+  ): zio.blocks.mux.MuxStream[Int, H2Frame, H2Frame] =
     result match {
-      case s: zio.blocks.mux.MuxStream[?, ?, ?] => s.asInstanceOf[zio.blocks.mux.MuxStream[Int, H2Frame, H2Frame]]
-      case Right(s)                             => s.asInstanceOf[zio.blocks.mux.MuxStream[Int, H2Frame, H2Frame]]
-      case other                                => throw new AssertionError("Expected MuxStream: " + other)
+      case error: zio.blocks.mux.MuxError => throw new AssertionError("Expected MuxStream: " + error)
+      case stream: zio.blocks.mux.MuxStream[Int, H2Frame, H2Frame] => stream
     }
 
   private final class RawH2Client(val port: Int) extends AutoCloseable {

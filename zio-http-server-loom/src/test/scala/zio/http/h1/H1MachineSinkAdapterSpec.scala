@@ -180,6 +180,7 @@ object H1MachineSinkAdapterSpec extends ZIOSpecDefault {
               head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked")),
               H1BodyEvent.ChunkSize(5L),
               H1BodyEvent.Data(4),
+              H1BodyEvent.ChunkEnd,
             ),
             sink,
           )

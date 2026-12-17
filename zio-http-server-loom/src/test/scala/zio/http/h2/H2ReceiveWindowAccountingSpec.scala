@@ -66,11 +66,26 @@ object H2ReceiveWindowAccountingSpec extends ZIOSpecDefault {
       test("padded DATA is charged at wire size: payload + pad prefix + padding") {
         val unpadded = Data(1, Chunk.fromArray(Array.fill(10)(0x41.toByte)), endStream = false)
         val padded   = Data(1, Chunk.fromArray(Array.fill(10)(0x41.toByte)), endStream = false, padLength = 5)
+        val zeroPad  = Data(1, Chunk.empty, endStream = false, padLength = 0)
 
         assertTrue(
           FlowController.paddedLength(unpadded) == 10,
           FlowController.paddedLength(padded) == 16,
           FlowController.paddedLength(padded.copy(padLength = 255)) == 266,
+          FlowController.paddedLength(zeroPad) == 1,
+        )
+      },
+      test("padded-empty DATA charges the mandatory pad length byte") {
+        val flow  = new FlowController(initialConnectionWindow = 65535, initialStreamWindow = 65535)
+        flow.registerStream(1)
+        val frame = Data(1, Chunk.empty, endStream = false, padLength = 0)
+
+        val outcome = flow.onDataReceived(1, FlowController.paddedLength(frame))
+        assertTrue(
+          !outcome.streamExceeded,
+          !outcome.connectionExceeded,
+          flow.connectionReceiveWindow == 1048576 - 1,
+          flow.streamReceiveWindow(1) == 65534,
         )
       },
       test("a stream window overrun clamps at zero, never goes negative, and is reported") {

@@ -28,16 +28,17 @@ case class Connector(
    * Maximum size in bytes of a single request body accepted by the server.
    *
    * This is a general binding-level knob shared by the H1C and H2/H3
-   * transports: wire-only settings stay on `Http2Config`/`Http3Config`. The H2
-   * transport accounts DATA-frame payloads incrementally against this cap while
-   * reading the request body and resets the stream with
-   * `RST_STREAM(FLOW_CONTROL_ERROR)` the moment the cap is exceeded, so an
-   * over-cap body is never buffered in full. A declared `content-length` larger
-   * than this cap is rejected before any body bytes are read.
+   * transports: wire-only settings stay on `Http2Config`/`Http3Config`. The
+   * effective limit for a route is `min(maxRequestBodySize, Route#bodyLimit)`;
+   * a route limit can narrow this cap but never raise it.
    *
-   * The H1C transport fully buffers the request body before dispatch and
-   * rejects a declared or received body over this cap with `413 Payload Too
-   * Large`, closing the connection.
+   * Request bodies stream by default on both HTTP/1.1 and HTTP/2. A frame or
+   * chunk that crosses the limit is rejected while the body is read (a reset
+   * with `RST_STREAM(FLOW_CONTROL_ERROR)` on HTTP/2; `413 Payload Too Large`
+   * and connection close on HTTP/1.1) so an over-cap body is never retained in
+   * full. A declared `content-length` over the effective limit is rejected at
+   * the head before the handler runs (HTTP/1.1 `413` before `100 Continue`;
+   * HTTP/2 `RST_STREAM(FLOW_CONTROL_ERROR)`).
    */
   maxRequestBodySize: Long = Connector.DefaultMaxRequestBodySize,
   /**
@@ -118,19 +119,36 @@ case class Connector(
   /**
    * Initial per-connection read buffer size, in bytes (default 1024).
    *
-   * Only the H2 transport uses this knob today: the H1C transport currently
-   * uses a fixed 8 KiB read buffer and does not honor this setting. A blocking
-   * `read(dst)` holds `dst` for as long as the reader is parked, so under the
-   * Loom transport this buffer is live per idle keep-alive connection. A small
-   * initial size keeps idle cost low (SSE / long-poll fan-out); the buffer
-   * grows on demand up to one max-size frame when a partial frame needs more,
-   * then shrinks back after that frame is consumed. Raise it for upload-heavy
-   * workloads to trade idle memory for fewer read syscalls.
+   * Only the H2 transport uses this knob today: the H1C transport uses its own
+   * adaptive per-message read buffer (1 KiB initial, growing up to 64 KiB) and
+   * does not honor this setting. A blocking `read(dst)` holds `dst` for as long
+   * as the reader is parked, so under the Loom transport this buffer is live
+   * per idle keep-alive connection. A small initial size keeps idle cost low
+   * (SSE / long-poll fan-out); the buffer grows on demand up to one max-size
+   * frame when a partial frame needs more, then shrinks back after that frame
+   * is consumed. Raise it for upload-heavy workloads to trade idle memory for
+   * fewer read syscalls.
    */
   readBufferBytes: Int = 1024,
+  /**
+   * Prefetch threshold in bytes for request bodies with a declared
+   * `Content-Length`; this is a threshold, not a rejection cap.
+   *
+   * Request bodies stream by default. When the head declares a positive fixed
+   * `Content-Length` no larger than this threshold (and no larger than the
+   * effective body limit), the engine reads the complete body before invoking
+   * the handler so small, known-size requests keep the fast materialised path;
+   * malformed declared lengths and over-limit bodies are rejected at the head
+   * before dispatch. Chunked, unknown-length, and larger declared bodies stream
+   * to the handler. `0` disables prefetching (all non-empty bodies stream).
+   * Default 64 KiB.
+   */
+  prefetchThresholdBytes: Long = Connector.DefaultPrefetchThresholdBytes,
 ) {
   if (maxRequestBodySize < 0L)
     throw new IllegalArgumentException("maxRequestBodySize must be non-negative")
+  if (prefetchThresholdBytes < 0L)
+    throw new IllegalArgumentException("prefetchThresholdBytes must be non-negative")
   if (readBufferBytes < 1)
     throw new IllegalArgumentException("readBufferBytes must be positive")
 
@@ -195,6 +213,12 @@ object Connector {
 
   /** Default request-body cap: 1 MiB per stream. */
   val DefaultMaxRequestBodySize: Long = 1024L * 1024L
+
+  /**
+   * Default prefetch threshold for small declared-length request bodies: 64
+   * KiB.
+   */
+  val DefaultPrefetchThresholdBytes: Long = 64L * 1024L
 
   /** Default whole-request deadline: 30 seconds. */
   val DefaultRequestTimeoutMs: Long = 30000L

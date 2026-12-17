@@ -16,13 +16,11 @@
 
 package zio.http
 
-import zio.http.h1.BodyPolicy
-
 /**
  * Everything routing needs before the request body: method, resolved URL,
- * headers and version. Engines that can decide from the head (HTTP/1.1) route
- * without materialising or buffering the body; [[EngineDispatch]] keeps
- * `dispatch(Request)` as the eager adapter for engines that cannot (HTTP/2).
+ * headers and version. Engines route from the head without materialising or
+ * buffering the body; [[EngineDispatch]] keeps the eager `Request` adapter for
+ * callers that already have one.
  */
 private[http] final case class RequestHead(
   method: Method,
@@ -35,12 +33,12 @@ private[http] final case class RequestHead(
  * The routing outcome computed from a [[RequestHead]], before the body.
  *
  * `Serve` invokes the pre-matched route; `Reject` returns a response without
- * running a handler (the body is still drained according to its policy so
- * keep-alive framing stays exact).
+ * running a handler. Transport body handling (prefetch vs streaming, caps) is
+ * decided by each engine from the head and route metadata, not stored here.
  */
 private[http] sealed trait HeadDecision[Ctx]
 
 private[http] object HeadDecision {
-  final case class Serve[Ctx](route: Route[Ctx], vars: Any, policy: BodyPolicy)        extends HeadDecision[Ctx]
-  final case class Reject[Ctx](response: Response, policy: BodyPolicy, close: Boolean) extends HeadDecision[Ctx]
+  final case class Serve[Ctx](route: Route[Ctx], vars: Any)        extends HeadDecision[Ctx]
+  final case class Reject[Ctx](response: Response, close: Boolean) extends HeadDecision[Ctx]
 }

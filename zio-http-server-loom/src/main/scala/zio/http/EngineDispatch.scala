@@ -8,7 +8,6 @@ import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider, SpanKind, metric, trace}
 
-import zio.http.h1.BodyPolicy
 import zio.http.h2.PeerInfo
 
 /**
@@ -40,40 +39,17 @@ private[http] final class EngineDispatch[Ctx](
   def isPeerTrusted(peer: PeerInfo): Boolean =
     trustedProxy.isTrusted(peer.address, peer.hasPeerCert)
 
-  /**
-   * Route lookup, pattern decode, per-request scope, handler invocation, and
-   * defect mapping. Identical dispatch semantics for every protocol.
-   */
-  def handleRequest(request: Request): Response = {
-    val head = headOf(request)
-    dispatch(head, request.body, decideHead(head))
-  }
-
-  /**
-   * Resolves the route and path variables from the request head alone, before
-   * any request body byte is read. The successful arm carries the matched route
-   * and its decoded variables; the rejection arm is the terminal response
-   * (today: 404).
-   */
   def decideHead(head: RequestHead): HeadDecision[Ctx] = {
     val matched = routeTree.get(head.method, head.url.path)
-    if (!matched.isPresent) HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+    if (!matched.isPresent) HeadDecision.Reject(Response.notFound, close = false)
     else {
       val route = matched.get
       route.pattern.decode(head.method, head.url.path) match {
-        case Right(vars) => HeadDecision.Serve(route, vars, BodyPolicy.Buffer)
-        case Left(_)     => HeadDecision.Reject(Response.notFound, BodyPolicy.Discard, close = false)
+        case Right(vars) => HeadDecision.Serve(route, vars)
+        case Left(_)     => HeadDecision.Reject(Response.notFound, close = false)
       }
     }
   }
-
-  /**
-   * Runs a head decision against the (possibly empty) body. `Serve` invokes the
-   * pre-matched route without a second route lookup; `Reject` returns the
-   * stored response. `RequestHead` -> `Request` materialisation happens here.
-   */
-  def dispatch(head: RequestHead, body: Body, decision: HeadDecision[Ctx]): Response =
-    dispatch(Request(head.method, head.url, head.headers, body, head.version), decision)
 
   /**
    * Runs a pre-matched decision against a fully materialised request (the
@@ -81,29 +57,18 @@ private[http] final class EngineDispatch[Ctx](
    */
   def dispatch(request: Request, decision: HeadDecision[Ctx]): Response =
     decision match {
-      case HeadDecision.Serve(route, vars, _)  =>
+      case HeadDecision.Serve(route, vars)  =>
         val scope = Scope.global.open()
         try toResponse(invokeHandler(route, request, vars, scope.scope), request)
         finally scope.close().orThrow()
-      case HeadDecision.Reject(response, _, _) =>
+      case HeadDecision.Reject(response, _) =>
         response
     }
-
-  /** The eager adapter for engines that materialise a whole `Request` first. */
-  def headOf(request: Request): RequestHead =
-    RequestHead(request.method, request.url, request.headers, request.version)
 
   /**
    * Wraps request handling in the request span, the request counter, and the
    * access-log line. Callers gate this on connector telemetry so the
    * telemetry-disabled path stays allocation-free.
-   */
-  def instrumentRequest(request: Request, protocolName: String, activeConnections: () => Long): Response =
-    instrumentResponse(request, protocolName, activeConnections)(handleRequest(request))
-
-  /**
-   * The telemetry wrapper around an already-decided response: used by engines
-   * that route from the head and invoke the pre-matched route themselves.
    */
   def instrumentResponse(
     request: Request,
@@ -196,7 +161,11 @@ private[http] final class EngineDispatch[Ctx](
   private def invokeHandler(route: Route[Ctx], request: Request, vars: Any, scope: Scope): Any =
     try route.handler.handle(request, context, vars, scope)
     catch {
-      case throwable: Throwable =>
+      // A live body's read failure is an engine-level outcome (413/400, or a
+      // dead connection), not a handler defect: the engine maps it itself. It
+      // must not be swallowed into a 500 response.
+      case bodyFailure: RequestBodyException => throw bodyFailure
+      case throwable: Throwable              =>
         try defectHandler.handleDefect(request, throwable)
         catch {
           case _: Throwable => Response.internalServerError

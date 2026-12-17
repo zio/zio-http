@@ -1,9 +1,5 @@
 package zio.http.h2
 
-import java.io.EOFException
-import java.net.Socket
-import java.nio.charset.StandardCharsets
-
 import scala.collection.mutable
 
 import zio._
@@ -15,7 +11,7 @@ import zio.test._
 
 import zio.http.ResultType._
 import zio.http.h2.H2Frame._
-import zio.http.h2.hpack.{HeaderField, HpackDecoder, HpackEncoder}
+import zio.http.h2.hpack.HeaderField
 import zio.http.{
   BindAddress,
   BoundAddress,
@@ -79,6 +75,7 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
                 }
               }
               val reset    = client.awaitReset(streamId = 1, timeoutMs = 15000)
+              client.sendTrailingHeaders(streamId = 1)
               val response = client.roundTrip("GET", "/", Chunk.empty, streamId = 3)
               assertTrue(reset == H2Error.Code.CANCEL, response.status == 200)
             } finally client.close()
@@ -96,6 +93,7 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
               val fragment = Chunk.fromArray(Array.fill(8192)(0x00.toByte))
               client.sendFrame(Headers(streamId = 1, headerBlock = fragment, endStream = true, endHeaders = false))
               val reset    = client.awaitReset(streamId = 1, timeoutMs = 15000)
+              client.sendTrailingHeaders(streamId = 1)
               val response = client.roundTrip("GET", "/", Chunk.empty, streamId = 3)
               assertTrue(reset == H2Error.Code.CANCEL, response.status == 200)
             } finally client.close()
@@ -115,9 +113,6 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
       },
     ) @@ sequential
 
-  private val SimpleRoutes: Routes[Any] =
-    Routes(Route(RoutePattern.GET, Handler.succeed(Response.ok)))
-
   private def withServer[R](
     use: Int => ZIO[R, Throwable, TestResult],
   ): ZIO[R & Scope, Throwable, TestResult] =
@@ -126,7 +121,9 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
         ZIO.attempt {
           val connector = Connector(bind = BindAddress.localhost(0))
           ServerHandle.live(
-            List(new H2Transport(SimpleRoutes, Context.empty, connector, DefectHandler.default).start()),
+            List(
+              new H2Transport(H2RawClientFixture.SimpleRoutes, Context.empty, connector, DefectHandler.default).start(),
+            ),
           )
         },
       )(handle => ZIO.attemptBlocking(handle.shutdownAndWait()).ignore)
@@ -149,7 +146,9 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
             protocol = zio.http.Protocol.H2C(Http2Config(maxHeaderListSize = 1024)),
           )
           ServerHandle.live(
-            List(new H2Transport(SimpleRoutes, Context.empty, connector, DefectHandler.default).start()),
+            List(
+              new H2Transport(H2RawClientFixture.SimpleRoutes, Context.empty, connector, DefectHandler.default).start(),
+            ),
           )
         },
       )(handle => ZIO.attemptBlocking(handle.shutdownAndWait()).ignore)
@@ -163,26 +162,21 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
 
   private final case class RawResponse(status: Int, headers: List[HeaderField], body: Chunk[Byte])
 
-  private final class FloodTestClient(val port: Int) extends AutoCloseable {
-    private val PrefaceBytes =
-      "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
-
-    val socket        = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(SoTimeoutMs)
-    private val out   = socket.getOutputStream
-    private val rawIn = socket.getInputStream
-    private var buf   = Chunk.empty[Byte]
-
-    private val encoder = new HpackEncoder()
-    private val decoder = new HpackDecoder()
-
+  private final class FloodTestClient(port: Int) extends H2RawClientFixture.RawWireH2Client(port, SoTimeoutMs) {
     private val frameBuffer: mutable.Map[Int, mutable.Queue[H2Frame]] =
       mutable.Map.empty
 
     handshake()
 
-    def sendFrame(frame: H2Frame): Unit   = sendRaw(FrameCodec.encode(frame).toArray)
-    def sendRaw(bytes: Array[Byte]): Unit = { out.write(bytes); out.flush() }
+    def sendTrailingHeaders(streamId: Int): Unit =
+      sendFrame(
+        Headers(
+          streamId,
+          encoder.encode(List(HeaderField("x-checksum", "abc"))),
+          endStream = true,
+          endHeaders = true,
+        ),
+      )
 
     def roundTrip(method: String, path: String, body: Chunk[Byte], streamId: Int): RawResponse =
       awaitResponseOrReset(
@@ -303,24 +297,6 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
       throw new AssertionError("unreachable")
     }
 
-    private def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest
-            return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp = new Array[Byte](8192)
-            val n   = rawIn.read(tmp)
-            if (n < 0) throw new EOFException("Connection closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
-          case Left(err)                      =>
-            throw new AssertionError("Frame decode error: " + err)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
-
     private def makeHeaders(method: String, path: String, streamId: Int, endStream: Boolean): Headers = {
       val pseudo = List(
         HeaderField(":method", method),
@@ -334,19 +310,6 @@ object H2ContinuationFloodSpec extends ZIOSpecDefault {
         endStream = endStream,
         endHeaders = true,
       )
-    }
-
-    override def close(): Unit = socket.close()
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => sendFrame(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected Settings(false,_): " + other)
-      }
-      readFrame() // consume server's ACK for our SETTINGS
     }
   }
 }

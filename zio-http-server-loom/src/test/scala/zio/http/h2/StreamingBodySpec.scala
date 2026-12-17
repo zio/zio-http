@@ -1,6 +1,6 @@
 package zio.http.h2
 
-import java.net.{Socket, SocketTimeoutException}
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 
 import scala.collection.mutable
@@ -14,7 +14,7 @@ import zio.test.TestAspect.sequential
 import zio.test._
 
 import zio.http.h2.H2Frame._
-import zio.http.h2.hpack.{HeaderField, Hpack, HpackDecoder, HpackEncoder}
+import zio.http.h2.hpack.HeaderField
 import zio.http.ResultType._
 import zio.http.{
   BindAddress,
@@ -293,7 +293,7 @@ object StreamingBodySpec extends ZIOSpecDefault {
           }
         }
       },
-      test("mid-stream client RST triggers server RST_STREAM(CANCEL); double RST is idempotent") {
+      test("mid-stream client RST aborts the response without RST echo; double RST is idempotent") {
         // Throttled so the server is guaranteed mid-flight when the client aborts:
         // 8MB paced at ~10ms per 128KB keeps the writer busy for seconds.
         val total  = 8 * 1024 * 1024
@@ -309,6 +309,7 @@ object StreamingBodySpec extends ZIOSpecDefault {
         )
         withServer(routes) { port =>
           ZIO.attemptBlocking {
+            val before = countStreamThreads()
             val client = new RawH2Client(port)
             try {
               client.sendFrame(client.makeHeaders("GET", "/", streamId = 1, endStream = true))
@@ -329,29 +330,47 @@ object StreamingBodySpec extends ZIOSpecDefault {
                 }
               assertTrue(firstData)
 
-              // Abort mid-stream, twice: the second RST must be a tolerated no-op.
+              // Abort mid-stream. A peer RST closes the stream quietly: the
+              // response writer must exit without echoing an RST_STREAM.
               client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
-              var sawCancel = false
-              val deadline  = java.lang.System.currentTimeMillis() + 20000L
-              while (!sawCancel && java.lang.System.currentTimeMillis() < deadline)
-                client.readFrame() match {
-                  case RstStream(1, code)                                =>
-                    sawCancel = code == H2Error.Code.CANCEL
-                    println(s"[StreamingBodySpec] cancel-proof serverRst=$code")
-                  case Data(1, data, _, _)                               =>
-                    client.topUp(1, data.length)
-                  case _: Data | _: WindowUpdate | _: Settings | _: Ping => ()
-                  case _: Headers | _: GoAway | _: Continuation          => ()
-                  case other => throw new AssertionError("Unexpected frame: " + other)
-                }
-              assertTrue(sawCancel)
+              val deadline = java.lang.System.currentTimeMillis() + 10000L
+              var sawRst   = false
+              var done     = countStreamThreads() <= before
+              client.socket.setSoTimeout(150)
+              while (!done && java.lang.System.currentTimeMillis() < deadline) {
+                try
+                  client.readFrame() match {
+                    case RstStream(1, _)                                   => sawRst = true
+                    case Data(1, data, _, _)                               => client.topUp(1, data.length)
+                    case _: Data | _: WindowUpdate | _: Settings | _: Ping => ()
+                    case _: Headers | _: GoAway | _: Continuation          => ()
+                    case other => throw new AssertionError("Unexpected frame: " + other)
+                  }
+                catch { case _: SocketTimeoutException => () }
+                done = countStreamThreads() <= before
+              }
+              var quiet    = false
+              while (!quiet)
+                try
+                  client.readFrame() match {
+                    case RstStream(1, _)                                   => sawRst = true
+                    case Data(1, data, _, _)                               => client.topUp(1, data.length)
+                    case _: Data | _: WindowUpdate | _: Settings | _: Ping => ()
+                    case _: Headers | _: GoAway | _: Continuation          => ()
+                    case other => throw new AssertionError("Unexpected frame: " + other)
+                  }
+                catch { case _: SocketTimeoutException => quiet = true }
+              client.socket.setSoTimeout(20000)
+              // The second RST must be a tolerated no-op.
               client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
 
               // The connection must stay usable: a fresh stream round-trips fine
               // (HEAD keeps the check cheap: the route streams 8MB on GET).
               val next = client.roundTrip("HEAD", "/", Chunk.empty, streamId = 3)
-              println(s"[StreamingBodySpec] cancel-proof reuseStatus=${next.status} reuseBytes=${next.body.length}")
-              assertTrue(next.status == 200)
+              println(
+                s"[StreamingBodySpec] cancel-proof sawRst=$sawRst done=$done reuseStatus=${next.status} reuseBytes=${next.body.length}",
+              )
+              assertTrue(done, !sawRst, next.status == 200)
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -373,8 +392,8 @@ object StreamingBodySpec extends ZIOSpecDefault {
         )
         withServer(routes) { port =>
           ZIO.attemptBlocking {
-            val before           = countStreamThreads()
-            val client           = new RawH2Client(port)
+            val before = countStreamThreads()
+            val client = new RawH2Client(port)
             try {
               client.sendFrame(client.makeHeaders("GET", "/", streamId = 1, endStream = true))
               var firstData = false
@@ -388,32 +407,20 @@ object StreamingBodySpec extends ZIOSpecDefault {
                   case other => throw new AssertionError("Unexpected frame: " + other)
                 }
               client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
-              // Drain until the server's CANCEL echo, then close: the stream
-              // handler must unwind (request-timer cancel + flow deregistration
-              // in `finally`) and its virtual thread must die.
-              val deadline  = java.lang.System.currentTimeMillis() + 20000L
-              var sawRst    = false
-              while (!sawRst && java.lang.System.currentTimeMillis() < deadline)
-                client.readFrame() match {
-                  case RstStream(1, _)                                   => sawRst = true
-                  case Data(1, data, _, _)                               => client.topUp(1, data.length)
-                  case _: Data | _: WindowUpdate | _: Settings | _: Ping => ()
-                  case _: Headers | _: GoAway | _: Continuation          => ()
-                  case other => throw new AssertionError("Unexpected frame: " + other)
-                }
-              assertTrue(sawRst)
+              // The stream handler must unwind (request-timer cancel + flow
+              // deregistration in `finally`) and its virtual thread must die.
+              val deadline  = java.lang.System.currentTimeMillis() + 15000L
+              var after     = countStreamThreads()
+              while (after > before && java.lang.System.currentTimeMillis() < deadline) {
+                Thread.sleep(100L)
+                after = countStreamThreads()
+              }
+              println(s"[StreamingBodySpec] thread-proof before=$before after=$after")
+              assertTrue(after <= before)
             } finally {
               try client.close()
               catch { case _: Exception => () }
             }
-            val releasedDeadline = java.lang.System.currentTimeMillis() + 15000L
-            var after            = countStreamThreads()
-            while (after > before && java.lang.System.currentTimeMillis() < releasedDeadline) {
-              Thread.sleep(100L)
-              after = countStreamThreads()
-            }
-            println(s"[StreamingBodySpec] thread-proof before=$before after=$after")
-            assertTrue(after <= before)
           }
         }
       },
@@ -509,39 +516,9 @@ object StreamingBodySpec extends ZIOSpecDefault {
         use(port)
       }
 
-  private final class RawH2Client(val port: Int, autoWindowUpdate: Boolean = true) extends AutoCloseable {
-    private val PrefaceBytes =
-      "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
-
-    val socket          = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(20000)
-    private val out     = socket.getOutputStream
-    private val rawIn   = socket.getInputStream
-    private var buf     = Chunk.empty[Byte]
-    private val encoder = new HpackEncoder()
-    private val decoder = new HpackDecoder()
-
+  private final class RawH2Client(port: Int, autoWindowUpdate: Boolean = true)
+      extends H2RawClientFixture.RawWireH2Client(port, 20000) {
     handshake()
-
-    def sendFrame(frame: H2Frame): Unit   = sendRaw(FrameCodec.encode(frame).toArray)
-    def sendRaw(bytes: Array[Byte]): Unit = { out.write(bytes); out.flush() }
-
-    def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest; return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp = new Array[Byte](8192)
-            val n   = rawIn.read(tmp)
-            if (n < 0) throw new java.io.EOFException("Connection closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
-          case Left(err)                      =>
-            throw new AssertionError("Frame decode error: " + err)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
 
     def makeHeaders(method: String, path: String, streamId: Int, endStream: Boolean): Headers =
       Headers(
@@ -648,8 +625,6 @@ object StreamingBodySpec extends ZIOSpecDefault {
       CountedResponse(status, hdrs.toList, totalBytes, sum, dataFrames, maxData)
     }
 
-    override def close(): Unit = socket.close()
-
     /**
      * A real HTTP/2 receiver replenishes the sender's windows as it consumes
      * DATA (RFC 9113 6.9): without this, any transfer larger than the 64KB
@@ -665,17 +640,6 @@ object StreamingBodySpec extends ZIOSpecDefault {
         sendFrame(WindowUpdate(streamId = 0, increment = bytes))
         sendFrame(WindowUpdate(streamId = streamId, increment = bytes))
       }
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => sendFrame(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected Settings(false,_): " + other)
-      }
-      readFrame() // consume server's ACK for our SETTINGS
-    }
   }
 
   private final case class RawResponse(status: Int, headers: List[HeaderField], body: Chunk[Byte]) {
