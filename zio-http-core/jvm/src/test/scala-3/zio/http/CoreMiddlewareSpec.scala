@@ -129,6 +129,43 @@ object CoreMiddlewareSpec extends ZIOSpecDefault {
           tmpFile.delete()
         }
       },
+      test("propagates RequestBodyException from the downstream handler without retrying it") {
+        val calls   = new java.util.concurrent.atomic.AtomicInteger(0)
+        val handler = Handler.extracted[Any, Any] { (_, _, _, _) =>
+          calls.incrementAndGet()
+          throw RequestBodyException.Malformed("bad body")
+        }
+        val mw      = Middleware.serveDirectory(new java.io.File("/nonexistent"))
+        val app     = mkRoute[Any](handler) @@ mw
+        val caught  =
+          try {
+            runSingle(app)
+            None
+          } catch {
+            case error: RequestBodyException => Some(error)
+          }
+        assertTrue(
+          caught.exists(_.isInstanceOf[RequestBodyException.Malformed]),
+          calls.get() == 1,
+        )
+      },
+      test("does not retry a downstream handler that throws IOException") {
+        val calls   = new java.util.concurrent.atomic.AtomicInteger(0)
+        val handler = Handler.extracted[Any, Any] { (_, _, _, _) =>
+          calls.incrementAndGet()
+          throw new java.io.IOException("handler io failure")
+        }
+        val mw      = Middleware.serveDirectory(new java.io.File("/nonexistent"))
+        val app     = mkRoute[Any](handler) @@ mw
+        val caught  =
+          try {
+            runSingle(app)
+            None
+          } catch {
+            case error: java.io.IOException => Some(error)
+          }
+        assertTrue(caught.exists(_.getMessage == "handler io failure"), calls.get() == 1)
+      },
     ),
     suite("serveResources")(
       test("falls through to downstream handler for non-existent resource") {
