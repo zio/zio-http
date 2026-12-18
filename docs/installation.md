@@ -25,6 +25,8 @@ npx skills add zio/zio-skills --skill zio-http-knowledge
 - ZIO HTTP core, routing, middleware, streaming, and more
 - Fetches current docs from ziohttp.com on ZIO HTTP development questions
 
+To install the skills and the ZIO HTTP documentation MCP server in one step, click **Onboard your agent to ZIO HTTP** on the home page (or the terminal icon in the top bar) and paste the copied prompt into your agent. [Why ZIO Works Well With Coding Agents](https://zio.dev/overview/coding-agents) shows how ZIO's types let the compiler catch an agent's mistakes.
+
 ## Manual Installation
 
 To use ZIO HTTP, we add the core module to `build.sbt`. It contains the server, the client, routing, the declarative `Endpoint` API with OpenAPI generation, WebSockets, server-sent events and the template DSL:
