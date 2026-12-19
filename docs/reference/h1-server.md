@@ -40,20 +40,33 @@ val handle               = Server.serve(routes, Context.empty.add(server))
   `Connection: close` gets it, and the connection ends after that response.
 - Pipelined requests are served strictly in wire order, one at a time. There
   is no concurrent or out-of-order pipelined execution.
-- Request bodies are fully read and framed before the handler runs, so the
-  server never responds before a declared body arrives.
+- Request bodies are streamed by default. The handler is dispatched from the
+  head and pulls de-framed bytes while the peer uploads; a chunked (incremental)
+  body is bounded by one chunk/read buffer rather than the full body. Bodies
+  whose head declares a positive `Content-Length` no larger than
+  `min(Connector.prefetchThresholdBytes, effective body limit)` (default
+  threshold 64 KiB) are prefetched before dispatch. See
+  [Streaming Request Bodies](./body/request_streaming.md) for the
+  handler-visible body contract.
+- A declared `Content-Length` over the effective limit is answered `413` at the
+  head before `100 Continue`; a chunked/unknown body crossing the limit while
+  reading (or draining) is answered `413` and closes.
 - Responses with an unknown length are streamed as
   `Transfer-Encoding: chunked`.
 - `HEAD`, `1xx`, `204`, and `304` responses carry no body (`HEAD` may still
   advertise `Content-Length`).
-- Request trailers are parsed and validated against `Trailer`, but are not
-  exposed to handlers in this release.
+- Request trailers are validated and dropped, not exposed to handlers in this
+  release.
+- Returning `request.body` directly as the response body streams the upload to
+  the response; otherwise an unread remainder is drained before the response so
+  keep-alive framing is unchanged.
 
 ## Limits and timeouts
 
 | Knob | Default | Behavior |
 | ---- | ------- | -------- |
-| `Connector.maxRequestBodySize` | `1 MiB` | A declared or received body over the cap fails with `413 Payload Too Large` and the connection closes. Request bodies are fully buffered before the handler runs, bounded by this cap and an internal retention bound, so a large cap increases per-connection memory (H2 accounts for bodies incrementally instead). |
+| `Connector.maxRequestBodySize` | `1 MiB` | Effective per-route limit is `min(maxRequestBodySize, Route#bodyLimit)`. A declared body over the limit is answered `413` at the head (before `100 Continue`); a chunked body crossing the limit while reading is answered `413` and the connection closes. Streaming bodies keep receive memory bounded (one chunk/read buffer), not the full body size. |
+| `Connector.prefetchThresholdBytes` | `64 KiB` | Transport prefetch optimization (not a handler-visible body mode): a positive declared `Content-Length` no larger than `min(threshold, effective limit)` is prefetched before dispatch; `0` disables prefetch so all non-empty bodies stream. |
 | `Connector.requestTimeoutMs` | `30000` (30 s) | Whole-request deadline, from the first byte read until the response turn ends. Non-positive disables it. |
 | `Connector.idleTimeout` | `60 s` | Keep-alive idle wait between requests; expiry closes the connection. |
 | Header and line bounds | internal | Request line, header, and chunk-size line lengths are bounded by fixed internal defaults (not configurable in this release); overflow fails with `400` and close. |
@@ -63,11 +76,12 @@ val handle               = Server.serve(routes, Context.empty.add(server))
 ## Shared connector settings
 
 `Connector` is shared with the H2/H3 surface, but H1C honors only some knobs:
-`maxRequestBodySize`, `requestTimeoutMs`, `idleTimeout`, `trustedProxy`, and
-`requestTelemetry` apply to H1C, with `requestTimeoutMs` covering both the body
-read and the handler. `headerTimeoutMs` and `bodyTimeoutMs` are H2/H3-only
-(H1C uses `requestTimeoutMs` instead), and `readBufferBytes` is currently not
-honored by H1, which uses a fixed 8 KiB read buffer. See the
+`maxRequestBodySize`, `prefetchThresholdBytes`, `requestTimeoutMs`,
+`idleTimeout`, `trustedProxy`, and `requestTelemetry` apply to H1C, with
+`requestTimeoutMs` covering both the body read and the handler.
+`headerTimeoutMs` and `bodyTimeoutMs` are H2/H3-only (H1C uses
+`requestTimeoutMs` instead), and `readBufferBytes` is currently not honored by
+H1, which uses its own adaptive 1 KiB → 64 KiB per-message read buffer. See the
 [H2 Server](./h2-server.md) page for the H2-specific limits.
 
 ## Security posture
@@ -91,7 +105,9 @@ Framing is strict and single-interpretation. The following are rejected with
 - any `Expect` other than a single `100-continue` (`417 Expectation Failed`)
 
 `Expect: 100-continue` is answered with an interim `100 Continue` before the
-body is read; the handler still runs only after the full body has arrived.
+body is read (unless the head is rejected, such as an over-limit declared
+body). The handler is dispatched from the head and streams the body as it
+arrives, or reads it prefetched when it is a small declared body.
 
 ## Out of scope
 
