@@ -204,10 +204,12 @@ By default, the request body is not named and its media type is determined by th
 ```scala mdoc:compile-only
 val endpoint =
   Endpoint(RoutePattern.POST / "submit-form")
-    .header(HeaderCodec.contentType.expect(Header.ContentType(MediaType.multipart.`form-data`)))
+    .header(HeaderCodec.contentType(MediaType.multipart.`form-data`))
     .in[String]("title")
     .in[String]("author")
 ```
+
+Do not use `HeaderCodec.contentType.expect(Header.ContentType(...))` for multipart: `expect` compares the whole `Header.ContentType`, including the `boundary`, which every real multipart request sets. Use `HeaderCodec.contentType(mediaType)` instead, which matches only the media type.
 
 In the above example, we have defined an endpoint that describes a multipart form data request body with two parts: `title` and `author`. Let's see what the request body might look like:
 

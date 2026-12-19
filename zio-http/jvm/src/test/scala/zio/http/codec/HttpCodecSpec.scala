@@ -140,9 +140,52 @@ object HttpCodecSpec extends ZIOHttpSpec {
         } yield assertTrue(result.isFailure)
       }
     }
-    suite("HeaderCodec") {
-      test("dummy test") {
-        assertTrue(true)
+    suiteAll("HeaderCodec") {
+      test("content type codec ignores multipart boundary, charset, and expected parameters") {
+        // The parsed media type carries no parameters; the expected media type
+        // does, so this only passes when parameters are ignored on both sides.
+        val request = Request
+          .get(URL.root)
+          .addHeader(
+            Header.ContentType
+              .parse("multipart/form-data; boundary=----zio-http-test-boundary; charset=utf-8")
+              .toOption
+              .get,
+          )
+        val codec   = HeaderCodec.contentType(MediaType.forContentType("multipart/form-data; charset=utf-8").get)
+
+        assertZIO(codec.decodeRequest(request).as(true))(Assertion.isTrue)
+      }
+      test("content type codec rejects a different media type") {
+        val request = Request.get(URL.root).addHeader(Header.ContentType(MediaType.application.json))
+        val codec   = HeaderCodec.contentType(MediaType.multipart.`form-data`)
+
+        for {
+          result <- codec.decodeRequest(request).exit
+        } yield assertTrue(
+          result.causeOption.exists(
+            _.defects.exists {
+              case HttpCodecError.CustomError(name, message) =>
+                name == "SchemaTransformationFailure" &&
+                message == "Expected multipart/form-data but found application/json"
+              case _                                         => false
+            },
+          ),
+        )
+      }
+      test("content type codec requires the Content-Type header") {
+        val codec = HeaderCodec.contentType(MediaType.multipart.`form-data`)
+
+        for {
+          result <- codec.decodeRequest(Request.get(URL.root)).exit
+        } yield assertTrue(
+          result.causeOption.exists(
+            _.defects.exists {
+              case HttpCodecError.MissingHeader(name) => name == "content-type"
+              case _                                  => false
+            },
+          ),
+        )
       }
     }
     suite("BodyCodec") {
