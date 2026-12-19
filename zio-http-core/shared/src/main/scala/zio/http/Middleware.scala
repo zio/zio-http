@@ -22,6 +22,13 @@ import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
 import zio.http.ResultType._
 
+/**
+ * A middleware transforms a [[Routes]] value.
+ *
+ * When wrapping route handlers, use [[Routes#mapHandlers]] or
+ * [[Route#withHandler]] so route metadata (for example [[Route#bodyLimit]]) is
+ * preserved; rebuilding routes with `Route(route.pattern, wrapped)` drops it.
+ */
 trait Middleware[UpperCtx, Ctx] { self =>
   def apply(routes: Routes[Ctx]): Routes[UpperCtx]
   def andThen[UpperCtx2](that: Middleware[UpperCtx2, UpperCtx]): Middleware[UpperCtx2, Ctx] =
@@ -40,7 +47,7 @@ object Middleware {
     Routes.fromIterable(routes.routes.toList.map { route =>
       val next    = route.handler
       val wrapped = Handler.extracted[Any, Any] { (req, ctx, vars, scope) => f(req, ctx, vars, scope, next) }
-      Route(route.pattern, wrapped)
+      route.withHandler(wrapped)
     })
 
   def identity[Ctx]: Middleware[Ctx, Ctx] = new Middleware[Ctx, Ctx] {
@@ -89,7 +96,7 @@ object Middleware {
             onValue = value => route.handler.handle(request, context.add[S](value), vars, scope),
           )
         }
-        Route(route.pattern, wrapped)
+        route.withHandler(wrapped)
       }
     }
 
@@ -469,7 +476,7 @@ object Middleware {
                 h => h,
               )
             }
-            Route(route.pattern, wrapped)
+            route.withHandler(wrapped)
           },
         )
     }
@@ -516,28 +523,32 @@ object Middleware {
     new Middleware[Any, Any] {
       def apply(routes: Routes[Any]): Routes[Any] =
         wrap(routes) { (req, ctx, vars, scope, next) =>
-          try {
-            val requested = new java.io.File(baseDir, req.path.toString.stripPrefix("/")).getCanonicalFile
-            val path      = requested.toPath
-            if (path.startsWith(baseDir.toPath) && java.nio.file.Files.isRegularFile(path)) {
-              val mediaType = requested.getName match {
-                case n if n.endsWith(".html")                       => "text/html"
-                case n if n.endsWith(".css")                        => "text/css"
-                case n if n.endsWith(".js")                         => "application/javascript"
-                case n if n.endsWith(".png")                        => "image/png"
-                case n if n.endsWith(".jpg") || n.endsWith(".jpeg") => "image/jpeg"
-                case n if n.endsWith(".svg")                        => "image/svg+xml"
-                case _                                              => "application/octet-stream"
-              }
-              val fis       = new java.io.FileInputStream(requested)
-              val body      = Body.fromStream(
-                zio.blocks.streams.Stream
-                  .fromInputStream(fis)
-                  .catchAll(t => zio.blocks.streams.Stream.die(t)),
-              )
-              Response(Status.Ok, Headers(("Content-Type", mediaType)), body)
-            } else next.handle(req, ctx, vars, scope)
-          } catch { case _: java.io.IOException => next.handle(req, ctx, vars, scope) }
+          // Only file lookup/opening belongs in the IOException fallback;
+          // downstream handler failures must propagate (and never be retried).
+          val served =
+            try {
+              val requested = new java.io.File(baseDir, req.path.toString.stripPrefix("/")).getCanonicalFile
+              val path      = requested.toPath
+              if (path.startsWith(baseDir.toPath) && java.nio.file.Files.isRegularFile(path)) {
+                val mediaType = requested.getName match {
+                  case n if n.endsWith(".html")                       => "text/html"
+                  case n if n.endsWith(".css")                        => "text/css"
+                  case n if n.endsWith(".js")                         => "application/javascript"
+                  case n if n.endsWith(".png")                        => "image/png"
+                  case n if n.endsWith(".jpg") || n.endsWith(".jpeg") => "image/jpeg"
+                  case n if n.endsWith(".svg")                        => "image/svg+xml"
+                  case _                                              => "application/octet-stream"
+                }
+                val fis       = new java.io.FileInputStream(requested)
+                val body      = Body.fromStream(
+                  zio.blocks.streams.Stream
+                    .fromInputStream(fis)
+                    .catchAll(t => zio.blocks.streams.Stream.die(t)),
+                )
+                Some(Response(Status.Ok, Headers(("Content-Type", mediaType)), body))
+              } else None
+            } catch { case _: java.io.IOException => None }
+          served.getOrElse(next.handle(req, ctx, vars, scope))
         }
     }
   }
@@ -559,25 +570,25 @@ object Middleware {
             val fullPath = if (prefix.isEmpty) resourcePath else s"$prefix/$resourcePath"
             val stream   = getClass.getClassLoader.getResourceAsStream(fullPath)
             if (stream != null) {
-              try {
-                val mediaType = fullPath match {
-                  case n if n.endsWith(".html")                       => "text/html"
-                  case n if n.endsWith(".css")                        => "text/css"
-                  case n if n.endsWith(".js")                         => "application/javascript"
-                  case n if n.endsWith(".png")                        => "image/png"
-                  case n if n.endsWith(".jpg") || n.endsWith(".jpeg") => "image/jpeg"
-                  case n if n.endsWith(".svg")                        => "image/svg+xml"
-                  case _                                              => "application/octet-stream"
-                }
-                val body      = Body.fromStream(
-                  zio.blocks.streams.Stream
-                    .fromInputStream(stream)
-                    .catchAll(t => zio.blocks.streams.Stream.die(t)),
-                )
-                Response(Status.Ok, Headers(("Content-Type", mediaType)), body)
-              } catch {
-                case _: java.io.IOException => next.handle(req, ctx, vars, scope)
-              }
+              val served =
+                try {
+                  val mediaType = fullPath match {
+                    case n if n.endsWith(".html")                       => "text/html"
+                    case n if n.endsWith(".css")                        => "text/css"
+                    case n if n.endsWith(".js")                         => "application/javascript"
+                    case n if n.endsWith(".png")                        => "image/png"
+                    case n if n.endsWith(".jpg") || n.endsWith(".jpeg") => "image/jpeg"
+                    case n if n.endsWith(".svg")                        => "image/svg+xml"
+                    case _                                              => "application/octet-stream"
+                  }
+                  val body      = Body.fromStream(
+                    zio.blocks.streams.Stream
+                      .fromInputStream(stream)
+                      .catchAll(t => zio.blocks.streams.Stream.die(t)),
+                  )
+                  Some(Response(Status.Ok, Headers(("Content-Type", mediaType)), body))
+                } catch { case _: java.io.IOException => None }
+              served.getOrElse(next.handle(req, ctx, vars, scope))
             } else {
               next.handle(req, ctx, vars, scope)
             }
@@ -922,20 +933,40 @@ object Middleware {
         else text
       logger(msg)
     }
-    zio.http.Body.fromStream(ensured)
+    BodyForwarding.track(Body.fromStream(ensured, body.contentType), body)
   }
 
-  private def renderBody(body: zio.http.Body, includeBody: Boolean): String = {
-    if (!includeBody) "[body omitted — pass includeBody = true to log]"
+  private val MaxInlineDumpBytes = 8192L
+  private val MaxLoggedDumpChars = 2048
+
+  /**
+   * Materializes and rebuilds a small known-length body once so logging never
+   * consumes a one-shot body before the handler or response writer sees it.
+   * Unknown-length and larger bodies stay untouched (unknown-length bodies use
+   * [[tapLogged]] so their stream is logged only as it is consumed).
+   */
+  private def bodyDump(
+    body: zio.http.Body,
+    includeBody: Boolean,
+    logger: String => Unit,
+  ): (String, zio.http.Body) =
+    if (!includeBody) ("[body omitted — pass includeBody = true to log]", body)
     else
       body.length.toOption match {
-        case Some(n) if n <= 8192L =>
-          val s = body.text
-          if (s.length > 2048) s.take(2048) + "...[truncated]" else s
-        case Some(n)               => s"[materialized body, $n bytes]"
-        case None                  => "[streaming body — content follows on completion]"
+        case Some(n) if n <= MaxInlineDumpBytes =>
+          val bytes   = body.toChunk
+          val charset = body.contentType.charset
+            .map(_.toJava)
+            .getOrElse(java.nio.charset.StandardCharsets.UTF_8)
+          val text    = new String(bytes.toArray[Byte], charset)
+          val logged  =
+            if (text.length > MaxLoggedDumpChars) text.take(MaxLoggedDumpChars) + "...[truncated]" else text
+          (logged, zio.http.BodyForwarding.track(zio.http.Body.fromChunk(bytes, body.contentType), body))
+        case Some(n)                            =>
+          (s"[materialized body, $n bytes]", body)
+        case None                               =>
+          ("[streaming body — content follows on completion]", tapLogged(body, logger))
       }
-  }
 
   /**
    * Logs a full dump of the incoming request. WARNING: Only wire to sanitized
@@ -947,13 +978,11 @@ object Middleware {
       def apply(routes: Routes[Any]): Routes[Any] =
         wrap(routes) { (req, ctx, vars, scope, next) =>
           val headersStr = req.headers.toList.map { case (k, v) => s"    $k: ${redactHeader(k, v)}" }.mkString("\n")
-          val bodyStr    = renderBody(req.body, includeBody)
+          val (bodyStr, nextBody) = bodyDump(req.body, includeBody, logger)
           logger(
             s"── Request ──\n  method: ${req.method}\n  path:   ${req.url}\n  headers:\n$headersStr\n  body:   $bodyStr",
           )
-          val outReq     =
-            if (includeBody && req.body.length.isEmpty) req.body(tapLogged(req.body, logger))
-            else req
+          val outReq              = if (nextBody eq req.body) req else req.body(nextBody)
           next.handle(outReq, ctx, vars, scope)
         }
     }
@@ -970,10 +999,9 @@ object Middleware {
           val result                                 = next.handle(req, ctx, vars, scope)
           val logAndTap: Response => Response | Halt = { r =>
             val headersStr = r.headers.toList.map { case (k, v) => s"    $k: ${redactHeader(k, v)}" }.mkString("\n")
-            val bodyStr    = renderBody(r.body, includeBody)
+            val (bodyStr, nextBody) = bodyDump(r.body, includeBody, logger)
             logger(s"── Response ──\n  status: ${r.status}\n  headers:\n$headersStr\n  body:   $bodyStr")
-            if (includeBody && r.body.length.isEmpty) r.body(tapLogged(r.body, logger))
-            else r
+            if (nextBody eq r.body) r else r.body(nextBody)
           }
           foldResult(result)(logAndTap, h => { logger(s"── Halt ──"); h })
         }
@@ -1065,7 +1093,7 @@ object Middleware {
               }
           }
         }
-        Route(route.pattern, wrapped)
+        route.withHandler(wrapped)
       }
 
       private def isSuccess(status: Status): Boolean = {
@@ -1113,7 +1141,7 @@ object Middleware {
                 throw throwable
             }
           }
-          Route(route.pattern, wrapped)
+          route.withHandler(wrapped)
         }
       }
 

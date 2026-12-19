@@ -134,17 +134,18 @@ private[http] final class H1StreamMachine(
             else Transition(accepted, deliver(bytes))
           }
         case H1BodyFraming.Chunked if state.phase == Phase.Open && state.inChunk =>
-          if (bytes.toLong != state.chunkRemaining)
-            fail(state, H1Error.InvalidMessage("chunk data length does not match the chunk-size line"))
+          if (bytes.toLong > state.chunkRemaining)
+            fail(state, H1Error.InvalidMessage("chunk data length exceeds the chunk-size line"))
           else if (exceedsRetention(state.bodyBytes, bytes.toLong))
             fail(state, H1Error.BodyTooLarge("chunked body exceeds the retention bound"))
           else if (exceedsBodyCap(state.bodyBytes, bytes.toLong))
             fail(state, H1Error.BodyTooLarge("chunked body exceeds maxRequestBodySize"))
           else {
-            val accepted =
+            val remaining = state.chunkRemaining - bytes.toLong
+            val accepted  =
               state.copy(
-                chunkRemaining = 0L,
-                inChunk = false,
+                chunkRemaining = remaining,
+                inChunk = remaining > 0L,
                 bodyBytes = state.bodyBytes + bytes.toLong,
               )
             Transition(accepted, deliver(bytes))

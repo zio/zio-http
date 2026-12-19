@@ -61,18 +61,67 @@ object H2RawClientFixture {
       case other                                => throw new AssertionError("Expected MuxStream: " + other)
     }
 
-  final class RawH2Client(val port: Int) extends AutoCloseable {
-    private val PrefaceBytes =
+  /**
+   * Shared raw HTTP/2 wire plumbing for test clients: TCP socket, preface and
+   * SETTINGS handshake, HPACK codecs, frame encode/decode, and clean close.
+   * Specs layer their specific stream/event bookkeeping on top.
+   */
+  abstract class RawWireH2Client(val port: Int, initialTimeoutMs: Int = 20000) extends AutoCloseable {
+    protected val PrefaceBytes =
       "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
 
-    val socket        = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(20000)
-    private val out   = socket.getOutputStream
-    private val rawIn = socket.getInputStream
-    private var buf   = Chunk.empty[Byte]
+    val socket: Socket    = new Socket("127.0.0.1", port)
+    socket.setSoTimeout(initialTimeoutMs)
+    protected val out     = socket.getOutputStream
+    protected val rawIn   = socket.getInputStream
+    protected var buf     = Chunk.empty[Byte]
+    protected val encoder = new HpackEncoder()
+    protected val decoder = new HpackDecoder()
 
-    private val encoder = new HpackEncoder()
-    private val decoder = new HpackDecoder()
+    protected def onServerSettings(values: List[Setting]): Unit = ()
+
+    protected final def handshake(): Unit = {
+      out.write(PrefaceBytes)
+      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
+      out.flush()
+      var acked = false
+      while (!acked)
+        readFrame() match {
+          case Settings(false, values) =>
+            onServerSettings(values)
+            sendFrame(Settings(ack = true, Nil))
+          case Settings(true, _)       => acked = true
+          case _                       => ()
+        }
+    }
+
+    def sendFrame(frame: H2Frame): Unit   = sendRaw(FrameCodec.encode(frame).toArray)
+    def sendRaw(bytes: Array[Byte]): Unit = { out.write(bytes); out.flush() }
+
+    def readFrame(): H2Frame = {
+      while (true) {
+        FrameCodec.decode(buf) match {
+          case Right((frame, rest))           =>
+            buf = rest
+            return frame
+          case Left(H2Error.InsufficientData) =>
+            val tmp = new Array[Byte](16384)
+            val n   = rawIn.read(tmp)
+            if (n < 0) throw new EOFException("Connection closed")
+            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
+          case Left(err)                      =>
+            throw new AssertionError("Frame decode error: " + err)
+        }
+      }
+      throw new AssertionError("unreachable")
+    }
+
+    override def close(): Unit =
+      try socket.close()
+      catch { case _: java.io.IOException => () }
+  }
+
+  final class RawH2Client(port: Int) extends RawWireH2Client(port, 20000) {
 
     /**
      * Buffer for frames received for streams not yet awaited. Maps streamId ->
@@ -86,26 +135,6 @@ object H2RawClientFixture {
       mutable.Map.empty
 
     handshake()
-
-    def sendFrame(frame: H2Frame): Unit   = sendRaw(FrameCodec.encode(frame).toArray)
-    def sendRaw(bytes: Array[Byte]): Unit = { out.write(bytes); out.flush() }
-
-    def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest; return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp = new Array[Byte](8192)
-            val n   = rawIn.read(tmp)
-            if (n < 0) throw new EOFException("Connection closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
-          case Left(err)                      =>
-            throw new AssertionError("Frame decode error: " + err)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
 
     def readNextMeaningfulFrame(): H2Frame = {
       var result: H2Frame = null
@@ -192,18 +221,6 @@ object H2RawClientFixture {
       None
     }
 
-    override def close(): Unit = socket.close()
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => sendFrame(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected Settings(false,_): " + other)
-      }
-      readFrame()
-    }
   }
 
   final case class RawResponse(status: Int, headers: List[HeaderField], body: Chunk[Byte]) {

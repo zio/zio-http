@@ -11,6 +11,7 @@ import zio.blocks.endpoint.RoutePattern
 import zio.test.TestAspect.sequential
 import zio.test._
 
+import zio.http.ResultType._
 import zio.http.h2.H2Frame._
 import zio.http.h2.hpack.{HeaderField, Hpack, HpackDecoder}
 import zio.http.{
@@ -20,10 +21,13 @@ import zio.http.{
   Handler,
   Http2Config,
   LoomServer,
+  Method,
   Protocol,
+  Request,
   Response,
   Route,
   Routes,
+  handler,
 }
 
 /**
@@ -167,7 +171,13 @@ object MaxHeaderListSizeSpec extends ZIOSpecDefault {
   // ─── helpers ──────────────────────────────────────────────────────────────
 
   private val SimpleRoutes: Routes[Any] =
-    Routes(Route(RoutePattern.GET, Handler.succeed(Response.ok)))
+    Routes(
+      Route(RoutePattern.GET, Handler.succeed(Response.ok)),
+      Route(
+        RoutePattern(Method.POST, "/"),
+        handler { (req: Request) => req.body.toChunk; responseAsResult(Response.ok) },
+      ),
+    )
 
   private def withServer[R](
     http2Config: Http2Config,

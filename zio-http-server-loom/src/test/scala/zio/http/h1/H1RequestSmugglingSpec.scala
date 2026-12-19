@@ -25,12 +25,15 @@ import zio.http.{Body, Method, Request, Response, Route, Routes, Status, handler
  * still rejects. The live suite drives real raw sockets against
  * `LoomServer(Protocol.H1C)`: every rejection answers the mapped status (`400`,
  * `413` for oversize bodies, `417` for unsupported `Expect`) with
- * `Connection: close`, closes the socket, never dispatches a handler, never
- * serves a smuggled victim request on the same bytes, and leaves a fresh
- * connection healthy afterwards. Live accept vectors prove the hardened rules
- * do not over-reject: `Expect: 100-continue` gets the interim `100 Continue`
- * then the final response, announced chunked trailers decode, and an
- * absolute-form target with a matching `Host` is served.
+ * `Connection: close`, closes the socket, never serves a smuggled victim
+ * request on the same bytes, and leaves a fresh connection healthy afterwards.
+ * Header-level rejections dispatch nothing; chunked bodies stream by default,
+ * so a framing error inside the body can surface after the matched handler has
+ * been entered, yet still answers the mapped error and closes before any
+ * smuggled victim runs. Live accept vectors prove the hardened rules do not
+ * over-reject: `Expect: 100-continue` gets the interim `100 Continue` then the
+ * final response, announced chunked trailers decode, and an absolute-form
+ * target with a matching `Host` is served.
  *
  * Hardened boundary pinned here (deliberately stricter than RFC obs-text
  * tolerance): a message starts exactly with its request line (a leading CRLF is
@@ -100,7 +103,7 @@ object H1RequestSmugglingSpec extends ZIOSpecDefault {
         RoutePattern(Method.POST, "/echo"),
         handler { (req: Request) =>
           counter.incrementAndGet()
-          responseAsResult(Response(status = Status.Ok, body = req.body))
+          responseAsResult(Response(status = Status.Ok, body = Body.fromChunk(req.body.toChunk)))
         },
       ),
     )
@@ -112,7 +115,11 @@ object H1RequestSmugglingSpec extends ZIOSpecDefault {
    * no second response on the poisoned socket, and a healthy victim on a fresh
    * connection.
    */
-  private def rejectsLive(raw: String, expectedStatus: Int): ZIO[Scope, Throwable, TestResult] = {
+  private def rejectsLive(
+    raw: String,
+    expectedStatus: Int,
+    expectedDispatches: Int = 0,
+  ): ZIO[Scope, Throwable, TestResult] = {
     val counter = new AtomicInteger(0)
     withH1Server(countingRoutes(counter)) { port =>
       ZIO.attemptBlocking {
@@ -149,9 +156,9 @@ object H1RequestSmugglingSpec extends ZIOSpecDefault {
               resp.header("connection").exists(_.equalsIgnoreCase("close")),
               closed,
               retryClosed == "closed",
-              dispatchedBeforeFresh == 0,
+              dispatchedBeforeFresh == expectedDispatches,
               victim.status == 200 && victim.bodyText == "victim",
-              counter.get() == 1,
+              counter.get() == expectedDispatches + 1,
             )
           } finally fresh.close()
         } finally client.close()
@@ -687,22 +694,28 @@ object H1RequestSmugglingSpec extends ZIOSpecDefault {
             400,
           )
         },
-        test("Content-Length inside trailers rejects 400 with no dispatch") {
+        test("Content-Length inside trailers rejects 400 with no victim dispatch") {
+          // Chunked bodies stream by default, so the handler starts at the
+          // head; its body read fails on the invalid trailer with 400 and closes
+          // before any victim request can execute.
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
-        test("Transfer-Encoding inside trailers rejects 400 with no dispatch") {
+        test("Transfer-Encoding inside trailers rejects 400 with no victim dispatch") {
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
-        test("corrupt chunk terminator with smuggled tail rejects 400 with no dispatch") {
+        test("corrupt chunk terminator with smuggled tail rejects 400 with no victim dispatch") {
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
         test("header-count flood rejects 400 with no dispatch") {
@@ -739,16 +752,18 @@ object H1RequestSmugglingSpec extends ZIOSpecDefault {
             400,
           )
         },
-        test("chunk extensions reject 400 with no dispatch") {
+        test("chunk extensions reject 400 with no victim dispatch") {
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=x\r\nhello\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
-        test("empty chunk-size line rejects 400 with no dispatch") {
+        test("empty chunk-size line rejects 400 with no victim dispatch") {
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
         test("multiple Host headers reject 400 with no dispatch") {
@@ -793,16 +808,18 @@ object H1RequestSmugglingSpec extends ZIOSpecDefault {
             400,
           )
         },
-        test("unannounced trailer without a Trailer header rejects 400 with no dispatch") {
+        test("unannounced trailer without a Trailer header rejects 400 with no victim dispatch") {
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Sum: 1\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
-        test("trailer field not listed in Trailer rejects 400 with no dispatch") {
+        test("trailer field not listed in Trailer rejects 400 with no victim dispatch") {
           rejectsLive(
             "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n0\r\nX-Other: 1\r\n\r\nGET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             400,
+            expectedDispatches = 1,
           )
         },
         test("unsupported Expect token rejects 417 with no dispatch") {

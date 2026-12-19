@@ -289,10 +289,13 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
               // the violation. Every other stream is an upload whose DATA is
               // deliberately never dequeued, so the connection window accumulates.
               if (stream.id == 1 || stream.id == 3) {
-                var received: Any = null
-                while (received == null) {
+                var headersSeen = false
+                while (!headersSeen) {
                   Thread.onSpinWait()
-                  received = stream.receive()
+                  stream.receive() match {
+                    case _: Headers => headersSeen = true
+                    case _          => ()
+                  }
                 }
                 connection.writeHeadersDirect(
                   stream,
@@ -621,15 +624,7 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
       else Some((((index % 251) & 0xff).toByte, index + 1))
     }
 
-  private final class StreamingClient(val port: Int) extends AutoCloseable {
-    private val socket = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(30000)
-    private val in     = socket.getInputStream
-    private val out    = socket.getOutputStream
-    private var buf    = Chunk.empty[Byte]
-
-    private val encoder        = new HpackEncoder()
-    private val decoder        = new HpackDecoder()
+  private final class StreamingClient(port: Int) extends H2RawClientFixture.RawWireH2Client(port, 30000) {
     private val headers        = mutable.Map.empty[Int, List[HeaderField]]
     private val bytes          = mutable.Map.empty[Int, Long].withDefaultValue(0L)
     private val ended          = mutable.Set.empty[Int]
@@ -638,6 +633,9 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
     private var serverSettings = Map.empty[Int, Long]
     private var connectionSend = H2Settings.DefaultInitialWindowSize.toLong
     private val streamSend     = mutable.Map.empty[Int, Long]
+
+    override protected def onServerSettings(values: List[Setting]): Unit =
+      serverSettings = values.map(s => s.id -> s.value).toMap
 
     handshake()
 
@@ -651,10 +649,10 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
       headers.get(streamId).flatMap(_.find(_.name == ":status")).map(_.value.toInt).getOrElse(0)
 
     def sendGet(path: String, streamId: Int): Unit =
-      write(requestHeaders("GET", path, streamId, endStream = true))
+      sendFrame(requestHeaders("GET", path, streamId, endStream = true))
 
     def sendWindowUpdate(streamId: Int, increment: Int): Unit =
-      write(WindowUpdate(streamId, increment))
+      sendFrame(WindowUpdate(streamId, increment))
 
     def awaitSlowAtWindow(window: Long, timeoutMs: Long): Unit = {
       val deadline   = java.lang.System.currentTimeMillis() + timeoutMs
@@ -672,7 +670,7 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
     }
 
     def upload(path: String, body: Array[Byte], streamId: Int): Unit = {
-      write(requestHeaders("POST", path, streamId, endStream = false))
+      sendFrame(requestHeaders("POST", path, streamId, endStream = false))
       streamSend.update(streamId, advertisedInitialWindow)
       var offset   = 0
       while (offset < body.length) {
@@ -686,7 +684,9 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
         if (available <= 0) pump()
         else {
           val end = math.min(offset + available, body.length)
-          write(Data(streamId, Chunk.fromArray(java.util.Arrays.copyOfRange(body, offset, end)), end == body.length))
+          sendFrame(
+            Data(streamId, Chunk.fromArray(java.util.Arrays.copyOfRange(body, offset, end)), end == body.length),
+          )
           connectionSend -= (end - offset).toLong
           streamSend.update(streamId, streamSend.getOrElse(streamId, 0L) - (end - offset).toLong)
           offset = end
@@ -712,7 +712,7 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
         case Settings(ack, values) =>
           if (!ack) {
             serverSettings = values.map(s => s.id -> s.value).toMap
-            write(Settings(ack = true, Nil))
+            sendFrame(Settings(ack = true, Nil))
           }
         case wu: WindowUpdate      =>
           if (wu.streamId == 0) connectionSend += wu.increment.toLong
@@ -754,44 +754,6 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
         endHeaders = true,
       )
 
-    private def write(frame: H2Frame): Unit = {
-      out.write(FrameCodec.encode(frame).toArray)
-      out.flush()
-    }
-
-    private def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest
-            return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp = new Array[Byte](16384)
-            val n   = in.read(tmp)
-            if (n < 0) throw new EOFException("closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
-          case Left(error)                    =>
-            throw new AssertionError("frame decode: " + error)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
-
-    private def handshake(): Unit = {
-      out.write(ClientPreface)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      var done = false
-      while (!done) {
-        readFrame() match {
-          case Settings(false, values) =>
-            serverSettings = values.map(s => s.id -> s.value).toMap
-            write(Settings(ack = true, Nil))
-          case Settings(true, _)       => done = true
-          case _                       => ()
-        }
-      }
-    }
   }
 
   private def withServer[R](routes: Routes[Any])(

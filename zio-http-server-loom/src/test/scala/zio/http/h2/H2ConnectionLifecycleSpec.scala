@@ -11,7 +11,8 @@ import zio.blocks.mux.{Mux, MuxStream}
 import zio.test.TestAspect.sequential
 import zio.test._
 
-import zio.http.{BindAddress, Connector, Handler, LoomServer, Response, Route, Routes}
+import zio.http.ResultType._
+import zio.http.{BindAddress, Connector, Handler, LoomServer, Method, Request, Response, Route, Routes, handler}
 import zio.http.h2.H2Frame._
 import zio.http.h2.H2RawClientFixture.{RawH2Client, SimpleRoutes, withRawServer}
 import zio.http.h2.hpack.{HeaderField, Hpack}
@@ -134,7 +135,13 @@ object H2ConnectionLifecycleSpec extends ZIOSpecDefault {
       },
       // ── H2Connection.writerLoop: drain Left(MuxError) via goaway ─────────
       test("goaway while stream active exercises writerLoop error drain path") {
-        withRawServer { port =>
+        val bodyRoutes = Routes(
+          Route(
+            RoutePattern(Method.POST, "/"),
+            handler { (req: Request) => req.body.toChunk; responseAsResult(Response.ok) },
+          ),
+        )
+        withRawServer(bodyRoutes) { port =>
           ZIO.attemptBlocking {
             val client = new RawH2Client(port)
             try {
