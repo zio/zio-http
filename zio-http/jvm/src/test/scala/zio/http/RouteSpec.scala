@@ -391,6 +391,24 @@ object RouteSpec extends ZIOHttpSpec {
           bodyString <- response.body.asString
         } yield assertTrue(bodyString == expected)
       },
+      test("Routes with generic tagged context preserve the remaining environment") {
+        def applyAspect[Env, Ctx: Tag](
+          routes: Routes[Env & Ctx, Nothing],
+          aspect: HandlerAspect[Env, Ctx],
+        ): Routes[Env, Nothing] =
+          routes.@@[Env](aspect)
+
+        val aspect = HandlerAspect.interceptIncomingHandler(handler((req: Request) => (req, req.headers.size)))
+        val route  = Method.GET / "context" -> handler { (_: Request) =>
+          withContext((b: Boolean, i: Int) => Response.text(s"$b $i"))
+        }
+        val routes = applyAspect[Boolean, Int](Routes(route), aspect).provideEnvironment(ZEnvironment(true))
+
+        for {
+          response <- routes.runZIO(Request.get(url"/context").addHeader(Header.Accept(MediaType.text.plain)))
+          body     <- response.body.asString
+        } yield assertTrue(body == "true 1")
+      },
       test("handleErrorCause should catch defects after handleErrorZIO (#3432)") {
         val route = Method.GET / "endpoint" -> handler { (_: Request) =>
           ZIO
