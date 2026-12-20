@@ -1,6 +1,6 @@
 package zio.http.h2
 
-import java.net.{Socket, SocketTimeoutException}
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 
 import scala.collection.mutable
@@ -14,7 +14,7 @@ import zio.test.TestAspect.sequential
 import zio.test._
 
 import zio.http.h2.H2Frame._
-import zio.http.h2.hpack.{HeaderField, HpackDecoder, HpackEncoder}
+import zio.http.h2.hpack.HeaderField
 import zio.http.ResultType._
 import zio.http.sse.Sse._
 import zio.http.sse.{ServerSentEvent, SseCodec}
@@ -147,12 +147,10 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
               // Warmup stream: settles JIT and the dispatch/framing paths so
               // cold-start stalls cannot leak into the measured gaps below.
               // The first event needs a full spacing, so this RST
-              // deterministically races zero DATA.
+              // deterministically races zero DATA; peer RSTs draw no echo.
               client.sendFrame(client.makeHeaders("GET", "/", streamId = 1, endStream = true, acceptSse = true))
               client.awaitHeaders(1)
               client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
-              val warmRst = client.awaitRst(1, 10000L)
-              val warmOk  = assertTrue(warmRst.contains(H2Error.Code.CANCEL))
               client.sendFrame(client.makeHeaders("GET", "/", streamId = 3, endStream = true, acceptSse = true))
               val headers = client.awaitHeaders(3)
               val byName  = headers.map(h => h.name.toLowerCase -> h.value).toMap
@@ -160,7 +158,7 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
                 byName.get(":status").contains("200"),
                 byName.get("content-type").exists(_.contains("text/event-stream")),
               )
-              warmOk && headOk && client.readSseData(3) { (gaps, frames, endSeen) =>
+              headOk && client.readSseData(3) { (gaps, frames, endSeen) =>
                 val texts    = frames.map(b => new String(b.toArray[Byte], Utf8))
                 val expected = events.map(e => new String(SseCodec.encode(e).toArray[Byte], Utf8))
                 // Misleading-success guard: exact event names in order, exact
@@ -204,7 +202,7 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
           }
         }
       },
-      test("client disconnect mid-stream cancels the server Stream and sends RST, no thread leak") {
+      test("client disconnect mid-stream cancels the server Stream without RST echo, no thread leak") {
         val before = countStreamThreads()
         withServer(sseRoutes(endlessEvents(50L))) { port =>
           ZIO.attemptBlocking {
@@ -213,7 +211,7 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
               client.sendFrame(client.makeHeaders("GET", "/", streamId = 1, endStream = true, acceptSse = true))
               client.awaitHeaders(1)
               // Incremental read of exactly 2 events, then disconnect.
-              var seen      = 0
+              var seen                 = 0
               while (seen < 2)
                 client.readFrame() match {
                   case Data(1, data, _, _) if data.nonEmpty                                            =>
@@ -224,9 +222,11 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
                   case other => throw new AssertionError("Unexpected frame: " + other)
                 }
               client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
-              val serverRst = client.awaitRst(1, 10000L)
-              println(s"[SseDelayIntegrationSpec] mid-disconnect-proof serverRst=$serverRst seenEvents=$seen")
-              assertTrue(seen == 2, serverRst.contains(H2Error.Code.CANCEL))
+              val (drained, sawRst, _) = client.pumpUntil(10000, 1)(countStreamThreads() <= before)
+              println(
+                s"[SseDelayIntegrationSpec] mid-disconnect-proof serverRst=$sawRst seenEvents=$seen drained=$drained",
+              )
+              assertTrue(seen == 2, !sawRst, drained)
             } finally client.close()
           }
         }.flatMap { result =>
@@ -296,7 +296,7 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
           }
         }
       },
-      test("immediate disconnect: 0 events, clean RST, no leak") {
+      test("immediate disconnect: 0 events, no RST echo, no leak") {
         val before = countStreamThreads()
         // First event needs 2000ms; response HEADERS prove the stream opened
         // server-side, so the RST below deterministically races zero DATA.
@@ -307,31 +307,18 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
               client.sendFrame(client.makeHeaders("GET", "/", streamId = 1, endStream = true, acceptSse = true))
               client.awaitHeaders(1)
               client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
-              var dataFrames                      = 0
-              var serverRst: Option[H2Error.Code] = None
-              val deadline                        = java.lang.System.currentTimeMillis() + 10000L
-              client.socket.setSoTimeout(2000)
-              while (serverRst.isEmpty && java.lang.System.currentTimeMillis() < deadline)
-                try
-                  client.readFrame() match {
-                    case RstStream(1, code)                   => serverRst = Some(code)
-                    case Data(1, data, _, _) if data.nonEmpty =>
-                      dataFrames += 1
-                      client.topUp(1, data.length)
-                    case _                                    => ()
-                  }
-                catch { case _: SocketTimeoutException => () }
+              val (drained, sawRst, dataFrames) = client.pumpUntil(10000, 1)(countStreamThreads() <= before)
               println(
-                s"[SseDelayIntegrationSpec] immediate-disconnect-proof serverRst=$serverRst dataFrames=$dataFrames",
+                s"[SseDelayIntegrationSpec] immediate-disconnect-proof serverRst=$sawRst dataFrames=$dataFrames drained=$drained",
               )
               // Writer loop and listener survive: a fresh stream round-trips.
-              val probe                           = new RawH2Client(port)
+              val probe                         = new RawH2Client(port)
               try {
                 probe.sendFrame(probe.makeHeaders("GET", "/", streamId = 3, endStream = true, acceptSse = true))
                 val probeHeaders = probe.awaitHeaders(3)
                 val probeOk      = probeHeaders.exists(h => h.name == ":status" && h.value == "200")
                 probe.sendFrame(RstStream(streamId = 3, errorCode = H2Error.Code.CANCEL))
-                assertTrue(dataFrames == 0, serverRst.contains(H2Error.Code.CANCEL), probeOk)
+                assertTrue(drained, dataFrames == 0, !sawRst, probeOk)
               } finally probe.close()
             } finally client.close()
           }
@@ -411,39 +398,9 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
     drained
   }
 
-  private final class RawH2Client(val port: Int, autoWindowUpdate: Boolean = true) extends AutoCloseable {
-    private val PrefaceBytes =
-      "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
-
-    val socket          = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(20000)
-    private val out     = socket.getOutputStream
-    private val rawIn   = socket.getInputStream
-    private var buf     = Chunk.empty[Byte]
-    private val encoder = new HpackEncoder()
-    private val decoder = new HpackDecoder()
-
+  private final class RawH2Client(port: Int, autoWindowUpdate: Boolean = true)
+      extends H2RawClientFixture.RawWireH2Client(port, 20000) {
     handshake()
-
-    def sendFrame(frame: H2Frame): Unit   = sendRaw(FrameCodec.encode(frame).toArray)
-    def sendRaw(bytes: Array[Byte]): Unit = { out.write(bytes); out.flush() }
-
-    def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest; return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp = new Array[Byte](8192)
-            val n   = rawIn.read(tmp)
-            if (n < 0) throw new java.io.EOFException("Connection closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
-          case Left(err)                      =>
-            throw new AssertionError("Frame decode error: " + err)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
 
     def makeHeaders(
       method: String,
@@ -536,6 +493,44 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
       assertTrue(frames.length >= minFrames) && check(gaps.toList, frames.toList, endSeen)
     }
 
+    /**
+     * Reads frames until `done` holds or `timeoutMs` elapses while tracking a
+     * peer reset and data frames for `streamId`; once done, drains any frames
+     * already on the wire until a quiet socket read. Returns
+     * `(doneObserved, sawRstStream, dataFrameCount)`.
+     */
+    def pumpUntil(timeoutMs: Int, streamId: Int)(done: => Boolean): (Boolean, Boolean, Int) = {
+      val deadline   = java.lang.System.currentTimeMillis() + timeoutMs.toLong
+      var sawRst     = false
+      var dataFrames = 0
+
+      def consume(): Unit =
+        readFrame() match {
+          case RstStream(sid, _) if sid == streamId     => sawRst = true
+          case Data(sid, data, _, _) if sid == streamId =>
+            dataFrames += 1
+            if (data.nonEmpty) topUp(sid, data.length)
+          case _                                        => ()
+        }
+
+      try {
+        socket.setSoTimeout(150)
+        var finished = done
+        while (!finished && java.lang.System.currentTimeMillis() < deadline) {
+          try consume()
+          catch { case _: SocketTimeoutException => () }
+          finished = done
+        }
+        if (finished) {
+          var quiet = false
+          while (!quiet)
+            try consume()
+            catch { case _: SocketTimeoutException => quiet = true }
+        }
+        (finished, sawRst, dataFrames)
+      } finally socket.setSoTimeout(20000)
+    }
+
     def awaitRst(streamId: Int, timeoutMs: Long): Option[H2Error.Code] = {
       val deadline                     = java.lang.System.currentTimeMillis() + timeoutMs
       socket.setSoTimeout(2000)
@@ -552,8 +547,6 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
       result
     }
 
-    override def close(): Unit = socket.close()
-
     /**
      * Replenish the sender's connection- and stream-level windows (RFC 9113
      * 6.9).
@@ -563,16 +556,5 @@ object SseDelayIntegrationSpec extends ZIOSpecDefault {
         sendFrame(WindowUpdate(streamId = 0, increment = bytes))
         sendFrame(WindowUpdate(streamId = streamId, increment = bytes))
       }
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => sendFrame(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected Settings(false,_): " + other)
-      }
-      readFrame() // consume server's ACK for our SETTINGS
-    }
   }
 }

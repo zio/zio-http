@@ -1,6 +1,6 @@
 package zio.http.h2
 
-import java.io.{ByteArrayOutputStream, EOFException, IOException, InputStream}
+import java.io.{ByteArrayOutputStream, IOException, InputStream}
 import java.net.{Socket, SocketTimeoutException}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicReference
@@ -15,7 +15,7 @@ import zio.test.TestAspect.sequential
 import zio.test._
 
 import zio.http.h2.H2Frame._
-import zio.http.h2.hpack.{HeaderField, Hpack, HpackDecoder, HpackEncoder}
+import zio.http.h2.hpack.{HeaderField, Hpack}
 import zio.http.{BindAddress, BoundAddress, Connector, DefectHandler, Handler, Response, Route, Routes, ServerHandle}
 
 object H2ConnectionSpec extends ZIOSpecDefault {
@@ -78,11 +78,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
             val client = new RawH2Client(port)
             try {
               client.sendFrame(GoAway(lastStreamId = 0, errorCode = H2Error.Code.NO_ERROR, debugData = Chunk.empty))
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -182,11 +178,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
                   )
                   .toArray,
               )
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -213,11 +205,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
               )
               // PING instead of CONTINUATION — protocol violation
               client.sendRaw(FrameCodec.encode(Ping(ack = false, Chunk.fill(8)(0x00.toByte))).toArray)
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -237,11 +225,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
                   )
                   .toArray,
               )
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -264,11 +248,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
                   )
                   .toArray,
               )
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -288,11 +268,59 @@ object H2ConnectionSpec extends ZIOSpecDefault {
                   )
                   .toArray,
               )
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
+            } finally {
+              try client.close()
+              catch { case _: Exception => () }
+            }
+          }
+        }
+      },
+      test("WINDOW_UPDATE for a wrong-parity stream below highestStreamId causes protocol error") {
+        withRawServer { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH2Client(port)
+            try {
+              client.roundTrip("GET", "/", Chunk.empty, streamId = 3)
+              client.sendFrame(WindowUpdate(streamId = 2, increment = 1))
+              assertTrue(connectionClosed(client))
+            } finally client.close()
+          }
+        }
+      },
+      test("RST_STREAM for a skipped lower stream id causes protocol error") {
+        withRawServer { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH2Client(port)
+            try {
+              client.roundTrip("GET", "/", Chunk.empty, streamId = 3)
+              client.sendFrame(RstStream(streamId = 1, errorCode = H2Error.Code.CANCEL))
+              assertTrue(connectionClosed(client))
+            } finally client.close()
+          }
+        }
+      },
+      test("WINDOW_UPDATE for a never-opened stream causes protocol error") {
+        withRawServer { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH2Client(port)
+            try {
+              client.sendFrame(WindowUpdate(streamId = 99, increment = 1))
+              assertTrue(connectionClosed(client))
+            } finally {
+              try client.close()
+              catch { case _: Exception => () }
+            }
+          }
+        }
+      },
+      test("DATA for a never-opened stream causes protocol error") {
+        withRawServer { port =>
+          ZIO.attemptBlocking {
+            val client = new RawH2Client(port)
+            try {
+              client.sendFrame(Data(streamId = 99, data = Chunk.single(0x41.toByte), endStream = true))
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -313,11 +341,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
                   )
                   .toArray,
               )
-              client.socket.setSoTimeout(3000)
-              val closed =
-                try client.socket.getInputStream.read() == -1
-                catch { case _: IOException => true }
-              assertTrue(closed)
+              assertTrue(connectionClosed(client))
             } finally {
               try client.close()
               catch { case _: Exception => () }
@@ -366,6 +390,21 @@ object H2ConnectionSpec extends ZIOSpecDefault {
   private val SimpleRoutes: Routes[Any] =
     Routes(Route(RoutePattern.GET, Handler.succeed(Response.ok)))
 
+  /**
+   * Explicit EOF assertion: drains any final bytes (e.g. GOAWAY) until the peer
+   * closes. A read timeout is a failure, not EOF, so a hung server cannot
+   * satisfy the protocol-error tests.
+   */
+  private def connectionClosed(client: RawH2Client, timeoutMs: Int = 5000): Boolean =
+    try {
+      client.socket.setSoTimeout(timeoutMs)
+      while (client.socket.getInputStream.read() != -1) ()
+      true
+    } catch {
+      case _: SocketTimeoutException => false
+      case _: IOException            => true
+    }
+
   private def withRawServer[R](
     use: Int => ZIO[R, Throwable, TestResult],
   ): ZIO[R & Scope, Throwable, TestResult] =
@@ -392,18 +431,7 @@ object H2ConnectionSpec extends ZIOSpecDefault {
         use(port)
       }
 
-  private final class RawH2Client(val port: Int) extends AutoCloseable {
-    private val PrefaceBytes =
-      "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
-
-    val socket        = new Socket("127.0.0.1", port)
-    socket.setSoTimeout(5000)
-    private val out   = socket.getOutputStream
-    private val rawIn = socket.getInputStream
-    private var buf   = Chunk.empty[Byte]
-
-    private val encoder = new HpackEncoder()
-    private val decoder = new HpackDecoder()
+  private final class RawH2Client(port: Int) extends H2RawClientFixture.RawWireH2Client(port, 5000) {
 
     /**
      * Buffer for frames received for streams not yet awaited. Maps streamId ->
@@ -413,27 +441,6 @@ object H2ConnectionSpec extends ZIOSpecDefault {
       mutable.Map.empty
 
     handshake()
-
-    def sendFrame(frame: H2Frame): Unit   = sendRaw(FrameCodec.encode(frame).toArray)
-    def sendRaw(bytes: Array[Byte]): Unit = { out.write(bytes); out.flush() }
-
-    def readFrame(): H2Frame = {
-      while (true) {
-        FrameCodec.decode(buf) match {
-          case Right((frame, rest))           =>
-            buf = rest
-            return frame
-          case Left(H2Error.InsufficientData) =>
-            val tmp = new Array[Byte](8192)
-            val n   = rawIn.read(tmp)
-            if (n < 0) throw new EOFException("Connection closed")
-            buf = buf ++ Chunk.fromArray(java.util.Arrays.copyOf(tmp, n))
-          case Left(err)                      =>
-            throw new AssertionError("Frame decode error: " + err)
-        }
-      }
-      throw new AssertionError("unreachable")
-    }
 
     /**
      * Skip SETTINGS and WindowUpdate frames; return the first substantive
@@ -518,18 +525,6 @@ object H2ConnectionSpec extends ZIOSpecDefault {
       RawResponse(status, hdrs.toList, body)
     }
 
-    override def close(): Unit = socket.close()
-
-    private def handshake(): Unit = {
-      out.write(PrefaceBytes)
-      out.write(FrameCodec.encode(Settings(ack = false, Nil)).toArray)
-      out.flush()
-      readFrame() match {
-        case Settings(false, _) => sendFrame(Settings(ack = true, Nil))
-        case other              => throw new AssertionError("Expected Settings(false,_): " + other)
-      }
-      readFrame() // consume server's ACK for our SETTINGS
-    }
   }
 
   private final case class RawResponse(status: Int, headers: List[HeaderField], body: Chunk[Byte])

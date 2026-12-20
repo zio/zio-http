@@ -300,13 +300,13 @@ final case class H1Head(
 /**
  * How the decoder should treat the body of the head it just emitted.
  *
- *   - [[BodyPolicy.Buffer]]: retain the body (today's behaviour).
+ *   - [[BodyPolicy.Buffer]]: retain the body before request emission.
  *   - [[BodyPolicy.Discard]]: consume exactly the framed body bytes so the
  *     connection stays in sync, but do not retain them; the emitted request
  *     carries an empty body.
- *   - [[BodyPolicy.Stream]]: reserved for a future pull-based body seam; the
- *     synchronous handler contract cannot consume a live body, so the decoder
- *     treats it as `Buffer` (and no engine selects it yet).
+ *   - [[BodyPolicy.Stream]]: do not emit a request; expose a pull-based body
+ *     seam (`pullBody`/`feedStreamingBody`) that the transport's cursor drives
+ *     incrementally.
  */
 sealed trait BodyPolicy
 

@@ -47,11 +47,16 @@ object Handler {
   private[http] def fromRequestCtx[Ctx](f: (Request, Context[Ctx]) => Response | Halt): Handler[Ctx, Any] =
     FromRequestCtx(f)
 
-  private[http] def extracted[Ctx, Vars](
+  /**
+   * Public constructor for a handler that receives the request, context, path
+   * variables, and scope. Intended for middleware authors wrapping an existing
+   * route handler (use with [[Routes#mapHandlers]] or [[Route#withHandler]] so
+   * route metadata is preserved).
+   */
+  def extracted[Ctx, Vars](
     f: (Request, Context[Ctx], Vars, Scope) => Response | Halt,
   ): Handler[Ctx, Vars] =
     Extracted(f)
-
   private[http] final case class Succeed(response: Response) extends Handler[Any, Any] {
     override def handle(
       request: Request,

@@ -15,7 +15,7 @@ import zio.blocks.mux.{Mux, MuxError, MuxStream}
 
 import zio.http.Http2Config
 import zio.http.h2.hpack.{HeaderField, HpackCodec}
-import zio.http.stream.{H2State, Out, Transition}
+import zio.http.stream.{H2State, Out, Phase, Transition}
 
 final class H2Connection(
   input: InputStream,
@@ -55,6 +55,15 @@ final class H2Connection(
   )
   private val closed                                     = new AtomicBoolean(false)
   private val activeStreams                              = new H2IntTable[MuxStream[Int, H2Frame, H2Frame]]()
+  // Stream ids reset by either side, remembered for RFC 9113 section 5.1
+  // frame tolerance: trailing HEADERS/DATA on such a stream are dropped
+  // instead of being mistaken for a new or malformed stream. Bounded by
+  // pruning old ids as the monotonic stream id advances.
+  private val resetStreams                               = new ConcurrentHashMap[Int, java.lang.Boolean]()
+  // Client-initiated stream ids actually opened or consumed (rejects/refusals
+  // included), so frames on never-opened, skipped, or wrong-parity ids below
+  // highestStreamId remain connection protocol errors.
+  private val openedStreams                              = new ConcurrentHashMap[Int, java.lang.Boolean]()
   // Per-stream derived lifecycle (RFC 9113 5.1 phases), one entry per entry in
   // `activeStreams`: registered when the stream opens and removed wherever the
   // stream is forgotten. The machine never decides wire output here - the
@@ -96,6 +105,7 @@ final class H2Connection(
       lastStreamId = () => highestStreamId,
       drainTimeoutMs = drainTimeoutMs,
       onGracefulShutdown = () => initiateGracefulShutdown(),
+      timerResetHandler = (streamId, errorCode) => sendReset(streamId, errorCode),
     )
 
   def getWriteLock: Object = writeLock
@@ -155,6 +165,16 @@ final class H2Connection(
     decodedRequestHeaders.remove(streamId)
 
   /**
+   * True once the peer's END_STREAM has been observed for `streamId` (even if
+   * the handler has not pulled the queued frames yet). Used to stop the body
+   * completion deadline once the peer side is complete.
+   */
+  private[h2] def peerEnded(streamId: Int): Boolean = {
+    val lifecycle = streamLifecycles.get(streamId)
+    lifecycle != null && lifecycle.remoteEnded
+  }
+
+  /**
    * Writes a response HEADERS frame directly to the wire, bypassing the
    * per-stream outbound queue and the writer thread.
    *
@@ -175,6 +195,7 @@ final class H2Connection(
    */
   def writeHeadersDirect(stream: MuxStream[Int, H2Frame, H2Frame], buildFrame: => H2Frame.Headers): Unit =
     writeLock.synchronized {
+      if (stream.isClosed) throw new H2Connection.StreamClosed
       val frame = buildFrame
       output.write(FrameCodec.encode(frame).toArray)
       output.flush()
@@ -190,6 +211,9 @@ final class H2Connection(
    */
   def writeDataFrame(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame.Data): Unit =
     writeLock.synchronized {
+      // Unlike DATA-before-HEADERS, a reset that wins the lock after the
+      // sender passed its pre-send check must not be followed by DATA.
+      if (stream.isClosed) throw new H2Connection.StreamClosed
       output.write(FrameCodec.encode(frame).toArray)
       output.flush()
       markLocalFrameWrite(stream, frame)
@@ -208,9 +232,10 @@ final class H2Connection(
    * so crediting it afterwards would be a WINDOW_UPDATE for a closed stream on
    * the peer's side.
    *
-   * The increment is applied to the internal window by
-   * `FlowController.onCreditEmitted` only when this returns true, so the
-   * enforced window never grows ahead of what the peer was told.
+   * The window itself is restored by `FlowController.takeStreamCredit` /
+   * `takeConnectionCredit` before the write; this method reports whether the
+   * frame reached the wire so the caller can update the credited-byte totals
+   * via `FlowController.onCreditEmitted`.
    */
   def writeWindowUpdate(streamId: Int, increment: Int): Boolean = {
     val (streamWritten, _) = writeWindowUpdates(streamId, increment, connectionIncrement = 0)
@@ -372,21 +397,31 @@ final class H2Connection(
     // The stream's lifecycle decides which one this is: once its machine has seen the head the
     // stream is no longer idle, so every later HEADERS is trailers (RFC 9113 8.1). A block that
     // arrives before the stream is registered (the one that is about to open it) is initial by
-    // the same rule the mux applied before the machine existed.
+    // the same rule the mux applied before the machine existed. HEADERS for a stream this
+    // endpoint already reset (a trailing block racing the reset) must not be stored as a new
+    // request: decode it for HPACK order and let deliverOpenedFrame drop it per 5.1 tolerance.
     val lifecycle               = streamLifecycles.get(headers.streamId)
+    val closedStreamHeaders     = isHeadersForClosedStream(headers.streamId)
     val isInitialRequestHeaders =
-      if (lifecycle == null) isNewClientStream(headers.streamId) else lifecycle.isIdle
+      !closedStreamHeaders && (if (lifecycle == null) isNewClientStream(headers.streamId) else lifecycle.isIdle)
     hpackCodec.decode(headers.headerBlock) match {
       case Right(fields) =>
-        if (isInitialRequestHeaders) {
+        val validateAsTrailers =
+          !isInitialRequestHeaders && !closedStreamHeaders && lifecycle != null &&
+            (lifecycle.phase == Phase.Open || lifecycle.phase == Phase.HalfClosedLocal)
+        if (!closedStreamHeaders && (isInitialRequestHeaders || validateAsTrailers)) {
           // RFC 7540 6.5.2: a header list larger than maxHeaderListSize is a
-          // stream error of type ENHANCE_YOUR_CALM. Reject before the headers
-          // reach any handler: never truncate, never leak.
+          // stream error of type ENHANCE_YOUR_CALM. Applies to request
+          // trailers too, not just the initial block.
           if (H2Connection.headerListSize(fields) > maxHeaderListSize.toLong) {
             rejectHeaders(headers.streamId, H2Error.Code.ENHANCE_YOUR_CALM)
             return
           }
-          decodedRequestHeaders.put(headers.streamId, fields)
+          if (isInitialRequestHeaders) decodedRequestHeaders.put(headers.streamId, fields)
+          else if (fields.exists(field => H2Connection.forbiddenTrailerField(field.name))) {
+            rejectHeaders(headers.streamId, H2Error.Code.PROTOCOL_ERROR)
+            return
+          }
         }
       case Left(error)   => throw protocolError("Failed to decode HPACK request header block: " + error)
     }
@@ -407,14 +442,20 @@ final class H2Connection(
       // RST_STREAM on a stream id that was genuinely never opened remain real protocol
       // violations (see "RST_STREAM for unknown stream causes protocol error"), so only stream
       // ids that were opened at some point (tracked via highestStreamId) take the tolerant path.
-      case _: Priority                                        => ()
-      case wu: WindowUpdate if isKnownStream(wu.streamId)     => applyIncomingWindowUpdate(wu)
-      case rst: RstStream if isKnownStream(rst.streamId)      =>
+      case _: Priority                                                    => ()
+      case wu: WindowUpdate if isKnownStream(wu.streamId)                 => applyIncomingWindowUpdate(wu)
+      case rst: RstStream if isKnownStream(rst.streamId)                  =>
         // Peer abort: the machine closes that stream quietly (no echo RST is
-        // owed), then the mux entry and the bookkeeping go with it.
+        // owed), then the mux entry and the bookkeeping go with it. Close the
+        // mux stream before removing the decoded headers so a handler that
+        // races the abort and sees the missing headers already observes a
+        // closed stream and never emits a reset echo.
+        markResetStream(rst.streamId)
+        flowController.cancelStream(rst.streamId)
         val lifecycle = streamLifecycles.remove(rst.streamId)
         if (lifecycle != null) lifecycle.onAbort()
         mux.get(rst.streamId).foreach(_.close())
+        decodedRequestHeaders.remove(rst.streamId)
         forgetActiveStream(rst.streamId)
       // DATA for a stream that can no longer accept it: the peer reset it, we
       // reset it, or the exchange completed and the fast handler removed the
@@ -425,9 +466,19 @@ final class H2Connection(
       // Routing these bytes into `existingStream`/`offerInbound` instead would
       // surface "Unknown stream id" or a closed-stream mux error and tear the
       // whole connection down over an upload's in-flight tail.
-      case data: Data if isDataForClosedStream(data.streamId) =>
+      case data: Data if isDataForClosedStream(data.streamId)             =>
         discardClosedStreamData(data)
-      case data: Data                                         =>
+      case headers: Headers if isHeadersForClosedStream(headers.streamId) =>
+        ()
+      // HEADERS (request trailers) for a stream that can no longer accept
+      // frames: a response-first reset can race a trailing HEADERS block
+      // already in flight, and the stream is gone from the mux by the time the
+      // reader sees it. The block was already HPACK-decoded in wire order
+      // (deliverRequestHeaders); drop it instead of re-opening the stream id
+      // (which would fail the monotonic check and tear down the connection).
+      // Only ids this endpoint actually reset are tolerated; reusing a
+      // normally-completed id stays a protocol error.
+      case data: Data                                                     =>
         // Charge the payload to the receive windows before it can be buffered:
         // the advertised windows are now enforced, so an overrunning peer is
         // reset (stream window) or torn down (connection window) instead of
@@ -448,19 +499,43 @@ final class H2Connection(
    * stream work happens.
    */
   private def deliverOpenedFrame(frame: H2Frame, onStream: MuxStream[Int, H2Frame, H2Frame] => Unit): Unit = {
-    val stream = frame match {
-      case headers: Headers if isNewClientStream(headers.streamId) =>
-        // Over-limit opens never queue: the mux bound (maxConcurrentStreams)
-        // is enforced at open by refusing with REFUSED_STREAM (RFC 9113 6.8
-        // — retryable elsewhere), reusing the GOAWAY refusal path. The id
-        // is consumed, so a later reuse trips the monotonicity check
-        // instead of opening fresh. A refusal carries no stream to deliver
-        // to, so `deliverOpenedFrame` returns early when the open yields null.
-        val opened = openStream(headers.streamId, onStream)
-        if (opened eq null) return
-        opened
-      case _                                                       => existingStream(frame.streamId)
-    }
+    val stream =
+      frame match {
+        case headers: Headers if isNewClientStream(headers.streamId) =>
+          // Over-limit opens never queue: the mux bound (maxConcurrentStreams)
+          // is enforced at open by refusing with REFUSED_STREAM (RFC 9113 6.8
+          // — retryable elsewhere), reusing the GOAWAY refusal path. The id
+          // is consumed, so a later reuse trips the monotonicity check
+          // instead of opening fresh. A refusal carries no stream to deliver
+          // to, so `deliverOpenedFrame` returns early when the open yields null.
+          val opened = openStream(headers.streamId, onStream)
+          if (opened eq null) return
+          opened
+        case _                                                       =>
+          val existing = mux.get(frame.streamId)
+          if (existing.isEmpty) {
+            // Frames for a genuinely idle/never-opened stream id are protocol
+            // errors; only a known stream that raced a reset/cancel is dropped.
+            if (!isKnownStream(frame.streamId))
+              throw protocolError("Unknown stream id: " + frame.streamId)
+            // A concurrent reset/cancel removed the stream between the
+            // closed-stream pre-check and this lookup. DATA was already
+            // charged by chargeInboundData: credit it back and keep siblings
+            // alive. HEADERS was already HPACK-decoded in wire order: drop it
+            // for a locally-reset stream; reusing a normally-completed id is
+            // still a protocol error.
+            frame match {
+              case data: Data       => accountUndelivered(data)
+              case headers: Headers =>
+                if (!resetStreams.containsKey(headers.streamId))
+                  throw protocolError("Unknown stream id: " + headers.streamId)
+              case other            =>
+                throw protocolError("Unknown stream id: " + other.streamId)
+            }
+            return
+          }
+          existing.get
+      }
 
     // The machine is the stream's single inbound feeder, and it is fed before
     // the frame reaches the mux queue: the connection's reader thread is the
@@ -500,7 +575,12 @@ final class H2Connection(
           case headers: Headers => headers.endStream
           case _                => false
         }
-    offerInbound(stream, frame)
+    val queued      = offerInbound(stream, frame)
+    // DATA that reached the stream queue is accounted for delivery. Connection
+    // credit is classified here (queue/mark time) for streaming, buffered, and
+    // undecided streams so one slow consumer cannot stall siblings; per-stream
+    // credit stays consumer-paced at pull/dequeue.
+    if (queued) accountStreamingDelivery(frame)
     if (endedByPeer) {
       // Offer first, then close the remote half: `offerInbound` rejects a frame
       // once the mux stream is half-closed(remote), so the END_STREAM frame
@@ -561,9 +641,7 @@ final class H2Connection(
       // increment when it is due): otherwise every stream RST leaks connection
       // window and a later, unrelated frame would trip a false
       // connection-level FLOW_CONTROL_ERROR.
-      flowController.onRejectedData(padded)
-      val increment = flowController.takeConnectionCredit()
-      if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
+      emitConnectionCredit()
       false
     } else true
   }
@@ -591,12 +669,25 @@ final class H2Connection(
   }
 
   /**
-   * True if `streamId` was opened at some point in this connection's lifetime
-   * (it may since have fully closed). RFC 9113 5.1 tolerates trailing
-   * WINDOW_UPDATE/RST_STREAM for such streams; it does not tolerate them for
-   * streams that were never opened at all ("idle").
+   * True when `streamId` is a client-initiated odd stream id that was opened or
+   * consumed at some point in this connection's lifetime. RFC 9113 5.1
+   * tolerates trailing WINDOW_UPDATE/RST_STREAM for such streams; wrong-parity,
+   * skipped, or never-opened ids remain "idle" protocol errors.
    */
-  private def isKnownStream(streamId: Int): Boolean = streamId <= highestStreamId
+  private def isKnownStream(streamId: Int): Boolean =
+    streamId > 0 && (streamId & 1) == 1 && openedStreams.containsKey(streamId)
+
+  private def rememberOpenedStream(streamId: Int): Unit = {
+    openedStreams.put(streamId, java.lang.Boolean.TRUE)
+    pruneStreamTracking(openedStreams)
+  }
+
+  private def pruneStreamTracking(map: ConcurrentHashMap[Int, java.lang.Boolean]): Unit =
+    if (map.size > H2Connection.ResetTrackingCap) {
+      val cutoff   = highestStreamId - H2Connection.ResetTrackingCap
+      val iterator = map.keySet().iterator()
+      while (iterator.hasNext) if (iterator.next().intValue <= cutoff) iterator.remove()
+    }
 
   /**
    * True when a DATA frame's stream can no longer accept data: the stream id
@@ -609,6 +700,13 @@ final class H2Connection(
     isKnownStream(streamId) && !mux.get(streamId).exists(stream => !stream.isClosed)
 
   /**
+   * HEADERS for a stream this endpoint reset and that is now closed/removed.
+   */
+  private def isHeadersForClosedStream(streamId: Int): Boolean =
+    resetStreams.containsKey(streamId) && isKnownStream(streamId) &&
+      !mux.get(streamId).exists(stream => !stream.isClosed)
+
+  /**
    * Drops DATA that arrived after its stream was reset or removed. The bytes
    * are retained nowhere: an aborted upload's tail must not be able to grow
    * receive-side memory. Only the connection receive window applies (the stream
@@ -616,13 +714,18 @@ final class H2Connection(
    * straight back to the connection pool.
    */
   private def discardClosedStreamData(frame: Data): Unit = {
-    val outcome   = flowController.onOrphanDataReceived(FlowController.paddedLength(frame))
+    val outcome = flowController.onOrphanDataReceived(FlowController.paddedLength(frame))
     if (outcome.connectionExceeded)
       throw connectionFlowControlError(
         "Orphan DATA on closed stream " + frame.streamId + " overran the connection receive window",
       )
+    emitConnectionCredit()
+  }
+
+  private def emitConnectionCredit(): Unit = {
     val increment = flowController.takeConnectionCredit()
-    if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
+    if (increment > 0 && writeWindowUpdate(0, increment))
+      flowController.onCreditEmitted(0, increment)
   }
 
   private def applyIncomingWindowUpdate(frame: WindowUpdate): Unit =
@@ -644,17 +747,33 @@ final class H2Connection(
    * `writeLock` by construction — see the `control` wiring above — so frame
    * bytes and mux cancellation keep the exact same lock, order, and error code
    * as a direct write). `sendRstStream` tolerates absent mux entries
-   * (pre-stream refusals/rejections), so the only local work left is forgetting
-   * the stream maps.
+   * (pre-stream refusals/rejections). Before the wire write this publishes the
+   * reset marker and cleans active-stream, lifecycle, decoded-header and
+   * flow-control tracking; a write failure still cancels the mux entry.
    */
-  private def sendReset(streamId: Int, errorCode: H2Error.Code): Unit = {
-    try control.sendRstStream(streamId, errorCode)
-    catch {
-      case _: NoSuchElementException => ()
-    }
+  private[h2] def sendReset(streamId: Int, errorCode: H2Error.Code): Unit = {
+    // Publish locally-reset tracking before cancelling/writing the RST so a
+    // concurrent reader that sees the mux entry vanish treats racing DATA or
+    // trailing HEADERS as closed-stream frames instead of a protocol error.
+    markResetStream(streamId)
     forgetActiveStream(streamId)
     streamLifecycles.remove(streamId)
     decodedRequestHeaders.remove(streamId)
+    flowController.cancelStream(streamId)
+    try control.sendRstStream(streamId, errorCode)
+    catch {
+      case _: NoSuchElementException => ()
+      case NonFatal(_)               =>
+        // The wire write failed; still cancel the mux entry locally.
+        try mux.cancel(streamId, MuxError.Cancelled(streamId, errorCode.toString))
+        catch { case NonFatal(_) => () }
+    }
+  }
+
+  private def markResetStream(streamId: Int): Unit = {
+    rememberOpenedStream(streamId)
+    resetStreams.put(streamId, java.lang.Boolean.TRUE)
+    pruneStreamTracking(resetStreams)
   }
 
   /**
@@ -665,32 +784,20 @@ final class H2Connection(
   private def rejectHeaders(streamId: Int, errorCode: H2Error.Code): Unit = {
     sendReset(streamId, errorCode)
     if (streamId > highestStreamId) highestStreamId = streamId
+    rememberOpenedStream(streamId)
   }
 
   /**
-   * Discards an incomplete header block and resets its stream with CANCEL: the
-   * single cleanup for the flood-cap and header-timeout paths. The RST goes
-   * through the single shared send site (`H2ConnectionControl.sendRstStream`,
-   * which shares this connection's `writeLock`), so the connection stays usable
-   * for sibling streams. The id is consumed (like `rejectHeaders`) so a later
-   * reuse trips the monotonic stream-id check, and trailing in-flight
-   * CONTINUATIONs for it are ignored via `resetPendingStreamId` (RFC 9113
-   * section 5.1 tolerance).
+   * Claims an incomplete header block's discard and resets its stream with
+   * CANCEL: the single cleanup for the flood-cap and header-timeout paths. The
+   * RST goes through [[sendReset]], so the locally-reset marker and map cleanup
+   * are published exactly like every other local reset; the id is consumed so a
+   * later reuse trips the monotonic stream-id check, and trailing in-flight
+   * CONTINUATIONs/HEADERS are tolerated per RFC 9113 section 5.1.
    */
   private def discardPendingBlock(streamId: Int): Unit = {
     cancelPendingDeadline()
-    // The RST goes through the single shared send site
-    // (`H2ConnectionControl.sendRstStream`, which shares this connection's
-    // `writeLock`), so the connection stays usable for sibling streams. Best
-    // effort: if the peer already went away the send failure is swallowed.
-    // Sent only by the first claimer (see takePendingDiscard): exactly one
-    // RST goes out per discarded block.
-    if (takePendingDiscard(streamId, freshOk = true)) {
-      try control.sendRstStream(streamId, H2Error.Code.CANCEL)
-      catch {
-        case NonFatal(_) => ()
-      }
-    }
+    if (takePendingDiscard(streamId, freshOk = true)) sendReset(streamId, H2Error.Code.CANCEL)
   }
 
   /**
@@ -742,6 +849,7 @@ final class H2Connection(
     forgetActiveStream(streamId)
     streamLifecycles.remove(streamId)
     if (streamId > highestStreamId) highestStreamId = streamId
+    rememberOpenedStream(streamId)
     true
   }
 
@@ -768,6 +876,7 @@ final class H2Connection(
   private def refuseStream(streamId: Int): Unit = {
     sendReset(streamId, H2Error.Code.REFUSED_STREAM)
     if (streamId > highestStreamId) highestStreamId = streamId
+    rememberOpenedStream(streamId)
   }
 
   /**
@@ -815,19 +924,18 @@ final class H2Connection(
     if ((streamId & 1) == 0 || streamId <= highestStreamId)
       throw protocolError("Invalid client-initiated stream id: " + streamId)
 
-    // Widened to MuxOpenResult (see alias): the `Left(_)` arm and the
-    // bare-error arm both preserve the exact same refusal semantics.
-    val openedResult: MuxOpenResult = mux.open(streamId)
-    openedResult match {
-      case Left(_: MuxError.CapacityExceeded) | _: MuxError.CapacityExceeded =>
+    mux.open(streamId) match {
+      case _: MuxError.CapacityExceeded             =>
         // Bound proved: the mux never queues past maxConcurrentStreams — the
         // open is refused on the wire (retryable) instead of buffering
         // unboundedly or tearing the connection down.
         refuseStream(streamId)
         null
-      case opened                                                            =>
-        val stream = toStream(opened)
+      case error: MuxError                          =>
+        throw protocolError("Mux open failed: " + error)
+      case stream: MuxStream[Int, H2Frame, H2Frame] =>
         highestStreamId = streamId
+        rememberOpenedStream(streamId)
         flowController.registerStream(streamId)
         registerActiveStream(streamId, stream)
         streamLifecycles.put(streamId, H2StreamLifecycle.open(streamId))
@@ -864,18 +972,14 @@ final class H2Connection(
     }
   }
 
-  private def existingStream(streamId: Int): MuxStream[Int, H2Frame, H2Frame] =
-    mux.get(streamId).getOrElse(throw protocolError("Unknown stream id: " + streamId))
-
   /**
    * Bookkeeping for the local half of a stream: the terminal frame (HEADERS or
    * DATA carrying END_STREAM) is now on the wire, so the machine's local half
-   * closes exactly where the mux half-close happens. A locally written RST
-   * closes the stream quietly the same way a peer RST does.
+   * closes exactly where the mux half-close happens. Locally written RST_STREAM
+   * frames go through [[sendReset]]/[[H2ConnectionControl.sendRstStream]].
    *
-   * The half-close/close calls and the `activeStreams` removal stay here: the
-   * abort and single-RST guarantees are mux facts, and the machine only derives
-   * the phase from them.
+   * The half-close calls and the `activeStreams` removal stay here: the mux
+   * facts are authoritative and the machine only derives the phase from them.
    */
   private def markLocalFrameWrite(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Unit = {
     val lifecycle = streamLifecycles.get(stream.id)
@@ -886,9 +990,6 @@ final class H2Connection(
       case headers: Headers if headers.endStream =>
         if (lifecycle != null) lifecycle.onLocalEnd()
         stream.halfClose()
-      case _: RstStream                          =>
-        if (lifecycle != null) lifecycle.onAbort()
-        stream.close()
       case _                                     => ()
     }
     if (stream.isClosed) {
@@ -965,11 +1066,23 @@ final class H2Connection(
    * frame is accounted as dequeued either way, so the connection receive window
    * is never shrunk by a frame that was dropped instead of delivered.
    */
-  private def offerInbound(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Unit = {
+  private def offerInbound(stream: MuxStream[Int, H2Frame, H2Frame], frame: H2Frame): Boolean = {
     var error = offerError(stream.offerInbound(frame))
-    if (error eq null) return
-    if (!error.isInstanceOf[MuxError.QueueFull])
-      throw protocolError("Failed to deliver frame to stream " + stream.id + ": " + error)
+    if (error eq null) return true
+    if (!error.isInstanceOf[MuxError.QueueFull]) {
+      // The stream can close between the caller's pre-check and this offer: a
+      // handler may have answered and reset the stream (response-first), the
+      // exchange may have completed, or the stream may have been cancelled
+      // while this frame was in flight. That is a closed-stream outcome, not a
+      // connection error - drop the frame, credit it back, keep siblings alive.
+      error match {
+        case _: MuxError.StreamClosed | _: MuxError.Cancelled =>
+          accountUndelivered(frame)
+          return false
+        case _                                                =>
+          throw protocolError("Failed to deliver frame to stream " + stream.id + ": " + error)
+      }
+    }
 
     val deadline = System.nanoTime() + H2Connection.InboundQueueOfferTimeoutNanos
     var attempt  = 0
@@ -979,50 +1092,72 @@ final class H2Connection(
       val queueFull = error.isInstanceOf[MuxError.QueueFull]
       if (!queueFull || stream.isClosed) {
         accountUndelivered(frame)
-        return
+        return false
       }
       if (System.nanoTime() >= deadline) {
         // The handler is not draining: shed this stream, never the connection.
         accountUndelivered(frame)
         sendReset(stream.id, H2Error.Code.ENHANCE_YOUR_CALM)
-        return
+        return false
       }
       attempt += 1
       if (attempt <= H2Connection.InboundQueueSpinAttempts) Thread.onSpinWait()
       else LockSupport.parkNanos(H2Connection.InboundQueueParkNanos)
       error = offerError(stream.offerInbound(frame))
     }
+    true
   }
 
   /**
-   * Accounts a charged frame that will never be delivered: the bytes left the
-   * wire and the receive window, so they must be credited back rather than
-   * leaking window. A stream still registered pools them at stream level (its
-   * teardown moves them to the connection pool); an already-removed stream
-   * pools them at the connection level immediately.
+   * Credits the connection receive window for DATA that reached a stream's
+   * queue on a streaming/buffered stream, and remembers the bytes of a frame
+   * queued before the delivery mode was decided so the body cursor can claim
+   * them when it pulls (or the stream teardown credits them).
+   *
+   * Only the connection level is affected here: the per-stream window stays
+   * consumer-paced on purpose (see `FlowController.markStreaming`). Buffered
+   * streams are classified at queue/mark time too, and their per-stream credit
+   * is granted when `H2RequestBody.readAll` dequeues frames. Recorded bytes
+   * before a mode is decided are claimed by `markStreaming`/`markBuffered`, a
+   * cursor pull, or teardown so no connection credit is lost.
    */
-  private def accountUndelivered(frame: H2Frame): Unit =
+  private def accountStreamingDelivery(frame: H2Frame): Unit =
     frame match {
       case data: Data =>
-        flowController.onDataDequeued(data.streamId, FlowController.paddedLength(data))
-        val increment = flowController.takeConnectionCredit()
-        if (increment > 0 && writeWindowUpdate(0, increment)) flowController.onCreditEmitted(0, increment)
+        val padded = FlowController.paddedLength(data)
+        if (flowController.onStreamingDelivery(data.streamId, padded)) emitConnectionCredit()
       case _          => ()
     }
 
   /**
-   * Non-allocating `MuxError` probe for the union `Unit | MuxError` that
+   * Accounts a charged frame that will never be delivered: the bytes left the
+   * wire and the receive window, so they must be credited back to the
+   * connection pool rather than leaking window. The stream-level window is not
+   * touched (the stream is reset, closed, or its queue overflowed), and the
+   * connection increment is emitted immediately when due.
+   */
+  private def accountUndelivered(frame: H2Frame): Unit =
+    frame match {
+      case data: Data =>
+        // DATA was charged at arrival and will never reach a handler: credit
+        // the connection pool immediately without touching any stream window.
+        flowController.onRejectedData(FlowController.paddedLength(data))
+        emitConnectionCredit()
+      case _          => ()
+    }
+
+  /**
+   * Non-allocating `MuxError` probe for the `Unit | MuxError` that
    * `MuxStream.offerInbound` returns: `null` means the frame was queued.
    */
-  private def offerError(result: Any): MuxError =
+  private def offerError(result: Unit | MuxError): MuxError =
     result match {
-      case error: MuxError       => error
-      case Left(error: MuxError) => error
-      case _                     => null
+      case error: MuxError => error
+      case _               => null
     }
 
   private def isNewClientStream(streamId: Int): Boolean =
-    mux.get(streamId).isEmpty && streamId > 0
+    mux.get(streamId).isEmpty && streamId > highestStreamId
 
   private def shutdown(reason: MuxError): Unit = {
     control.stopIdleTimer()
@@ -1043,11 +1178,20 @@ private object H2Connection {
   private val ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
 
   /**
-   * Mux `open` result type: the Scala 3 Mux returns a `MuxStream | MuxError`
-   * union, and `toStream` normalizes the shape at the call site. Named so the
-   * open site does not widen to a bare `Any` in its declared signature.
+   * Control-flow marker thrown by direct response HEADERS writes when the
+   * stream was reset/closed after the pre-send probe. Mapped to the transport's
+   * response-aborted path so no HEADERS follows an RST_STREAM on the wire.
    */
-  private type MuxOpenResult = Any
+  private[h2] final class StreamClosed extends RuntimeException("HTTP/2 stream closed before response headers") {
+    override def fillInStackTrace(): Throwable = this
+  }
+
+  /**
+   * Upper bound on locally-reset stream ids remembered for RFC 9113 section 5.1
+   * frame tolerance; older ids are pruned once the monotonic stream id moves
+   * on.
+   */
+  val ResetTrackingCap: Int = 8192
 
   /**
    * Bound on how long the reader waits for space in one stream's inbound queue
@@ -1093,6 +1237,25 @@ private object H2Connection {
         field.name.getBytes(StandardCharsets.UTF_8).length +
         field.value.getBytes(StandardCharsets.UTF_8).length + 32L
     }
+
+  /**
+   * Request trailer fields that are forbidden: pseudo-headers and
+   * connection/framing/routing controls. Normal trailer fields are validated
+   * and then dropped before reaching a handler.
+   */
+  def forbiddenTrailerField(name: String): Boolean = {
+    val lower = name.toLowerCase(java.util.Locale.ROOT)
+    lower.startsWith(":") ||
+    lower == "content-length" ||
+    lower == "transfer-encoding" ||
+    lower == "host" ||
+    lower == "connection" ||
+    lower == "keep-alive" ||
+    lower == "proxy-connection" ||
+    lower == "upgrade" ||
+    lower == "te" ||
+    lower == "trailer"
+  }
 
   def settingsFor(
     maxConcurrentStreams: Int,
@@ -1164,15 +1327,6 @@ private object H2Connection {
 
   private def protocolError(message: String): IOException =
     new IOException(message)
-
-  private def toStream(result: Any): MuxStream[Int, H2Frame, H2Frame] =
-    result match {
-      case stream: MuxStream[_, _, _] => stream.asInstanceOf[MuxStream[Int, H2Frame, H2Frame]]
-      case Right(stream)              => stream.asInstanceOf[MuxStream[Int, H2Frame, H2Frame]]
-      case Left(error: MuxError)      => throw protocolError("Mux open failed: " + error)
-      case error: MuxError            => throw protocolError("Mux open failed: " + error)
-      case other                      => throw protocolError("Unexpected mux open result: " + other)
-    }
 
   private def closeQuietly(resource: AutoCloseable): Unit =
     if (resource != null) {

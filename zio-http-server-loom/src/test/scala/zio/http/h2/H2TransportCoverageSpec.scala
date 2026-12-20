@@ -42,7 +42,7 @@ object H2TransportCoverageSpec extends ZIOSpecDefault {
 
   override def spec: Spec[TestEnvironment & Scope, Any] =
     suite("H2TransportCoverageSpec")(
-      // ── readRequestBody: WindowUpdate frame mid-body is ignored ──────────────
+      // ── H2RequestBody: WindowUpdate frame mid-body is ignored ──────────────
       test("WindowUpdate frame mid-body is discarded and full body is received") {
         val routes = Routes(
           Route(
@@ -85,7 +85,7 @@ object H2TransportCoverageSpec extends ZIOSpecDefault {
               // First 5 bytes, no endStream
               client.sendRaw(FrameCodec.encode(Data(streamId = 1, data = half1, endStream = false)).toArray)
 
-              // WindowUpdate on stream 1 mid-body — should be ignored by readRequestBody
+              // WindowUpdate on stream 1 mid-body — should be ignored by H2RequestBody
               client.sendRaw(FrameCodec.encode(WindowUpdate(streamId = 1, increment = 65535)).toArray)
 
               // Last 5 bytes, endStream
@@ -97,7 +97,7 @@ object H2TransportCoverageSpec extends ZIOSpecDefault {
           }
         }
       },
-      // ── readRequestBody: trailing empty Headers frame with endStream=true ──
+      // ── H2RequestBody: trailing empty Headers frame with endStream=true ──
       test("trailing HEADERS frame with endStream closes body") {
         val routes = Routes(
           Route(

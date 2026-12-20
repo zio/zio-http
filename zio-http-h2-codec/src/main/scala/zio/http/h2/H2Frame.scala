@@ -25,7 +25,12 @@ sealed trait H2Frame extends Product with Serializable {
 }
 
 object H2Frame {
-  final case class Data(streamId: Int, data: Chunk[Byte], endStream: Boolean, padLength: Int = 0) extends H2Frame
+
+  /**
+   * `padLength == -1` means the PADDED flag was absent; `0..255` means the
+   * frame carried PADDED and its one-byte Pad Length field (even when zero).
+   */
+  final case class Data(streamId: Int, data: Chunk[Byte], endStream: Boolean, padLength: Int = -1) extends H2Frame
 
   final case class Headers(
     streamId: Int,

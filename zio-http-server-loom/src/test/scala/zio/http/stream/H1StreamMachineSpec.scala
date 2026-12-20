@@ -251,11 +251,31 @@ object H1StreamMachineSpec extends ZIOSpecDefault {
                 head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked")),
                 In.ChunkSize(5),
                 In.Data(4),
+                In.ChunkEnd,
               ),
             )
           assertTrue(
             state.phase == Phase.Failed,
             isFailedWith(state, classOf[H1Error.InvalidMessage]),
+          )
+        },
+        test("a chunk may be delivered in multiple data slices") {
+          val (state, out) =
+            run(
+              List(
+                head("POST", headers("Host" -> "x", "Transfer-Encoding" -> "chunked")),
+                In.ChunkSize(5),
+                In.Data(2),
+                In.Data(3),
+                In.ChunkEnd,
+                In.ChunkSize(0),
+                In.EndWithTrailers(Nil, 0),
+              ),
+            )
+          assertTrue(
+            state.phase == Phase.HalfClosedRemote,
+            out.contains(Out.Deliver(2)),
+            out.contains(Out.Deliver(3)),
           )
         },
         test("a chunk terminator without a chunk is malformed") {

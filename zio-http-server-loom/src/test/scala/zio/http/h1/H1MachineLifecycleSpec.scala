@@ -33,7 +33,7 @@ object H1MachineLifecycleSpec extends ZIOSpecDefault {
       RoutePattern(zio.http.Method.POST, "/echo"),
       handler { (req: Request) =>
         counter.incrementAndGet()
-        responseAsResult(Response(status = Status.Ok, body = req.body))
+        responseAsResult(Response(status = Status.Ok, body = Body.fromChunk(req.body.toChunk)))
       },
     ),
   )
@@ -194,13 +194,17 @@ object H1MachineLifecycleSpec extends ZIOSpecDefault {
             }
           }
         },
-        test("an over-cap chunked body answers 413 once, closes and never dispatches") {
+        test("an over-cap chunked body answers 413 once, closes, and never serves an over-limit body") {
           withH1Server(routes, smallBodyConnector) { port =>
             ZIO.attemptBlocking {
               val client = new RawH1Client(port)
               try {
                 counter.set(0)
                 // 5 bytes then 5 more: the second chunk crosses the 8-byte cap.
+                // Streaming dispatch starts at the head; the handler's body
+                // read fails at the crossing chunk before those over-limit
+                // bytes are handed out, and the transport answers 413 once and
+                // closes.
                 client.sendRaw(
                   "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n" +
                     "5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n",
@@ -211,7 +215,7 @@ object H1MachineLifecycleSpec extends ZIOSpecDefault {
                   response.status == 413,
                   response.header("connection").contains("close"),
                   eof == -1,
-                  counter.get() == 0,
+                  counter.get() == 1,
                 )
               } finally client.close()
             }

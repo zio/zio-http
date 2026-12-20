@@ -34,8 +34,8 @@ import zio.http.{
  * Request-body bound for the H2 server transport.
  *
  * An unbounded H2 request body lets a malicious client stream gigabytes into
- * `H2Transport.readRequestBody` before any check runs. These tests pin the
- * required behavior against a real loopback `LoomServer`:
+ * `H2RequestBody` before any check runs. These tests pin the required behavior
+ * against a real loopback `LoomServer`:
  *
  *   - a body at exactly the cap is accepted and echoed,
  *   - a body one byte over the cap is reset mid-stream with
