@@ -31,6 +31,16 @@ object FrameCodecSpec extends ZIOSpecDefault {
 
           assertRoundTrip(frame)
         },
+        test("DATA roundtrip preserves padded flag with zero pad length") {
+          val frame   = Data(streamId = 1, data = Chunk.empty, endStream = false, padLength = 0)
+          val encoded = FrameCodec.encode(frame)
+
+          assertTrue(
+            (encoded(4) & 0x08) != 0, // PADDED flag set
+            encoded(9) == 0.toByte,   // mandatory Pad Length byte
+            FrameCodec.decode(encoded) == Right((frame, Chunk.empty)),
+          )
+        },
         test("HEADERS roundtrip preserves priority and padding") {
           val frame = Headers(
             streamId = 3,
