@@ -1,6 +1,6 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
-//> using dep "dev.zio::zio-http-htmx:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
+//> using dep "dev.zio::zio-http-htmx:3.12.1"
 // Run from this folder:  scala-cli run HtmxOrdersExample.scala
 // Or from the repository root:  sbt "zioHttpExample/runMain example.htmx.HtmxOrdersExample"
 

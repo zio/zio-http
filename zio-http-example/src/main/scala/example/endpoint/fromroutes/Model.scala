@@ -1,4 +1,4 @@
-//> using dep "dev.zio::zio-http:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
 //> using dep "dev.zio::zio-schema-derivation:1.9.2"
 
 package example.endpoint.fromroutes
