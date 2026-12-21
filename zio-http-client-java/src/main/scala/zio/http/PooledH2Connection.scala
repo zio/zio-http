@@ -20,11 +20,13 @@ import zio.http.h2.hpack.HeaderField
 import zio.http.h2.hpack.HpackCodec
 
 /**
- * Failure observed before the request HEADERS hit the wire (stale pooled
- * socket, dead peer). The pool may transparently retry these on a fresh
- * connection: the server cannot have acted on a request it never received.
- * Anything thrown after the HEADERS flush propagates - the request may have
- * executed, so a silent pool-level retry would risk duplicating side effects.
+ * Failure observed before the request was committed to the wire: the first
+ * request DATA frame has not been flushed (or, for a bodyless request, the
+ * HEADERS with END_STREAM has not been flushed) - stale pooled socket, dead
+ * peer. The pool may transparently retry these on a fresh connection: the
+ * server cannot have acted on a request whose body it never received. HEADERS
+ * alone leave a body-bearing request retryable; once any DATA frame is sent
+ * failures propagate, because the server may have executed the request.
  */
 private[http] final class StaleConnectionException(message: String, cause: Throwable)
     extends IOException(message, cause) {
@@ -49,23 +51,24 @@ private[http] final class StaleConnectionException(message: String, cause: Throw
  *
  * Response bodies are NOT buffered here: [[H2Exchange.bodyInput]] pulls DATA
  * frames on demand (one frame live at a time) with per-chunk connection- and
- * stream-level window top-ups (RFC 9113 section 6.9, T6/T7 backpressure
- * lessons). Request upload stays fully buffered (`Body.toArray`, T14 semantics) -
- * asymmetric by design, documented on the pool.
+ * stream-level window top-ups (RFC 9113 section 6.3.1). Request upload mirrors
+ * that discipline: chunks are pulled on demand, DATA frames are capped at the
+ * peer max frame size, and frames arriving while upload waits for send-window
+ * credit are demultiplexed so an early response or RST_STREAM is never dropped.
  */
 private[http] final class PooledH2Connection private (
   val socket: Socket,
-  private val input: InputStream,
+  private val reader: PooledFrameReader,
   private val output: OutputStream,
   private val hpack: HpackCodec,
   private var connSendWindow: Int,
-  private var streamSendWindow: Int,
-  private val maxFrameSize: Int,
+  private var streamInitialSendWindow: Int,
+  private var maxFrameSize: Int,
 ) {
-  private val reader    = new PooledFrameReader(input)
   private val writeLock = new Object
 
   @volatile private var dead: Boolean = false
+  private var streamSendWindow: Int   = streamInitialSendWindow
 
   /**
    * Next client-initiated odd stream id. Guarded by the pool lease (exclusive
@@ -92,11 +95,18 @@ private[http] final class PooledH2Connection private (
   /**
    * Runs one request/response exchange. Returns after the response HEADERS; the
    * body (unless `endStream`) streams lazily through [[H2Exchange.bodyInput]].
-   * Throws [[StaleConnectionException]] when the failure happened before the
-   * request HEADERS were flushed (pool may retry on a fresh connection),
-   * [[TimeoutException]] on socket-deadline expiry, [[CancellationException]]
-   * when [[H2Exchange.cancel]] won the race, and [[IOException]] otherwise
-   * (GOAWAY failures name GOAWAY explicitly).
+   * The request body is pulled from its stream incrementally while the socket
+   * is only read for flow control or an early response/control frame; anything
+   * received for the response is buffered for the response reader.
+   *
+   * Throws [[StaleConnectionException]] when a transport failure happened
+   * before the request was committed - that is, before the first DATA frame was
+   * flushed (or the HEADERS with END_STREAM for a bodyless request). HEADERS
+   * alone leaves a body-bearing request retryable; once any DATA is on the wire
+   * the server may have acted on it, so failures propagate. Also throws
+   * [[TimeoutException]] on deadline expiry, [[CancellationException]] when the
+   * exchange was cancelled, and [[IOException]] otherwise (GOAWAY failures name
+   * GOAWAY explicitly).
    */
   def exchange(
     request: Request,
@@ -106,6 +116,7 @@ private[http] final class PooledH2Connection private (
     headerTimeoutMs: Int,
     streamTimeoutMs: Long,
     cancelled: AtomicBoolean,
+    maxResponseBodyBytes: Long,
   ): H2Exchange = {
     if (dead || isClosed) throw new StaleConnectionException("Pooled H2 connection is dead or closed")
     if (nextStreamId < 0) {
@@ -114,6 +125,7 @@ private[http] final class PooledH2Connection private (
     }
     val streamId = nextStreamId
     nextStreamId += 2
+    streamSendWindow = streamInitialSendWindow
 
     // RST idempotence is independent of `cancelled` (the reader-mapping flag
     // is set by the pool before the hook runs - sharing one CAS would skip
@@ -123,21 +135,83 @@ private[http] final class PooledH2Connection private (
       if (cancelled.get()) throw new CancellationException("H2 request (stream " + streamId + ") was cancelled")
 
     socket.setSoTimeout(headerTimeoutMs)
-    val body        = request.body.toArray
-    val headerBlock = hpack.encode(
-      H2WireClient.pseudoHeaders(request, scheme, authority, target) ++ H2WireClient.requestHeaders(request, body),
+    val upload        = new BodyUpload(request.body)
+    val pending       = new UploadResponseBuffer(streamId, maxResponseBodyBytes)
+    val knownEmpty    = upload.knownEmpty
+    val contentLength = upload.knownLength.filter(_ > 0L)
+    val headerBlock   = hpack.encode(
+      H2WireClient.pseudoHeaders(request, scheme, authority, target) ++
+        H2WireClient.requestHeaders(request, contentLength),
     )
 
-    var headersFlushed = false
+    val writeControl: H2Frame => Unit = frame =>
+      writeLock.synchronized {
+        failIfCancelled()
+        writeFrame(frame)
+        output.flush()
+      }
+    val demux                         = new UploadDemux(
+      streamId = streamId,
+      pending = pending,
+      readRawFrame = () => reader.readFrame(),
+      writeControl = writeControl,
+      onConnWindow = increment => connSendWindow += increment,
+      onStreamWindow = increment => streamSendWindow += increment,
+      onSettings = applySettings,
+      markDead = () => { dead = true },
+      isCancelled = () => cancelled.get(),
+      failCancelled = () => failCancelled(streamId),
+    )
+
+    // Retry boundary: a body-bearing request is not committed until its first
+    // DATA frame is flushed; a bodyless request commits with HEADERS+END_STREAM.
+    var requestCommitted = false
     try {
       writeLock.synchronized {
         failIfCancelled()
-        writeFrame(Headers(streamId, headerBlock, endStream = body.isEmpty, endHeaders = true))
+        writeFrame(Headers(streamId, headerBlock, endStream = knownEmpty, endHeaders = true))
         output.flush()
-        headersFlushed = true
+        if (knownEmpty) requestCommitted = true
       }
-      sendBody(streamId, body, cancelled)
-      val (status, headers, endStream) = readResponseHeaders(streamId, cancelled)
+      val bodyComplete =
+        try
+          H2Upload.send(
+            streamId,
+            upload,
+            demux,
+            () => maxFrameSize,
+            () => connSendWindow,
+            () => streamSendWindow,
+            length => connSendWindow -= length,
+            length => streamSendWindow -= length,
+            writeData = (chunk, endStream) =>
+              writeLock.synchronized {
+                if (cancelled.get()) failCancelled(streamId)
+                writeFrame(Data(streamId, chunk, endStream))
+                output.flush()
+              },
+            onCommitted = () => requestCommitted = true,
+            isCancelled = () => cancelled.get(),
+            failCancelled = () => failCancelled(streamId),
+          )
+        finally upload.close()
+
+      if (!bodyComplete) {
+        // A complete early response was buffered before the request body
+        // finished. Close our stream half with NO_ERROR so the peer can release
+        // it (if it has not already reset) and the connection stays reusable;
+        // the response reader then drains the buffered response.
+        try
+          writeLock.synchronized {
+            if (!dead) {
+              writeFrame(RstStream(streamId, H2Error.Code.NO_ERROR))
+              output.flush()
+            }
+          }
+        catch { case _: Throwable => dead = true }
+      }
+
+      val (status, headers, endStream) = readResponseHeaders(streamId, cancelled, pending)
       val contentType                  =
         headers.get(Header.ContentType).map(_.value).getOrElse(ContentType.`application/octet-stream`)
       if (endStream) {
@@ -154,7 +228,7 @@ private[http] final class PooledH2Connection private (
         if (streamTimeoutMs > 0L) {
           socket.setSoTimeout(math.min(math.max(streamTimeoutMs, 1L), Int.MaxValue.toLong).toInt)
         }
-        val bodyInput = new H2BodyInput(streamId, cancelled, this)
+        val bodyInput = new H2BodyInput(streamId, cancelled, this, pending)
         new H2Exchange(
           streamId,
           status,
@@ -168,48 +242,70 @@ private[http] final class PooledH2Connection private (
     } catch {
       case stale: StaleConnectionException                => throw stale
       case cancel: CancellationException                  => throw cancel
+      case cap: ResponseBodyTooLarge                      =>
+        dead = true
+        throw cap
       case timeout: TimeoutException                      =>
         dead = true
         throw timeout
+      case reset: H2StreamResetException                  =>
+        // REFUSED_STREAM before any request DATA was flushed is server-safe to
+        // retry (RFC 9113 section 8.7); every other reset propagates.
+        if (!requestCommitted && reset.code == H2Error.Code.REFUSED_STREAM)
+          throw new StaleConnectionException(
+            "Pooled H2 stream was refused before request DATA was flushed (stream " + streamId + ")",
+            reset,
+          )
+        dead = true
+        throw reset
       case socketTimeout: java.net.SocketTimeoutException =>
         dead = true
-        if (!headersFlushed)
+        if (!requestCommitted)
           throw new StaleConnectionException(
-            "Pooled H2 exchange hit a dead socket before request HEADERS were flushed (stream " + streamId + ")",
+            "Pooled H2 exchange hit a dead socket before request DATA was flushed (stream " + streamId + ")",
             socketTimeout,
           )
         throw new TimeoutException("H2 exchange timed out (stream " + streamId + "): " + socketTimeout.getMessage)
       case eof: EOFException                              =>
-        // A half-closed stale socket: never observed live, so a pre-flush EOF
-        // is retriable; post-flush it poisons the connection.
+        // A half-closed stale socket is retriable only before the request is
+        // committed (no DATA sent); afterwards it poisons the connection.
         dead = true
-        if (!headersFlushed)
+        if (!requestCommitted)
           throw new StaleConnectionException(
-            "Pooled H2 exchange hit EOF before request HEADERS were flushed (stream " + streamId + ")",
+            "Pooled H2 exchange hit EOF before request DATA was flushed (stream " + streamId + ")",
             eof,
           )
         throw eof
       case socket: java.net.SocketException               =>
         if (cancelled.get()) failCancelled(streamId)
         dead = true
-        if (!headersFlushed)
+        if (!requestCommitted)
           throw new StaleConnectionException(
-            "Pooled H2 exchange hit a dead socket before request HEADERS were flushed (stream " + streamId + ")",
+            "Pooled H2 exchange hit a dead socket before request DATA was flushed (stream " + streamId + ")",
             socket,
           )
         throw socket
       case failure: Throwable                             =>
-        if (!headersFlushed)
-          throw new StaleConnectionException(
-            "Pooled H2 exchange failed before request HEADERS were flushed (stream " + streamId + ")",
-            failure,
-          )
-        failure match {
-          case io: IOException => throw io
-          case _               => throw new IOException("Pooled H2 exchange failed (stream " + streamId + ")", failure)
-        }
+        // Only genuine transport/socket failures (above) are retryable stale
+        // sockets. Body-stream/user exceptions and protocol errors propagate
+        // unchanged, and the connection is evicted: HEADERS may already be on
+        // the wire, so it must never be repooled.
+        dead = true
+        throw failure
     }
   }
+
+  private def applySettings(settings: List[Setting]): Unit =
+    settings.foreach {
+      case Setting(id, value) if id == Setting.MAX_FRAME_SIZE      =>
+        maxFrameSize = math.min(math.max(value.toInt, 16384), 16777215)
+      case Setting(id, value) if id == Setting.INITIAL_WINDOW_SIZE =>
+        val next  = math.min(math.max(value.toLong, 0L), Int.MaxValue.toLong).toInt
+        val delta = next.toLong - streamInitialSendWindow.toLong
+        streamInitialSendWindow = next
+        streamSendWindow = math.min(math.max(streamSendWindow.toLong + delta, 0L), Int.MaxValue.toLong).toInt
+      case _                                                       => ()
+    }
 
   private def cancelStream(streamId: Int, cancelled: AtomicBoolean, rstSent: AtomicBoolean): Unit = {
     if (rstSent.compareAndSet(false, true)) {
@@ -228,91 +324,50 @@ private[http] final class PooledH2Connection private (
   private def failCancelled(streamId: Int): Nothing =
     throw new CancellationException("H2 request (stream " + streamId + ") was cancelled")
 
-  private def sendBody(streamId: Int, body: Array[Byte], cancelled: AtomicBoolean): Unit = {
-    var offset = 0
-    while (offset < body.length) {
-      if (cancelled.get()) failCancelled(streamId)
-      while (connSendWindow <= 0 || streamSendWindow <= 0) {
-        if (cancelled.get()) failCancelled(streamId)
-        awaitSendWindow(streamId, cancelled)
-      }
-      val length = math.min(body.length - offset, math.min(maxFrameSize, math.min(connSendWindow, streamSendWindow)))
-      val chunk  = Chunk.fromArray(java.util.Arrays.copyOfRange(body, offset, offset + length))
-      writeLock.synchronized {
-        if (cancelled.get()) failCancelled(streamId)
-        writeFrame(Data(streamId, chunk, endStream = offset + length == body.length))
-        output.flush()
-      }
-      connSendWindow -= length
-      streamSendWindow -= length
-      offset += length
-    }
+  /**
+   * Blocking body-send waits are bounded by the same lease and socket deadline
+   * rules as the rest of the connection: one exchange per connection, at most
+   * one `maxFrameSize` chunk staged while waiting for WINDOW_UPDATE credit, and
+   * every `readFrame` runs under socket `SoTimeout` (request deadline via
+   * `DeadlineConfig`), so expiry throws [[TimeoutException]] and evicts the
+   * connection - never a silent hang. Any non-control frame read while waiting
+   * is buffered for the response reader by [[UploadDemux]].
+   */
+  private def nextResponseFrame(pending: UploadResponseBuffer): H2Frame = {
+    val buffered = pending.poll()
+    if (buffered != null) buffered else reader.readFrame()
   }
 
-  /**
-   * Parks the sending (virtual) thread until the peer tops up the connection-
-   * and stream-level send windows (RFC 9113 section 6.9). Bounded on every axis
-   * (MINOR-3), so a slow receiver never parks an unbounded number of threads:
-   *   - thread count: the connection is exclusively leased (one exchange in
-   *     flight), and connections are capped by the pool semaphores
-   *     (`PoolConfig.maxTotal` globally, `maxPerHost` per authority) - at most
-   *     `maxTotal` senders can park here at once (100 by default);
-   *   - memory: a parked sender stages at most one `maxFrameSize` chunk (16 KiB
-   *     by default) plus the T14-buffered request body documented on the pool -
-   *     never an open-ended buffer per thread;
-   *   - time: every `readFrame` runs under socket `SoTimeout` (request/stream
-   *     deadline via `DeadlineConfig`), so expiry throws [[TimeoutException]]
-   *     and evicts the connection - never a silent hang.
-   *
-   * Peer-side contract: the server parks at most `maxConcurrentStreams` streams
-   * (the `Mux` bound, `H2Connection` default 100) with 16 KiB staging each and
-   * a 30s cap (`FlowController.DefaultSendWindowTimeoutMs`) - the "thousands of
-   * threads x 16 KiB" scenario is bounded-by-config on both ends of the wire.
-   */
-  private def awaitSendWindow(streamId: Int, cancelled: AtomicBoolean): Unit =
-    reader.readFrame() match {
-      case WindowUpdate(0, increment)          =>
-        connSendWindow += increment
-      case WindowUpdate(`streamId`, increment) =>
-        streamSendWindow += increment
-      case Ping(false, data)                   =>
-        writeLock.synchronized {
-          writeFrame(Ping(ack = true, data))
-          output.flush()
-        }
-      case Settings(false, _)                  =>
-        writeLock.synchronized {
-          writeFrame(Settings(ack = true, Nil))
-          output.flush()
-        }
-      case RstStream(`streamId`, code)         =>
-        throw new IOException("HTTP/2 stream reset while sending request body: " + code)
-      case GoAway(_, code, _)                  =>
-        dead = true
-        throw new IOException("HTTP/2 connection closed (GOAWAY) while sending request body: " + code)
-      case _                                   => ()
-    }
+  private def protocolError(message: String): Nothing = {
+    dead = true
+    throw new IOException("HTTP/2 protocol error: " + message)
+  }
 
-  private def readResponseHeaders(streamId: Int, cancelled: AtomicBoolean): (Status, zio.http.Headers, Boolean) = {
+  private def readResponseHeaders(
+    streamId: Int,
+    cancelled: AtomicBoolean,
+    pending: UploadResponseBuffer,
+  ): (Status, zio.http.Headers, Boolean) = {
     val headerBytes = new ByteArrayOutputStream()
     var endStream   = false
     var headersDone = false
     while (!headersDone) {
       if (cancelled.get()) failCancelled(streamId)
       try {
-        reader.readFrame() match {
+        nextResponseFrame(pending) match {
           case Headers(`streamId`, block, streamEnd, endHeaders, _, _) =>
             appendBounded(headerBytes, block)
             endStream = streamEnd
             if (endHeaders) headersDone = true
-            else readContinuations(streamId, headerBytes, cancelled)
+            else readContinuations(streamId, headerBytes, cancelled, pending)
           case Ping(false, data)                                       =>
             writeLock.synchronized {
               writeFrame(Ping(ack = true, data))
               output.flush()
             }
-          case Settings(false, _)                                      =>
+          case Settings(false, settings)                               =>
             writeLock.synchronized {
+              applySettings(settings)
               writeFrame(Settings(ack = true, Nil))
               output.flush()
             }
@@ -321,6 +376,14 @@ private[http] final class PooledH2Connection private (
           case GoAway(_, code, _)                                      =>
             dead = true
             throw new IOException("HTTP/2 connection closed (GOAWAY) while awaiting response headers: " + code)
+          case PushPromise(_, _, _, _, _)                              =>
+            protocolError("server push is disabled (SETTINGS_ENABLE_PUSH=0)")
+          case Data(other, _, _, _) if other != streamId               =>
+            protocolError(s"DATA for inactive stream $other (active stream is $streamId)")
+          case Headers(other, _, _, _, _, _) if other != streamId      =>
+            protocolError(s"HEADERS for inactive stream $other (active stream is $streamId)")
+          case Continuation(other, _, _) if other != streamId          =>
+            protocolError(s"CONTINUATION for inactive stream $other (active stream is $streamId)")
           case _                                                       => ()
         }
       } catch {
@@ -359,30 +422,44 @@ private[http] final class PooledH2Connection private (
     (status, builder.build(), endStream)
   }
 
-  private def readContinuations(streamId: Int, headerBytes: ByteArrayOutputStream, cancelled: AtomicBoolean): Unit = {
+  private def readContinuations(
+    streamId: Int,
+    headerBytes: ByteArrayOutputStream,
+    cancelled: AtomicBoolean,
+    pending: UploadResponseBuffer,
+  ): Unit = {
     var done = false
     while (!done) {
       if (cancelled.get()) failCancelled(streamId)
-      reader.readFrame() match {
-        case Continuation(`streamId`, block, endHeaders) =>
+      nextResponseFrame(pending) match {
+        case Continuation(`streamId`, block, endHeaders)        =>
           appendBounded(headerBytes, block)
           if (endHeaders) done = true
-        case Ping(false, data)                           =>
+        case Ping(false, data)                                  =>
           writeLock.synchronized {
             writeFrame(Ping(ack = true, data))
             output.flush()
           }
-        case Settings(false, _)                          =>
+        case Settings(false, settings)                          =>
           writeLock.synchronized {
+            applySettings(settings)
             writeFrame(Settings(ack = true, Nil))
             output.flush()
           }
-        case RstStream(`streamId`, code)                 =>
+        case RstStream(`streamId`, code)                        =>
           throw new IOException("HTTP/2 stream reset inside CONTINUATION sequence: " + code)
-        case GoAway(_, code, _)                          =>
+        case GoAway(_, code, _)                                 =>
           dead = true
           throw new IOException("HTTP/2 connection closed (GOAWAY) inside CONTINUATION sequence: " + code)
-        case other                                       =>
+        case PushPromise(_, _, _, _, _)                         =>
+          protocolError("server push is disabled (SETTINGS_ENABLE_PUSH=0)")
+        case Data(other, _, _, _) if other != streamId          =>
+          protocolError(s"DATA for inactive stream $other (active stream is $streamId)")
+        case Headers(other, _, _, _, _, _) if other != streamId =>
+          protocolError(s"HEADERS for inactive stream $other (active stream is $streamId)")
+        case Continuation(other, _, _) if other != streamId     =>
+          protocolError(s"CONTINUATION for inactive stream $other (active stream is $streamId)")
+        case other                                              =>
           throw new IOException("Expected HTTP/2 CONTINUATION but received: " + other)
       }
     }
@@ -399,28 +476,34 @@ private[http] final class PooledH2Connection private (
     while (!filled && !done) {
       if (cancelled.get()) failCancelled(streamId)
       try {
-        reader.readFrame() match {
-          case Data(`streamId`, data, streamEnd, _)                    =>
-            val bytes = data.toArray
+        nextResponseFrame(body.pending) match {
+          case Data(`streamId`, data, streamEnd, padLength)            =>
+            val bytes     = data.toArray
             body.append(bytes)
-            if (streamEnd) {
-              // The body is complete. Return connection-level credit, but do not
-              // let a peer that resets the idle connection immediately after
-              // END_STREAM turn a fully received body into a body failure. No
-              // stream-level credit is needed (the stream is over).
-              try {
+            // Flow control counts the entire DATA payload on the wire,
+            // including the Pad Length byte and padding (RFC 9113 6.9).
+            val flowBytes = bytes.length.toLong + (if (padLength >= 0) 1L + padLength.toLong else 0L)
+            if (flowBytes > 0L) {
+              val increment = math.min(flowBytes, Int.MaxValue.toLong).toInt
+              if (streamEnd) {
+                // The body is complete. Return connection-level credit, but do
+                // not let a peer that resets the idle connection immediately
+                // after END_STREAM turn a fully received body into a body
+                // failure. No stream-level credit is needed (stream is over).
+                try {
+                  writeLock.synchronized {
+                    writeFrame(WindowUpdate(0, increment))
+                    output.flush()
+                  }
+                } catch {
+                  case _: IOException => ()
+                }
+              } else {
                 writeLock.synchronized {
-                  writeFrame(WindowUpdate(0, bytes.length))
+                  writeFrame(WindowUpdate(0, increment))
+                  writeFrame(WindowUpdate(streamId, increment))
                   output.flush()
                 }
-              } catch {
-                case _: IOException => ()
-              }
-            } else {
-              writeLock.synchronized {
-                writeFrame(WindowUpdate(0, bytes.length))
-                writeFrame(WindowUpdate(streamId, bytes.length))
-                output.flush()
               }
             }
             if (streamEnd) done = true
@@ -432,7 +515,7 @@ private[http] final class PooledH2Connection private (
             // trailer channel.
             if (!endHeaders) {
               val discard = new ByteArrayOutputStream()
-              readContinuations(streamId, discard, cancelled)
+              readContinuations(streamId, discard, cancelled, body.pending)
             } else if (block.nonEmpty) {
               appendBounded(new ByteArrayOutputStream(), block)
             }
@@ -443,8 +526,9 @@ private[http] final class PooledH2Connection private (
               writeFrame(Ping(ack = true, data))
               output.flush()
             }
-          case Settings(false, _)                                      =>
+          case Settings(false, settings)                               =>
             writeLock.synchronized {
+              applySettings(settings)
               writeFrame(Settings(ack = true, Nil))
               output.flush()
             }
@@ -453,6 +537,14 @@ private[http] final class PooledH2Connection private (
           case GoAway(_, code, _)                                      =>
             dead = true
             throw new IOException("HTTP/2 connection closed (GOAWAY) while reading response body: " + code)
+          case PushPromise(_, _, _, _, _)                              =>
+            protocolError("server push is disabled (SETTINGS_ENABLE_PUSH=0)")
+          case Data(other, _, _, _) if other != streamId               =>
+            protocolError(s"DATA for inactive stream $other (active stream is $streamId)")
+          case Headers(other, _, _, _, _, _) if other != streamId      =>
+            protocolError(s"HEADERS for inactive stream $other (active stream is $streamId)")
+          case Continuation(other, _, _) if other != streamId          =>
+            protocolError(s"CONTINUATION for inactive stream $other (active stream is $streamId)")
           case _                                                       => ()
         }
       } catch {
@@ -525,6 +617,7 @@ private[http] final class H2BodyInput(
   val streamId: Int,
   val cancelled: AtomicBoolean,
   private val conn: PooledH2Connection,
+  private[http] val pending: UploadResponseBuffer,
 ) extends InputStream {
   private var carry             = new Array[Byte](16384)
   private var carryPos          = 0
@@ -611,13 +704,17 @@ private[http] object PooledH2Connection {
   private val MaxHeaderBytes: Int    = 65536
 
   /**
-   * Handshake over already-connected streams: client preface + empty SETTINGS,
-   * then first server SETTINGS (acking PINGs / topping the window / acking
-   * server SETTINGS along the way, exactly like [[H2WireClient]]).
+   * Handshake over already-connected streams: client preface + SETTINGS
+   * advertising `ENABLE_PUSH=0`, then first server SETTINGS (acking PINGs /
+   * topping the window / acking server SETTINGS along the way, exactly like
+   * [[H2WireClient]]). The reader that decoded the handshake is handed to the
+   * connection so any coalesced server frames already buffered after that first
+   * SETTINGS (SETTINGS ACK, WINDOW_UPDATE, PING, GOAWAY, a second SETTINGS) are
+   * consumed by the exchange phase instead of being dropped.
    */
   def handshake(socket: Socket, input: InputStream, output: OutputStream): PooledH2Connection = {
     output.write(Preface)
-    writeFrame(output, Settings(ack = false, Nil))
+    writeFrame(output, Settings(ack = false, List(Setting(Setting.ENABLE_PUSH, 0L))))
     output.flush()
     val reader       = new PooledFrameReader(input)
     var maxFrame     = DefaultMaxFrame
@@ -646,7 +743,7 @@ private[http] object PooledH2Connection {
         case _                                         => ()
       }
     }
-    new PooledH2Connection(socket, input, output, new HpackCodec(), connWindow, streamWindow, maxFrame)
+    new PooledH2Connection(socket, reader, output, new HpackCodec(), connWindow, streamWindow, maxFrame)
   }
 
   private def writeFrame(output: OutputStream, frame: H2Frame): Unit = {
