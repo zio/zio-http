@@ -324,6 +324,11 @@ object ConnectorFailure {
       else "non-preface bytes received but no H1 member is configured"
   }
 
+  /** Two connectors in the same server request the same OS binding. */
+  final case class BindConflict(detail: String) extends ConnectorFailure {
+    val message: String = "bind conflict: " + detail
+  }
+
   /**
    * The legacy `Protocol.H3` shape (and any H3 advertisement) is rejected:
    * H3/QUIC has no installed engine, so production configuration must neither

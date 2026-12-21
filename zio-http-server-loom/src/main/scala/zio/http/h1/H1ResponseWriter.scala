@@ -94,11 +94,12 @@ private[http] object H1ResponseWriter {
     response: Response,
     output: OutputStream,
     writeBuffer: WriteBuffer,
+    forceClose: Boolean = false,
   ): Boolean = {
-    // A `Connection: close` request wins: the response pins close and the
-    // connection ends after this turn.
+    // A `Connection: close` request wins, and a draining server pins close so
+    // the connection ends after this in-flight turn.
     val mustClose =
-      H1ModelConversion.connectionPreference(request.headers) == H1ConnectionPreference.Close
+      forceClose || H1ModelConversion.connectionPreference(request.headers) == H1ConnectionPreference.Close
     val status    = response.status.code
     val isHead    = method == Method.HEAD
     val bodyless  = isHead || status == 204 || status == 304 || (status >= 100 && status <= 199)

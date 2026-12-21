@@ -44,8 +44,8 @@ final class H2Connection(
   import H2Connection._
   import H2Frame._
 
-  private val mux                                        = Mux[Int, H2Frame, H2Frame](maxConcurrentStreams)
-  private val effectiveLocalSettings: List[Setting]      = localSettings.getOrElse(
+  private val mux                                         = Mux[Int, H2Frame, H2Frame](maxConcurrentStreams)
+  private val effectiveLocalSettings: List[Setting]       = localSettings.getOrElse(
     H2Connection.settingsFor(
       maxConcurrentStreams,
       H2Settings.DefaultInitialWindowSize.toInt,
@@ -53,41 +53,49 @@ final class H2Connection(
       None,
     ),
   )
-  private val closed                                     = new AtomicBoolean(false)
-  private val activeStreams                              = new H2IntTable[MuxStream[Int, H2Frame, H2Frame]]()
+  private val closed                                      = new AtomicBoolean(false)
+  // Set by the first graceful drain: exactly one GOAWAY goes out per
+  // connection and a watcher closes the connection once streams/handlers drain.
+  private val draining                                    = new AtomicBoolean(false)
+  private val drainWatcherStarted                         = new AtomicBoolean(false)
+  private val activeStreams                               = new H2IntTable[MuxStream[Int, H2Frame, H2Frame]]()
   // Stream ids reset by either side, remembered for RFC 9113 section 5.1
   // frame tolerance: trailing HEADERS/DATA on such a stream are dropped
   // instead of being mistaken for a new or malformed stream. Bounded by
   // pruning old ids as the monotonic stream id advances.
-  private val resetStreams                               = new ConcurrentHashMap[Int, java.lang.Boolean]()
+  private val resetStreams                                = new ConcurrentHashMap[Int, java.lang.Boolean]()
   // Client-initiated stream ids actually opened or consumed (rejects/refusals
   // included), so frames on never-opened, skipped, or wrong-parity ids below
   // highestStreamId remain connection protocol errors.
-  private val openedStreams                              = new ConcurrentHashMap[Int, java.lang.Boolean]()
+  private val openedStreams                               = new ConcurrentHashMap[Int, java.lang.Boolean]()
   // Per-stream derived lifecycle (RFC 9113 5.1 phases), one entry per entry in
   // `activeStreams`: registered when the stream opens and removed wherever the
   // stream is forgotten. The machine never decides wire output here - the
   // connection keeps every protocol authority - it supplies the stream's
   // derived phase (initial-vs-trailer HEADERS, peer END_STREAM, local end).
-  private val streamLifecycles                           = new ConcurrentHashMap[Int, H2StreamLifecycle]()
-  private val activeHandlers                             = ConcurrentHashMap.newKeySet[Thread]()
-  private val decodedRequestHeaders                      = new ConcurrentHashMap[Int, List[HeaderField]]()
-  private val writeLock                                  = new Object
-  private var readBuffer: Chunk[Byte]                    = Chunk.empty
-  private val maxReadBufferSize                          = H2Settings.DefaultMaxFrameSize.toInt + 9
-  private var readScratch: Array[Byte]                   = new Array[Byte](readBufferSize)
-  private var peerSettings: List[Setting]                = Nil
-  private var pendingHeaders: PendingHeaders             = null
-  @volatile private var pendingTimer: ScheduledFuture[?] = null
+  private val streamLifecycles                            = new ConcurrentHashMap[Int, H2StreamLifecycle]()
+  private val activeHandlers                              = ConcurrentHashMap.newKeySet[Thread]()
+  private val decodedRequestHeaders                       = new ConcurrentHashMap[Int, List[HeaderField]]()
+  private val writeLock                                   = new Object
+  private var readBuffer: Chunk[Byte]                     = Chunk.empty
+  private val maxReadBufferSize                           = H2Settings.DefaultMaxFrameSize.toInt + 9
+  private var readScratch: Array[Byte]                    = new Array[Byte](readBufferSize)
+  private var peerSettings: List[Setting]                 = Nil
+  private var pendingHeaders: PendingHeaders              = null
+  @volatile private var pendingTimer: ScheduledFuture[?]  = null
   // Stream whose partial header block was discarded by the flood cap or the
   // header-timeout expiry (RST CANCEL already sent): trailing in-flight
   // CONTINUATIONs for it are ignored per RFC 9113 section 5.1 tolerance so
   // the connection survives. Cleared when a new header block starts. 0 = none
   // (0 is never a valid stream id).
-  @volatile private var resetPendingStreamId: Int        = 0
-  @volatile private var settingsAcknowledged             = false
-  @volatile private var highestStreamId                  = 0
-  @volatile private var lastGoAwayStreamId               = Int.MaxValue
+  @volatile private var resetPendingStreamId: Int         = 0
+  @volatile private var settingsAcknowledged              = false
+  @volatile private var highestStreamId                   = 0
+  @volatile private var lastGoAwayStreamId                = Int.MaxValue
+  // Package-private test seam invoked inside the admission gate after the
+  // going-away check and before a new stream opens; lets concurrency tests
+  // deterministically pause stream admission against a graceful drain.
+  @volatile private[h2] var streamAdmissionHook: Runnable = null
 
   /**
    * Live control plane for this connection (T5): shares this connection's
@@ -201,6 +209,59 @@ final class H2Connection(
       output.flush()
       markLocalFrameWrite(stream, frame)
     }
+
+  /**
+   * RFC 9113 section 6.8 graceful drain: emit GOAWAY(NO_ERROR) carrying the
+   * real highest processed stream id, refuse subsequently-opened streams with
+   * REFUSED_STREAM, wake parked flow-control senders, and close the connection
+   * once no streams or handler threads remain. In-flight streams keep running
+   * to completion; [[closeNow]] force-releases survivors. Idempotent.
+   */
+  def drain(): Unit = {
+    if (draining.compareAndSet(false, true)) {
+      control.claimGoAwayOnce(highestStreamId).foreach { lastStreamId =>
+        try control.writeGoAwayClaimed(lastStreamId, H2Error.Code.NO_ERROR)
+        catch { case NonFatal(_) => () }
+      }
+      flowController.wakeAll()
+      startDrainWatcher()
+    }
+  }
+
+  /**
+   * Force-close: fail fast every thread parked in a flow-control wait (via
+   * [[FlowController.invalidate]]) and tear the connection down, closing the
+   * streams so parked frame readers observe the teardown. Idempotent.
+   */
+  def closeNow(): Unit = {
+    flowController.invalidate()
+    shutdown(connectionCancelled("closed"))
+  }
+
+  private def startDrainWatcher(): Unit =
+    if (drainWatcherStarted.compareAndSet(false, true)) {
+      Thread
+        .ofVirtual()
+        .name("zio-http-h2-drain-watcher")
+        .start(runnable {
+          var interrupted = false
+          var running     = true
+          while (running && !closed.get() && !isDrainQuiescent) {
+            try Thread.sleep(1L)
+            catch {
+              case _: InterruptedException =>
+                interrupted = true
+                Thread.currentThread().interrupt()
+                running = false
+            }
+          }
+          if (!interrupted && draining.get() && !closed.get())
+            shutdown(connectionCancelled("drained"))
+        })
+    }
+
+  private def isDrainQuiescent: Boolean =
+    streamsLock.synchronized(activeStreams.isEmpty) && activeHandlers.isEmpty
 
   /**
    * Writes a response DATA frame directly under the connection write lock,
@@ -484,12 +545,7 @@ final class H2Connection(
         // reset (stream window) or torn down (connection window) instead of
         // growing receive-side memory.
         if (chargeInboundData(data)) deliverOpenedFrame(data, onStream)
-      case headers: Headers if isNewClientStream(headers.streamId) && control.isGoingAway =>
-        // RFC 9113 6.8: after we sent GOAWAY, refuse new streams with
-        // REFUSED_STREAM so the client can retry elsewhere. The id is
-        // consumed so a later reuse still trips the monotonicity check.
-        refuseStream(headers.streamId)
-      case other                                                                          =>
+      case other                                                          =>
         deliverOpenedFrame(other, onStream)
     }
 
@@ -502,15 +558,23 @@ final class H2Connection(
     val stream =
       frame match {
         case headers: Headers if isNewClientStream(headers.streamId) =>
-          // Over-limit opens never queue: the mux bound (maxConcurrentStreams)
-          // is enforced at open by refusing with REFUSED_STREAM (RFC 9113 6.8
-          // — retryable elsewhere), reusing the GOAWAY refusal path. The id
-          // is consumed, so a later reuse trips the monotonicity check
-          // instead of opening fresh. A refusal carries no stream to deliver
-          // to, so `deliverOpenedFrame` returns early when the open yields null.
-          val opened = openStream(headers.streamId, onStream)
-          if (opened eq null) return
-          opened
+          // New-stream admission and the graceful-drain GOAWAY publication are
+          // serialized by the control's admission gate: a stream either opens
+          // here before going-away is published and is covered by the sampled
+          // highest id, or observes going-away and is refused with
+          // REFUSED_STREAM (RFC 9113 6.8). Over-limit opens never queue: the
+          // mux bound (maxConcurrentStreams) is enforced at open by refusing
+          // with REFUSED_STREAM, reusing the same refusal path.
+          control.withAdmissionGate {
+            if (control.isGoingAway) {
+              refuseStream(headers.streamId)
+              null
+            } else {
+              val hook = streamAdmissionHook
+              if (hook != null) hook.run()
+              openStream(headers.streamId, onStream)
+            }
+          }
         case _                                                       =>
           val existing = mux.get(frame.streamId)
           if (existing.isEmpty) {
@@ -536,6 +600,8 @@ final class H2Connection(
           }
           existing.get
       }
+
+    if (stream eq null) return
 
     // The machine is the stream's single inbound feeder, and it is fed before
     // the frame reaches the mux queue: the connection's reader thread is the
@@ -1161,6 +1227,9 @@ final class H2Connection(
 
   private def shutdown(reason: MuxError): Unit = {
     control.stopIdleTimer()
+    // The connection is dead: fail fast every thread parked in a flow-control
+    // wait instead of letting it sleep to its deadline.
+    flowController.invalidate()
     if (closed.compareAndSet(false, true)) {
       mux.closeAll(reason)
       closeQuietly(input)
