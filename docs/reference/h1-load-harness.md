@@ -78,7 +78,7 @@ load cells that the regular `testJvm` job does not run.
 
 Jobs:
 
-- **`smoke`** (timeout 20 min): compiles `benchmarks.jvm[3.9.0]`, runs
+- **`smoke`** (timeout 20 min): compiles `benchmarks.jvm[3.9.0]`, resolves `runClasspath` once and runs the harnesses with `java -cp` (one automatic retry if a harness exits non-zero; mill's forked `runMain` was observed to exit 1 intermittently after a complete table), then runs
   `H1LoadHarness` for `get-small`, `post-fixed`, `not-found-discard` with 8
   connections, 3 s measured per scenario and a 300 000-request warmup budget
   (`--warmup` is a request count, not seconds; it is about 3 s per scenario at
