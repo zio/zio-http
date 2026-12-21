@@ -1,5 +1,7 @@
 package zio.http
 
+import java.time.Duration
+
 import zio.blocks.context.Context
 
 import zio.http.h1.H1Transport
@@ -42,9 +44,25 @@ private[http] object H1H2TlsEngine extends HttpServerEngine {
         val bound    = listener.start()
         BoundConnectorHandle(
           BoundConnector(BoundAddress.Tcp(bound.host, bound.port), connector.protocol),
-          bound.close,
+          () => {
+            try {
+              h1.closeNow()
+              h2.closeAll()
+            } finally bound.close()
+          },
           bound.isRunning,
           bound.stopAccepting,
+          () => {
+            h1.drain()
+            h2.drainAll()
+          },
+          timeout => {
+            val deadline  = System.nanoTime() + timeout.toNanos
+            val h1Settled = h1.awaitQuiescent(timeout)
+            val remaining = Duration.ofNanos(math.max(0L, deadline - System.nanoTime()))
+            val h2Settled = h2.awaitQuiescent(remaining)
+            h1Settled && h2Settled
+          },
         )
       case BindAddress.Unix(path)      =>
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)

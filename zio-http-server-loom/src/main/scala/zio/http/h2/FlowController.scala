@@ -75,6 +75,9 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   private val totalDequeued           = new AtomicLong(0L)
   private val totalStreamCredited     = new AtomicLong(0L)
   private val totalConnectionCredited = new AtomicLong(0L)
+  // Set once the owning connection is torn down: parked and future senders
+  // fail fast instead of parking to their deadline (see invalidate).
+  private val invalidated             = new AtomicBoolean(false)
 
   /**
    * Per-stream credit threshold actually used by this controller: half a
@@ -419,9 +422,13 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
     lock.lock()
     try {
       val state    = requireStreamState(streamId)
+      if (invalidated.get())
+        throw new IllegalStateException("HTTP/2 connection closed while waiting for flow-control window")
       val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.max(0L))
       while (connectionWindowValue.get() < bytes || state.window.get() < bytes) {
         if (state.cancelled.get()) throw new FlowController.StreamCancelled(streamId)
+        if (invalidated.get())
+          throw new IllegalStateException("HTTP/2 connection closed while waiting for flow-control window")
         val remaining = deadline - System.nanoTime()
         if (remaining <= 0L) throw new FlowController.FlowControlTimeout(streamId, bytes, timeoutMs)
         // Await on the window that is actually short so a WINDOW_UPDATE for
@@ -429,6 +436,8 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
         if (connectionWindowValue.get() < bytes) connectionUpdated.awaitNanos(remaining)
         else state.updated.awaitNanos(remaining)
         if (state.cancelled.get()) throw new FlowController.StreamCancelled(streamId)
+        if (invalidated.get())
+          throw new IllegalStateException("HTTP/2 connection closed while waiting for flow-control window")
         ensureStreamRegistered(streamId, state)
       }
       connectionWindowValue.addAndGet(-bytes)
@@ -494,6 +503,32 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
       connectionUpdated.signalAll()
     } finally lock.unlock()
     takeConnectionCredit()
+  }
+
+  /**
+   * Wake every parked sender without changing any window (drain signal): the
+   * waiter re-checks its predicates and re-parks when the window is still
+   * short, so in-flight work is never aborted — it just observes the drain
+   * promptly instead of sleeping to its deadline. See [[invalidate]] for the
+   * force-release twin used on connection teardown.
+   */
+  def wakeAll(): Unit = {
+    lock.lock()
+    try {
+      connectionUpdated.signalAll()
+      signalAllStreams()
+    } finally lock.unlock()
+  }
+
+  /**
+   * Tear the connection down for flow-control purposes: every thread parked in
+   * [[consumeSendWindow]] is woken and fails fast with `IllegalStateException`,
+   * and future sends fail the same way, instead of parking to their deadline
+   * against a dead connection. Idempotent.
+   */
+  def invalidate(): Unit = {
+    invalidated.set(true)
+    wakeAll()
   }
 
   private def requireStreamState(streamId: Int): FlowController.StreamState = {

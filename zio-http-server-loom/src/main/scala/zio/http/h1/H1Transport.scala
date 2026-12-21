@@ -5,6 +5,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
@@ -39,6 +41,7 @@ import zio.http.{
   Headers,
   HeadersBuilder,
   HeadDecision,
+  InFlightTracker,
   Method,
   Path,
   Request,
@@ -66,8 +69,10 @@ import zio.http.{
  *
  * Request/response confinement: the decoder is per-connection (never shared),
  * the dispatcher holds only the immutable route tree, and [[EngineDispatch]]
- * opens and closes a per-request [[zio.blocks.scope.Scope]]. The only
- * cross-connection state is the active-connection counter.
+ * opens and closes a per-request [[zio.blocks.scope.Scope]]. Cross-connection
+ * state is limited to the active-connection counter, the graceful-drain flag,
+ * the tracked-connection registry (idle close / force close), and the
+ * [[InFlightTracker]] used by [[awaitQuiescent]].
  *
  * Framing policy (authoritative, applied after route handling):
  *   - HEAD and bodyless statuses (1xx/204/304) never carry body bytes; HEAD
@@ -93,9 +98,12 @@ import zio.http.{
  * never interleave with it. No monitor `synchronized` blocks and no sleep
  * polling sit on the read/write hot paths.
  *
- * Shutdown is the bound listener's close: [[TcpListener]] owns the active
- * sockets and closes them, so this engine keeps no drain flag and no
- * force-close registry.
+ * Shutdown: [[drain]] sets the drain flag, closes idle keep-alive connections
+ * promptly, and lets in-flight requests finish with `Connection: close` while
+ * refusing new requests on draining connections; [[closeNow]] force-closes
+ * every tracked connection immediately; [[awaitQuiescent]] waits on the
+ * [[InFlightTracker]]. The bound listener's close remains the final teardown
+ * and releases the sockets.
  *
  * Out of scope by construction: CONNECT tunnels and HTTP/1.0. TLS is terminated
  * by the listener ('connector.tlsConfig'); over TLS the negotiated ALPN must be
@@ -114,6 +122,13 @@ final class H1Transport[Ctx](
 
   private val activeConnections = new AtomicLong(0L)
 
+  private val draining = new AtomicBoolean(false)
+
+  private val connections = ConcurrentHashMap.newKeySet[ConnectionState]()
+
+  /** Live connections owned by this engine (see [[awaitQuiescent]]). */
+  private val inFlight = new InFlightTracker()
+
   private val logger =
     LoggerProvider.builder.addLogRecordProcessor(new ConsoleLogRecordProcessor).build().get("zio.http.h1.H1Transport")
 
@@ -130,12 +145,34 @@ final class H1Transport[Ctx](
   private val limits: H1Limits =
     H1Limits.Default.copy(maxUndecodedBytes = math.max(H1Limits.Default.maxUndecodedBytes, maxBody + 65536))
 
+  /**
+   * Graceful drain: idle keep-alive connections close promptly, in-flight
+   * requests finish with `Connection: close`, and no new request is accepted on
+   * a draining connection.
+   */
+  def drain(): Unit = {
+    draining.set(true)
+    val iterator = connections.iterator()
+    while (iterator.hasNext) iterator.next().closeIfIdle()
+  }
+
+  /** Force-close every tracked connection immediately. */
+  def closeNow(): Unit = {
+    draining.set(true)
+    val iterator = connections.iterator()
+    while (iterator.hasNext) iterator.next().forceClose()
+  }
+
+  /** Block up to `timeout` for in-flight connections to settle. */
+  def awaitQuiescent(timeout: Duration): Boolean = inFlight.awaitEmpty(timeout)
+
   def start(): BoundConnectorHandle =
     connector.bind match {
       case BindAddress.Tcp(host, port) =>
         // TLS identity comes from the connector (`Protocol.H1(tls)`); cleartext
-        // `Protocol.H1C` passes None. Listener close is the shutdown path;
-        // TcpListener owns the active sockets.
+        // `Protocol.H1C` passes None. Draining/force-close track each
+        // connection in this engine; bound.close is the final listener teardown
+        // and releases the socket resources.
         val listener = new TcpListener(
           host,
           port,
@@ -145,9 +182,14 @@ final class H1Transport[Ctx](
         val bound    = listener.start()
         BoundConnectorHandle(
           BoundConnector(BoundAddress.Tcp(bound.host, bound.port), connector.protocol),
-          bound.close,
+          () => {
+            try closeNow()
+            finally bound.close()
+          },
           bound.isRunning,
           bound.stopAccepting,
+          () => drain(),
+          timeout => awaitQuiescent(timeout),
         )
       case BindAddress.Unix(path)      =>
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)
@@ -168,12 +210,17 @@ final class H1Transport[Ctx](
   private[h1] def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo): Unit =
     serveConnection(input, output, peer, secure = false)
 
-  private def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo, secure: Boolean): Unit =
+  private def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo, secure: Boolean): Unit = {
+    val state = new ConnectionState(input, output)
+    connections.add(state)
+    inFlight.enter()
     try {
-      // Trust inputs (peer IP literal) are connection-stable: decide once per
-      // connection so the per-request path never re-parses the peer IP.
-      val peerTrusted = dispatch.isPeerTrusted(peer)
-      connectionLoop(input, output, peer, peerTrusted, secure)
+      if (!draining.get()) {
+        // Trust inputs (peer IP literal) are connection-stable: decide once per
+        // connection so the per-request path never re-parses the peer IP.
+        val peerTrusted = dispatch.isPeerTrusted(peer)
+        connectionLoop(input, output, peer, peerTrusted, secure, state)
+      }
     } catch {
       // Client disconnect and socket failure end quietly — the same severity
       // (none) H2Connection.run uses for EOF/IOException.
@@ -187,7 +234,56 @@ final class H1Transport[Ctx](
           "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
           "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
         )
+    } finally {
+      connections.remove(state)
+      inFlight.exit()
     }
+  }
+
+  private final class ConnectionState(input: InputStream, output: OutputStream) {
+    private val state = new AtomicInteger(H1Transport.StateIdle)
+
+    def enterRequest(): Boolean = {
+      var current = state.get()
+      var result  = false
+      var done    = false
+      while (!done) {
+        if (current == H1Transport.StateClosing) {
+          result = false
+          done = true
+        } else if (current == H1Transport.StateInFlight) {
+          result = true
+          done = true
+        } else if (state.compareAndSet(H1Transport.StateIdle, H1Transport.StateInFlight)) {
+          result = true
+          done = true
+        } else current = state.get()
+      }
+      result
+    }
+
+    def isInFlight: Boolean = state.get() == H1Transport.StateInFlight
+
+    def isClosing: Boolean = state.get() == H1Transport.StateClosing
+
+    def finishRequest(isDraining: Boolean): Unit = {
+      if (isDraining) state.set(H1Transport.StateClosing)
+      else state.compareAndSet(H1Transport.StateInFlight, H1Transport.StateIdle)
+      ()
+    }
+
+    def closeIfIdle(): Unit =
+      if (state.compareAndSet(H1Transport.StateIdle, H1Transport.StateClosing)) {
+        closeQuietly(input)
+        closeQuietly(output)
+      }
+
+    def forceClose(): Unit = {
+      state.set(H1Transport.StateClosing)
+      closeQuietly(input)
+      closeQuietly(output)
+    }
+  }
 
   private def connectionLoop(
     input: InputStream,
@@ -195,6 +291,7 @@ final class H1Transport[Ctx](
     peer: PeerInfo,
     peerTrusted: Boolean,
     secure: Boolean,
+    connState: ConnectionState,
   ): Unit = {
     // Head-first: the decoder emits a head as soon as the header section
     // completes, before any body byte is consumed. `onHead` routes from that
@@ -211,7 +308,7 @@ final class H1Transport[Ctx](
     val bodySink           = new H1MachineSink(limits, connector.maxRequestBodySize)
     val decoder: H1Decoder = new H1Decoder(
       limits,
-      head => onHead(head, output, decisions, bodySink, secure),
+      head => onHead(head, output, decisions, bodySink, secure, connState),
     ).withBodySink(bodySink)
     // One adaptive read buffer per connection, reused across keep-alive
     // requests: small for the common case, grown while a message needs more
@@ -222,49 +319,56 @@ final class H1Transport[Ctx](
     val writeBuffer        = new WriteBuffer()
     var alive              = true
     while (alive) {
-      val cancelRequest = newRequestGuard(input, output)
-      try {
-        readOneRequest(decoder, input, readBuffer, output, decisions, bodySink) match {
-          case H1Transport.InboundClosed                       => alive = false
-          case H1Transport.InboundStreamingHead                =>
-            alive = handleStreamingAndRespond(
-              decoder,
-              input,
-              readBuffer,
-              decisions.poll(),
-              output,
-              writeBuffer,
-              peer,
-              peerTrusted,
-              bodySink,
-            )
-          case H1Transport.InboundMalformed(error)             =>
-            // The machine's ordered Out is the authority for the terminal
-            // response: Respond(status) then CloseConnection. A decoder-level
-            // (byte-syntax) failure has no machine Out, so the same status
-            // mapping is derived from the error value.
-            // The machine's *current* failure is the authority for the terminal
-            // response: a decoder-syntax error leaves the machine with no
-            // failure, so the codec error decides. Reading the status from
-            // `bodySink.out` instead would depend on the last non-abort event
-            // and could leak a previous message's Respond through Abort.
-            logMalformed(decoder, error)
-            applyTerminalOut(bodySink.failure, error, output)
-            alive = false
-          // A head-time rejection that closes never waits for the body: answer
-          // now (the client may not have sent it, e.g. after `Expect`).
-          case H1Transport.InboundHeadRejected(status, reason) =>
-            H1ResponseWriter.writeError(output, status, reason)
-            alive = false
-          case H1Transport.InboundRequests(requests)           =>
-            var index = 0
-            while (index < requests.length && alive && !cancelRequest.expired.get()) {
-              alive = handleAndRespond(requests(index), decisions.poll(), output, writeBuffer, peer, peerTrusted)
-              index += 1
+      if (draining.get() && !connState.isInFlight) alive = false
+      else {
+        val cancelRequest = newRequestGuard(input, output)
+        try {
+          val inbound = readOneRequest(decoder, input, readBuffer, output, decisions, bodySink)
+          if (connState.isClosing || (draining.get() && !connState.isInFlight)) alive = false
+          else
+            inbound match {
+              case H1Transport.InboundClosed                       => alive = false
+              case H1Transport.InboundStreamingHead                =>
+                alive = handleStreamingAndRespond(
+                  decoder,
+                  input,
+                  readBuffer,
+                  decisions.poll(),
+                  output,
+                  writeBuffer,
+                  peer,
+                  peerTrusted,
+                  bodySink,
+                )
+              case H1Transport.InboundMalformed(error)             =>
+                // The machine's ordered Out is the authority for the terminal
+                // response: Respond(status) then CloseConnection. A decoder-level
+                // (byte-syntax) failure has no machine Out, so the same status
+                // mapping is derived from the error value.
+                // The machine's *current* failure is the authority for the terminal
+                // response: a decoder-syntax error leaves the machine with no
+                // failure, so the codec error decides. Reading the status from
+                // `bodySink.out` instead would depend on the last non-abort event
+                // and could leak a previous message's Respond through Abort.
+                logMalformed(decoder, error)
+                applyTerminalOut(bodySink.failure, error, output)
+                alive = false
+              // A head-time rejection that closes never waits for the body: answer
+              // now (the client may not have sent it, e.g. after `Expect`).
+              case H1Transport.InboundHeadRejected(status, reason) =>
+                H1ResponseWriter.writeError(output, status, reason)
+                alive = false
+              case H1Transport.InboundRequests(requests)           =>
+                var index = 0
+                while (index < requests.length && alive && !cancelRequest.expired.get()) {
+                  alive = handleAndRespond(requests(index), decisions.poll(), output, writeBuffer, peer, peerTrusted)
+                  index += 1
+                }
+                if (cancelRequest.expired.get()) alive = false
             }
-            if (cancelRequest.expired.get()) alive = false
-        }
-      } finally cancelRequest.cancel()
+          if (connState.isInFlight) connState.finishRequest(draining.get())
+        } finally cancelRequest.cancel()
+      }
     }
   }
 
@@ -422,7 +526,9 @@ final class H1Transport[Ctx](
     queue: java.util.ArrayDeque[HeadOutcome],
     bodySink: H1MachineSink,
     secure: Boolean,
+    connState: ConnectionState,
   ): BodyPolicy = {
+    if (draining.get() || !connState.enterRequest()) return BodyPolicy.Discard
     val outcome =
       try
         if (h1head.method == "CONNECT")
@@ -577,7 +683,7 @@ final class H1Transport[Ctx](
           if (close) {
             H1ResponseWriter.writeError(output, response.status.code, response.status.text)
             false
-          } else H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer)
+          } else H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer, draining.get())
         case HeadDecision.Serve(_, _)             =>
           val body     =
             if (h1request.body.isEmpty) {
@@ -601,7 +707,7 @@ final class H1Transport[Ctx](
               dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
                 dispatch.dispatch(request, outcome.decision),
               )
-          H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer)
+          H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer, draining.get())
       }
     } catch {
       case NonFatal(e) =>
@@ -694,8 +800,8 @@ final class H1Transport[Ctx](
               )
             responseStarted = true
             val keepAlive        =
-              H1ResponseWriter.writeResponse(method, requestForWriter, response, output, writeBuffer) &&
-                !decoder.poisoned
+              H1ResponseWriter.writeResponse(method, requestForWriter, response, output, writeBuffer, draining.get()) &&
+                !decoder.poisoned && !draining.get()
             if (forwardsBody && keepAlive && !cursor.isEnded) {
               // Response bytes are already on the wire; a drain failure can
               // only close the connection, never emit a trailing error response.
@@ -708,7 +814,15 @@ final class H1Transport[Ctx](
           if (close) {
             H1ResponseWriter.writeError(output, response.status.code, response.status.text)
             false
-          } else H1ResponseWriter.writeResponse(method, H1Transport.emptyRequest(method), response, output, writeBuffer)
+          } else
+            H1ResponseWriter.writeResponse(
+              method,
+              H1Transport.emptyRequest(method),
+              response,
+              output,
+              writeBuffer,
+              draining.get(),
+            )
       }
     } catch {
       case failure: RequestBodyException =>
@@ -843,6 +957,10 @@ final class H1Transport[Ctx](
 }
 
 object H1Transport {
+
+  private val StateIdle: Int     = 0
+  private val StateInFlight: Int = 1
+  private val StateClosing: Int  = 2
 
   private val Continue100: Array[Byte] = "HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1)
 

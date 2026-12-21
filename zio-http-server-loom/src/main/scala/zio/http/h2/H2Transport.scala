@@ -1,5 +1,7 @@
 package zio.http.h2
 
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.util.control.NonFatal
@@ -26,6 +28,7 @@ import zio.http.{
   EngineDispatch,
   HeadDecision,
   Header,
+  InFlightTracker,
   Method,
   Protocol,
   Request,
@@ -50,6 +53,13 @@ final class H2Transport[Ctx](
   private val activeConnectionCount = new AtomicLong(0L)
   private val logger                =
     LoggerProvider.builder.addLogRecordProcessor(new ConsoleLogRecordProcessor).build().get("zio.http.h2.H2Transport")
+
+  // Live connections owned by this transport: drainAll/closeAll iterate this
+  // registry. Entries are added on accept and removed when run() returns.
+  private val connections  = ConcurrentHashMap.newKeySet[H2Connection]()
+  private val draining     = new AtomicBoolean(false)
+  private val forceClosing = new AtomicBoolean(false)
+  private val inFlight     = new InFlightTracker()
 
   private val http2Config = connector.protocol match {
     case Protocol.H1C()          => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
@@ -77,13 +87,49 @@ final class H2Transport[Ctx](
         val bound    = listener.start()
         BoundConnectorHandle(
           BoundConnector(BoundAddress.Tcp(bound.host, bound.port), connector.protocol),
-          bound.close,
+          () => {
+            try closeAll()
+            finally bound.close()
+          },
           bound.isRunning,
           bound.stopAccepting,
+          () => drainAll(),
+          timeout => awaitQuiescent(timeout),
         )
       case BindAddress.Unix(path)      =>
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)
     }
+
+  /** Block up to `timeout` for in-flight connections to settle. */
+  def awaitQuiescent(timeout: Duration): Boolean = inFlight.awaitEmpty(timeout)
+
+  /**
+   * Graceful drain of every owned connection: each emits GOAWAY(NO_ERROR) with
+   * the real highest processed stream id and closes once quiescent. Best-effort
+   * per connection; connections accepted during drain are drained immediately.
+   */
+  def drainAll(): Unit = {
+    draining.set(true)
+    val iterator = connections.iterator()
+    while (iterator.hasNext) {
+      try iterator.next().drain()
+      catch { case NonFatal(_) => () }
+    }
+  }
+
+  /**
+   * Force-close of every owned connection: parked flow and frame waiters fail
+   * fast instead of parking to their deadlines. Best-effort per connection;
+   * connections accepted during force-close are closed immediately.
+   */
+  def closeAll(): Unit = {
+    forceClosing.set(true)
+    val iterator = connections.iterator()
+    while (iterator.hasNext) {
+      try iterator.next().closeNow()
+      catch { case NonFatal(_) => () }
+    }
+  }
 
   private def tlsConfig =
     connector.protocol match {
@@ -104,9 +150,11 @@ final class H2Transport[Ctx](
    */
   private[http] def serveAccepted(conn: AcceptedConnection): Unit = {
     if (conn.secure && conn.negotiatedAlpn != Some("h2")) return
-    val input  = conn.input
-    val output = conn.output
-    val peer   = conn.peer
+    val input                    = conn.input
+    val output                   = conn.output
+    val peer                     = conn.peer
+    var connection: H2Connection = null
+    inFlight.enter()
     activeConnectionCount.incrementAndGet()
     activeConnections.add(1L, "protocol" -> protocolName)
     try {
@@ -117,20 +165,22 @@ final class H2Transport[Ctx](
       // connection-stable: decide once per connection so the
       // per-request path never re-parses the peer IP.
       val peerTrusted    = dispatch.isPeerTrusted(peer)
-      val connection     =
-        new H2Connection(
-          input = input,
-          output = output,
-          maxConcurrentStreams = http2Config.maxConcurrentStreams,
-          flowController = flowController,
-          hpackCodec = hpackCodec,
-          localSettings = Some(localSettings),
-          maxHeaderListSize = http2Config.maxHeaderListSize,
-          idleTimeoutMs = H2ConnectionControl.idleTimeoutMs(connector),
-          requestTimeoutMs = connector.requestTimeoutMs,
-          headerTimeoutMs = connector.headerTimeoutMs,
-          readBufferSize = connector.readBufferBytes,
-        )
+      connection = new H2Connection(
+        input = input,
+        output = output,
+        maxConcurrentStreams = http2Config.maxConcurrentStreams,
+        flowController = flowController,
+        hpackCodec = hpackCodec,
+        localSettings = Some(localSettings),
+        maxHeaderListSize = http2Config.maxHeaderListSize,
+        idleTimeoutMs = H2ConnectionControl.idleTimeoutMs(connector),
+        requestTimeoutMs = connector.requestTimeoutMs,
+        headerTimeoutMs = connector.headerTimeoutMs,
+        readBufferSize = connector.readBufferBytes,
+      )
+      connections.add(connection)
+      if (forceClosing.get()) connection.closeNow()
+      else if (draining.get()) connection.drain()
       connection.run(stream => handleStream(stream, flowController, hpackCodec, connection, peer, peerTrusted))
     } catch {
       case e: Throwable =>
@@ -142,6 +192,8 @@ final class H2Transport[Ctx](
           "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
         )
     } finally {
+      if (connection != null) connections.remove(connection)
+      inFlight.exit()
       activeConnectionCount.decrementAndGet()
       activeConnections.add(-1L, "protocol" -> protocolName)
     }
