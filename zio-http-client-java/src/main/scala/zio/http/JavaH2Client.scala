@@ -49,12 +49,15 @@ class JavaH2Client(
    */
   private lazy val httpClient: HttpClient = httpClient0
 
-  def send(request: Request): Response =
-    Redirects.follow(request, config, sendRaw)
+  def send(request: Request): Response = {
+    val response = Redirects.follow(request, config, sendRaw)
+    ClientDecompression.decodeBuffered(request, response, config)
+  }
 
   /** Single-hop exchange; redirects are handled by [[Redirects.follow]]. */
   private[http] def sendRaw(request: Request): Response = {
-    val javaRequest  = toJavaRequest(request)
+    val outgoing     = ClientDecompression.withAcceptEncoding(request, config)
+    val javaRequest  = toJavaRequest(outgoing)
     val javaResponse = httpClient.send(javaRequest, JavaH2Client.boundedByteArrayHandler(config.maxResponseBodySize))
 
     val response = toResponse(javaResponse)
