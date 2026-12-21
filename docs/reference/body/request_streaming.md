@@ -234,7 +234,9 @@ cap.
   written before the handler pulls the body, unless the head is rejected with
   connection close (for example an over-limit declared body); a non-closing
   rejection such as `404` still sends the interim and discards the body.
-- Request trailers are validated and dropped on both protocols, as before.
+- Request trailers are validated and dropped on both protocols, as before;
+  handlers do not receive them (decision A,
+  `docs/plans/issues/request-trailers.md`).
 
 ## Migration
 

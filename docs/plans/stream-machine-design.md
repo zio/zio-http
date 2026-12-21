@@ -371,8 +371,9 @@ Commands:
 8. **Time.** Request/idle/body/header deadlines are driver-owned. A pure
    machine has no clock, by design.
 9. **Trailer forwarding.** H1 validates and emits trailers, but the current
-   `Request` model has nowhere to put them; the transport drops them. That is
-   unchanged.
+   `Request` model has nowhere to put them; the transport drops them and
+   handlers do not receive request trailers (decision A,
+   `docs/plans/issues/request-trailers.md`). That is unchanged.
 10. **H2 RST tolerance bookkeeping.** Tolerating WINDOW_UPDATE/RST on a
     previously opened but removed stream needs `highestStreamId`; a per-stream
     machine cannot know whether a stream ever existed.
@@ -447,10 +448,11 @@ H2 request bodies now stream by default through `H2RequestBody` and
 Filed as issue notes, each stating scope, why it is deferred and what would
 have to change:
 
-- `docs/plans/issues/h2-receive-window-violation-across-streams.md` — wire-level
-  test of the connection receive-window violation with many live streams.
 - `docs/plans/issues/h1-demand-gating.md` — make `H1StreamMachine.demand` the
   actual read-size contract.
+- `docs/plans/issues/request-trailers.md` — decision A: keep validating and
+  dropping request trailers; handlers do not receive them (revisit with option
+  B first if a concrete use case appears).
 
 Two behaviours are documented rather than deferred because they are
 intentional: H1's connection-fatal framing errors (single implicit stream) and
