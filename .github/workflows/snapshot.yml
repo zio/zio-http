@@ -14,8 +14,14 @@ env:
     -XX:ReservedCodeCacheSize=1G -XX:NonProfiledCodeHeapSize=512m
     -Dfile.encoding=UTF-8
 jobs:
+  # Required gate: the full Performance gate workflow (smoke, H2 load cells, mixed
+  # soak, thresholds) must pass before any snapshot is published. Any failure
+  # skips publishSnapshot.
+  perf:
+    uses: ./.github/workflows/perf.yml
   publishSnapshot:
     name: Publish Snapshot
+    needs: perf
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

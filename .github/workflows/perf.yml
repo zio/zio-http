@@ -1,8 +1,10 @@
 name: Performance gate
 
-# Scheduled/manual performance regression gate. The e2e harnesses and the
-# H2_LOAD_FULL / H2_SOAK_MINUTES cells live outside the default JVM test run;
-# this workflow pins their stable thresholds and publishes the tables.
+# Performance regression gate for the e2e harnesses and the H2_LOAD_FULL /
+# H2_SOAK_MINUTES cells that live outside the default JVM test run. It runs on
+# every push to v4.x, weekly, on manual dispatch, on pull requests labelled
+# `perf`, and as a reusable workflow (workflow_call) so snapshot publishing can
+# require it before publishing. Pin its stable thresholds and publish the tables.
 # See docs/reference/h1-load-harness.md ("Performance regression gate").
 
 env:
