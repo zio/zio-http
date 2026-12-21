@@ -18,21 +18,8 @@ package zio.http.endpoint
 import scala.quoted.*
 import zio.blocks.combinators.Unions
 import zio.blocks.endpoint.{Alternator, AuthType, CodecKind, Endpoint, HttpCodec}
-import zio.http.{
-  Body,
-  Client,
-  Halt,
-  Handler,
-  Headers,
-  QueryParams,
-  Request,
-  Response,
-  ResultType,
-  Route,
-  Status,
-  URL,
-  Version,
-}
+import zio.blocks.mediatype.MediaType
+import zio.http.{Body, Client, Handler, Headers, QueryParams, Request, Response, ResultType, Route, URL, Version}
 import zio.http.ResultType._
 
 /**
@@ -46,7 +33,11 @@ import zio.http.ResultType._
  * Current, tested behavior (see `.omo/notepads/endpoint-blocks/decisions.md`):
  *   - `.implement`: the handler receives the complete `Input` value and returns
  *     `F[Err | Output]`, dispatched across effect types by the
- *     [[EndpointResultHandler]] TC.
+ *     [[EndpointResultHandler]] TC. The endpoint's `auth` codec is enforced on
+ *     dispatch; a decoded credential can be taken as a handler parameter of the
+ *     auth requirement type. Route path variables are threaded from the route's
+ *     `RoutePattern`: a handler may take the whole `PathInput` or (when
+ *     `PathInput` is a case class) project its fields by name and type.
  *   - Partial parameter application (handler declaring a SUBSET of Input fields
  *     matched by name+type) and the `.unused` marker's 4-combination warning
  *     logic are NOT implemented on Scala 3: the intended inline macro is
@@ -66,6 +57,13 @@ extension [PathInput, Input, Err, Output, Auth <: AuthType](
    * `F[Err | Output]`. This single method (no overloads per effect type) is
    * dispatched by the `resultHandler` TC across all effect types `F[_]` (ZIO,
    * IO, Try, Identity, custom monads).
+   *
+   * The route's `PathInput` is threaded from the route's `RoutePattern`: a
+   * handler parameter whose type is `PathInput` receives the whole extracted
+   * path value, and when `PathInput` is a case class a parameter matching a
+   * field name and type receives that field. `Request` / `Scope`, auth
+   * credentials, and `Context` requirements can be mixed with input and path
+   * parameters in any order.
    *
    * Partial application (handler declaring a SUBSET of Input fields matched by
    * name+type) and `.unused` warning emission are NOT implemented on Scala 3:
@@ -93,9 +91,23 @@ extension [PathInput, Input, Err, Output, Auth <: AuthType](
    *
    * The request is fully rendered from `pathInput` plus `input` via
    * [[EndpointBridge.buildRequest]]: method from the endpoint, path from
-   * `RoutePattern.format`, query params, headers (including `Content-Type`),
-   * and JSON body bytes. The response is decoded against the error/output
-   * codecs and merged into the union using zio-blocks' [[Unions]] machinery.
+   * `RoutePattern.format`, query params, headers, `Content-Type` from the
+   * chosen request media type, `Accept` listing the declared response media
+   * types, and body bytes. The response is decoded against the error/output
+   * codecs using the declared statuses and 2xx range matching, and merged into
+   * the union using zio-blocks' [[Unions]] machinery.
+   *
+   * '''Authentication limitation:''' `.call` does NOT encode the endpoint's
+   * `auth` codec into the outgoing request. Credentials must be supplied by the
+   * caller, typically by wrapping `client` in a [[zio.http.ClientMiddleware]]
+   * or custom [[zio.http.Client]] that injects the required `Authorization` (or
+   * custom auth) header/query parameter before forwarding `send`. If the server
+   * rejects the request with the endpoint's auth failure response (the
+   * configured `unauthorizedStatus` with a challenge or empty body), `.call`
+   * throws an [[IllegalArgumentException]] explaining that credentials must be
+   * supplied through the client. A typed credential overload is not provided;
+   * use [[EndpointBridge.buildRequestPublic]] if you need the rendered request
+   * before adding credentials.
    */
   def call(client: Client, pathInput: PathInput, input: Input)(using
     unions: Unions.Unions.WithOut[Err, Output, Err | Output],
@@ -110,6 +122,10 @@ extension [Input, Err, Output, Auth <: AuthType](
   /**
    * Invokes a root-path (no path params) endpoint against `client`, returning
    * the decoded `Err | Output` union. Shorthand for `call(client, (), input)`.
+   *
+   * Like the path-parameter overload, this method does NOT encode
+   * `endpoint.auth`; see that overload's Scaladoc for the client-wrapper
+   * credential pattern and the clear error thrown when authentication fails.
    */
   def call(client: Client, input: Input)(using
     unions: Unions.Unions.WithOut[Err, Output, Err | Output],
@@ -124,25 +140,32 @@ extension [Input, Err, Output, Auth <: AuthType](
  */
 private[endpoint] object EndpointBridge {
 
-  /** HTTP status used for successful output responses. */
-  private val okStatus: Status = Status.Ok
-
-  /** HTTP status used for error responses. */
-  private val errorStatus: Status = Status.BadRequest
+  /** Realm used in generated `WWW-Authenticate` challenges. */
+  private val authRealm: String = "Access to the resource"
 
   /**
    * Encodes an `Err | Output` union into a [[Response]], separating it back
    * into `Either[Err, Output]` via the [[Alternator]] and selecting the
-   * matching error/output codec plus status.
+   * matching error/output codec. Statuses declared by `StatusCodec` nodes win;
+   * output defaults to `200 Ok` and error defaults to `400 Bad Request`.
    */
   private def encodeResult[PathInput, Input, Err, Output, Auth <: AuthType](
     endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
     result: Err | Output,
     alternator: Alternator.WithOut[Err, Output, Err | Output],
+    request: Option[Request],
   ): Response =
     alternator.separate(result) match {
-      case Left(err)     => EndpointCodec.encodeResponse(endpoint.error, err, errorStatus)
-      case Right(output) => EndpointCodec.encodeResponse(endpoint.output, output, okStatus)
+      case Left(err)     =>
+        request match {
+          case Some(req) => EndpointCodec.encodeErrorResponseForRequest(endpoint.error, err, req)
+          case None      => EndpointCodec.encodeErrorResponse(endpoint.error, err)
+        }
+      case Right(output) =>
+        request match {
+          case Some(req) => EndpointCodec.encodeResponseForRequest(endpoint.output, output, req)
+          case None      => EndpointCodec.encodeResponse(endpoint.output, output)
+        }
     }
 
   def encodeResultPublic[PathInput, Input, Err, Output, Auth <: AuthType](
@@ -150,37 +173,132 @@ private[endpoint] object EndpointBridge {
     result: Err | Output,
     alternator: Alternator.WithOut[Err, Output, Err | Output],
   ): Response =
-    encodeResult(endpoint, result, alternator)
+    encodeResult(endpoint, result, alternator, None)
+
+  def encodeResultPublic[PathInput, Input, Err, Output, Auth <: AuthType](
+    endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
+    result: Err | Output,
+    alternator: Alternator.WithOut[Err, Output, Err | Output],
+    request: Request,
+  ): Response =
+    encodeResult(endpoint, result, alternator, Some(request))
 
   /**
-   * Server-side dispatch: builds a [[Route]] that decodes requests, runs the
-   * user's handler, and encodes the result back to a [[Response]].
+   * Enforces the endpoint's auth codec against the request. On success returns
+   * the decoded credential (available to the handler as a parameter of the auth
+   * requirement type); on failure returns the failure [[Response]] with the
+   * endpoint's `unauthorizedStatus` verbatim (including the zio-blocks default
+   * `404 NotFound`) and a `WWW-Authenticate` challenge when the scheme is
+   * known.
+   *
+   * `AuthType.Scoped.scopes` is metadata only: this bridge does not enforce
+   * scopes, it only decodes the inner credential codec.
+   */
+  def handleAuth[PathInput, Input, Err, Output, Auth <: AuthType](
+    endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
+    request: Request,
+  ): Either[Response, Any] = {
+    val auth  = endpoint.auth
+    val codec = auth.codec.asInstanceOf[HttpCodec[CodecKind.Request, Any]]
+    EndpointCodec.decodeAuth(codec, request) match {
+      case Right(credential) => Right(credential)
+      case Left(_)           =>
+        val base     = Response(status = auth.unauthorizedStatus)
+        val response = challengeFor(auth) match {
+          case Some(challenge) => base.addHeader("WWW-Authenticate", challenge)
+          case None            => base
+        }
+        Left(response)
+    }
+  }
+
+  /**
+   * Decodes a request input, turning a decode failure into a ready HTTP error
+   * response (`415` for unsupported content types, `400` otherwise) carrying
+   * the descriptive decode error body.
+   */
+  def decodeRequestOrResponse[Input](
+    codec: HttpCodec[CodecKind.Request, Input],
+    request: Request,
+  ): Either[Response, Input] =
+    EndpointCodec.decodeRequestWithStatus(codec, request) match {
+      case Right(value) => Right(value)
+      case Left(error)  => Left(Response.text(error.status, error.message))
+    }
+
+  private def challengeFor(auth: AuthType): Option[String] = auth match {
+    case AuthType.None                      => None
+    case AuthType.Basic                     => Some(s"""Basic realm="$authRealm"""")
+    case AuthType.Bearer                    => Some(s"""Bearer realm="$authRealm"""")
+    case AuthType.Digest                    => Some(s"""Digest realm="$authRealm"""")
+    case _: AuthType.Custom[?]              => None
+    case withStatus: AuthType.WithStatus[?] => challengeFor(withStatus.authType)
+    case scoped: AuthType.Scoped[?]         => challengeFor(scoped.inner)
+    case or: AuthType.Or[?, ?, ?]           =>
+      (challengeFor(or.left), challengeFor(or.right)) match {
+        case (Some(left), Some(right)) => Some(s"$left, $right")
+        case (left @ Some(_), None)    => left
+        case (None, right)             => right
+      }
+  }
+
+  /**
+   * Server-side dispatch: builds a [[Route]] that enforces auth, decodes
+   * requests, runs the user's handler with the route's extracted `PathInput`
+   * and the decoded `Input`, and encodes the result back to a [[Response]].
+   */
+  def implement[PathInput, Input, Err, Output, Auth <: AuthType, F[_]](
+    endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
+    handler: (PathInput, Input) => F[Err | Output],
+    resultHandler: EndpointResultHandler[F],
+    alternator: Alternator.WithOut[Err, Output, Err | Output],
+  ): Route[Any] = {
+    val httpHandler: Handler[Any, PathInput] =
+      Handler.extracted[Any, PathInput] { (request, _, pathInput, _) =>
+        handleAuth(endpoint, request) match {
+          case Left(authFailure) => authFailure
+          case Right(_)          =>
+            decodeRequestOrResponse(endpoint.input, request) match {
+              case Left(decodeFailure) => decodeFailure
+              case Right(input)        =>
+                val userEffect: F[Err | Output] = handler(pathInput, input)
+                val unionResult: Err | Output   = resultHandler.run(userEffect)
+                encodeResult(endpoint, unionResult, alternator, Some(request))
+            }
+        }
+      }
+
+    Route(endpoint.route, httpHandler)
+  }
+
+  /**
+   * Server-side dispatch for handlers that do not consume path variables. The
+   * route's `PathInput` is still extracted by the `RoutePattern` before
+   * dispatch; use the two-argument overload above to receive it.
    */
   def implement[PathInput, Input, Err, Output, Auth <: AuthType, F[_]](
     endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
     handler: Input => F[Err | Output],
     resultHandler: EndpointResultHandler[F],
     alternator: Alternator.WithOut[Err, Output, Err | Output],
-  ): Route[Any] = {
-    val handlerFn: Request => Response | Halt = { request =>
-      EndpointCodec.decodeRequest(endpoint.input, request) match {
-        case Left(_)      =>
-          Response.badRequest
-        case Right(input) =>
-          val userEffect: F[Err | Output] = handler(input)
-          val unionResult: Err | Output   = resultHandler.run(userEffect)
-          encodeResult(endpoint, unionResult, alternator)
-      }
-    }
-
-    val httpHandler: Handler[Any, Any] = Handler(handlerFn)
-    Route(endpoint.route, httpHandler)
-  }
+  ): Route[Any] =
+    implement[PathInput, Input, Err, Output, Auth, F](
+      endpoint,
+      (_: PathInput, input: Input) => handler(input),
+      resultHandler,
+      alternator,
+    )
 
   /**
    * Client-side dispatch: builds a [[Request]] from `pathInput` plus `input`,
-   * sends it, and decodes the response into the `Err | Output` union (error
-   * codec first, then output codec) using the [[Alternator]].
+   * sends it, and decodes the response into the `Err | Output` union using the
+   * declared statuses, 2xx range matching, and the [[Alternator]].
+   *
+   * `.call` does NOT encode `endpoint.auth`: credentials must be supplied by
+   * the caller via a [[Client]] wrapper or [[zio.http.ClientMiddleware]] that
+   * adds the required auth header/query. When the server answers with the
+   * endpoint's auth failure response, an [[IllegalArgumentException]] explains
+   * the limitation instead of a confusing body-decode failure.
    */
   def call[PathInput, Input, Err, Output, Auth <: AuthType](
     endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
@@ -191,14 +309,40 @@ private[endpoint] object EndpointBridge {
   ): Err | Output = {
     val request  = buildRequest(endpoint, pathInput, input)
     val response = client.send(request)
+    if (isAuthFailure(endpoint, response))
+      throw new IllegalArgumentException(
+        "Endpoint requires authentication, but .call does not encode endpoint.auth credentials. " +
+          "Supply credentials by wrapping the Client (for example via ClientMiddleware or a custom " +
+          "Client that adds the required Authorization/auth header or query parameter in send), " +
+          "or build the request with EndpointBridge.buildRequestPublic before adding credentials.",
+      )
     decodeResponse(endpoint, response, alternator)
   }
+
+  private def isAuthFailure[PathInput, Input, Err, Output, Auth <: AuthType](
+    endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
+    response: Response,
+  ): Boolean = {
+    val auth = endpoint.auth
+    hasAuth(auth) &&
+    response.status == auth.unauthorizedStatus &&
+    (response.headers.rawGet("WWW-Authenticate").isDefined || response.body.isEmpty)
+  }
+
+  private def hasAuth(auth: AuthType): Boolean =
+    auth match {
+      case AuthType.None                      => false
+      case withStatus: AuthType.WithStatus[?] => hasAuth(withStatus.authType)
+      case scoped: AuthType.Scoped[?]         => hasAuth(scoped.inner)
+      case _                                  => true
+    }
 
   /**
    * Builds an outgoing [[Request]] from `EndpointCodecWalker.decompose` output:
    * method from the endpoint, path from `RoutePattern.format` (never
-   * `URL.root`), query string from the decomposed query params, headers
-   * (including `Content-Type` from the body media type), and JSON body bytes
+   * `URL.root`), query string from the decomposed query params, headers, the
+   * `Content-Type` chosen from the request body codec's media types, an
+   * `Accept` header listing the declared response media types, and body bytes
    * from the codec walk.
    *
    * A [[java.lang.IllegalArgumentException]] naming the offending param is
@@ -218,44 +362,67 @@ private[endpoint] object EndpointBridge {
     pathInput: PathInput,
     input: Input,
   ): Request = {
-    val decomposed  = EndpointCodecWalker.decompose(endpoint, pathInput, input) match {
+    val decomposed      = EndpointCodecWalker.decompose(endpoint, pathInput, input) match {
       case Right(value)  => value
       case Left(message) => throw new IllegalArgumentException(message)
     }
-    val baseUrl     = URL.fromPath(decomposed.path)
-    val url         = decomposed.queryParams.foldLeft(baseUrl) { case (acc, (name, value)) =>
+    val baseUrl         = URL.fromPath(decomposed.path)
+    val url             = decomposed.queryParams.foldLeft(baseUrl) { case (acc, (name, value)) =>
       acc.addQueryParams(QueryParams(name -> value))
     }
-    val base        = Request(
+    val base            = Request(
       method = endpoint.route.method,
       url = url,
       headers = Headers.empty,
       body = decomposed.body.getOrElse(Body.empty),
       version = Version.`HTTP/1.1`,
     )
-    val withHeaders = decomposed.headers.foldLeft(base) { case (request, (name, value)) =>
+    val withHeaders     = decomposed.headers.foldLeft(base) { case (request, (name, value)) =>
       request.addHeader(name, value)
     }
-    decomposed.body match {
-      case Some(body) => withHeaders.addHeader("Content-Type", body.contentType.mediaType.fullType)
+    val withContentType = decomposed.body match {
+      case Some(body) => withHeaders.setHeader("Content-Type", body.contentType.mediaType.fullType)
       case None       => withHeaders
     }
+    withContentType.setHeader("Accept", acceptHeaderFor(endpoint))
+  }
+
+  private def acceptHeaderFor[PathInput, Input, Err, Output, Auth <: AuthType](
+    endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
+  ): String = {
+    val outputTypes = EndpointCodec.declaredMediaTypes(endpoint.output)
+    val errorTypes  = EndpointCodec.declaredMediaTypes(endpoint.error)
+    val base        = if (outputTypes.isEmpty) List(MediaType("application", "json")) else outputTypes
+    val combined    = base ++ errorTypes
+    val seen        = scala.collection.mutable.LinkedHashSet.empty[String]
+    combined.flatMap { mediaType =>
+      val key = mediaType.fullType.toLowerCase
+      if (seen.add(key)) Some(mediaType.fullType) else None
+    }
+      .mkString(", ")
   }
 
   /**
-   * Decodes a [[Response]] into the union: on a 2xx status the output codec is
-   * used, otherwise the error codec, and the value is combined into the union
-   * via the [[Alternator]].
-   *
-   * For simplicity, this PoC checks against `Status.Ok` only; a richer
-   * implementation would examine the full 2xx range via status codes.
+   * Decodes a [[Response]] into the union. A declared output status selects the
+   * output codec; otherwise a declared error status selects the error codec;
+   * otherwise any 2xx status selects output and every other status selects the
+   * error codec. The decoded value is combined into the union via the
+   * [[Alternator]].
    */
   private def decodeResponse[PathInput, Input, Err, Output, Auth <: AuthType](
     endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
     response: Response,
     alternator: Alternator.WithOut[Err, Output, Err | Output],
-  ): Err | Output =
-    if (response.status == Status.Ok)
+  ): Err | Output = {
+    val status         = response.status
+    val outputStatuses = EndpointCodec.responseStatuses(endpoint.output).getOrElse(Nil)
+    val errorStatuses  = EndpointCodec.responseStatuses(endpoint.error).getOrElse(Nil)
+    val isOutput       =
+      if (outputStatuses.contains(status)) true
+      else if (errorStatuses.contains(status)) false
+      else status.isSuccess
+
+    if (isOutput)
       EndpointCodec.decodeResponse(endpoint.output, response) match {
         case Right(output) => alternator.combine(Right(output))
         case Left(message) => throw new RuntimeException(s"Failed to decode endpoint output: $message")
@@ -265,4 +432,5 @@ private[endpoint] object EndpointBridge {
         case Right(err)    => alternator.combine(Left(err))
         case Left(message) => throw new RuntimeException(s"Failed to decode endpoint error: $message")
       }
+  }
 }
