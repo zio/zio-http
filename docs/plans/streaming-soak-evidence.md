@@ -150,6 +150,45 @@ versus `114.28 ms` in `h2-streaming-body-evidence.md`; this is reproducible
 across three runs on this tree and is recorded as measured, without tuning or
 masking. (Allocation/peak numbers are within ~1% of the earlier record.)
 
+### Why `/buffered` p50 differs from the earlier record
+
+A clean A/B was run on the same host/JDK/flags, fresh process each, alternating
+order, two runs per side. (Note: `dafd5c5d` is the #4572 merge itself, so A is
+its parent `377af60a06bb`; B is current `v4.x` `427fedb72d88`.)
+
+| side | revision | run | `/buffered` p50 / p99 | `/stream` p50 / p99 | buffered alloc / peak | stream alloc / peak |
+|---|---|---|---:|---:|---:|---:|
+| A (pre-#4572) | `377af60a06bb` | A1 | 480.76 / 524.10 ms | 262.10 / 278.92 ms | 50.33 / 51.64 MB | 40.30 / 40.95 MB |
+| A (pre-#4572) | `377af60a06bb` | A2 | 479.97 / 501.96 ms | 262.51 / 288.93 ms | 50.32 / 51.70 MB | 40.29 / 40.87 MB |
+| B (current v4.x) | `427fedb72d88` | B1 | 479.77 / 520.68 ms | 259.73 / 277.20 ms | 50.32 / 51.66 MB | 40.29 / 40.83 MB |
+| B (current v4.x) | `427fedb72d88` | B2 | 480.04 / 487.95 ms | 257.56 / 272.45 ms | 50.34 / 51.88 MB | 40.28 / 40.78 MB |
+
+- **Not #4572.** The A/B difference on `/buffered` is noise (`479.97–480.76`
+  vs `479.77–480.04 ms`; allocations/peaks match within sample noise). #4572
+  only changes `H2RequestBody.readAll()` (prefetch accumulator). The 10 MiB
+  harness declares `content-length: 10485760`, above
+  `Connector.DefaultPrefetchThresholdBytes` (64 KiB), so
+  `BodyDeliveryPolicy.shouldPrefetch` is false; `H2Transport` takes the
+  streaming branch (`cursor = bodyReader(...)`, `BodyStream.streamed(() =>
+  cursor.next(), ...)`) and never calls `readAll()`. The `/buffered` handler's
+  `Body.toChunk` goes through `RequestBodyChunkStream.collectChunks()` pulling
+  `H2RequestBody.next()` (the pull path); `readAll()`'s sole call site in the
+  codebase is the prefetch branch in `H2Transport.scala:235`.
+- **Not a harness or option change.** The harness blob
+  (`0da9a7affd3aed20c6bfa38db584d2e6f11078dc`) is identical at PR #4558's head
+  `3e5a2e6e`, its merge `5bf3150e`, `377af60a`, and `427fedb72`; the documented
+  command and flags are unchanged (`--bytes 10485760 --iterations 20
+  --warmup 3`, default `measure` mode, `-Xmx1g`). Production sources on PR
+  #4558's branch base `bc43cac9` also match the merged pre-#4572 source for the
+  body/H2 files (as do the harness blob and build file).
+- **Earlier row is not reproducible on this host.** With identical harness,
+  options, and pre-#4572 source, `/buffered` p50 is ~480 ms here rather than
+  114.28 ms; `/stream` (~262 ms) and allocation/peaks match both records. Treat
+  the earlier `/buffered` latency as an incomparable/unreproduced environment
+  observation, not a regression from #4572. No production code change is
+  warranted from this evidence; re-checking on the host that produced 114 ms
+  would be needed to explain the original number.
+
 ### Hard bound: 128 MiB body through `-Xmx64m`
 
 ```text
@@ -193,6 +232,8 @@ isolation.
      stack trace); immediate reruns 1 and 3 succeeded with the same numbers.
      Log: `/home/user/.oc2-data/tmp/opencode/stream-soak/h2-stream-measure-1g-rerun.txt`.
   2. `/buffered` p50 is ~479 ms on this tree vs 114.28 ms in the earlier
-     harness doc, as noted above. No production or harness code was modified.
+     harness doc; the A/B above shows this is not caused by #4572, a harness
+     change, or option change, and the earlier latency row is not reproducible
+     on this host. No production or harness code was modified.
 
 Logs for all runs are under `/home/user/.oc2-data/tmp/opencode/stream-soak/`.
