@@ -1,5 +1,6 @@
 package zio.http
 
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -36,6 +37,7 @@ import javax.net.ssl.SSLSocket
 class LoomH2ClientDriver(
   config: ClientConfig,
   sslContextOverride: Option[SSLContext],
+  dnsResolver: ClientDnsResolver = ClientDnsResolver.system,
 ) extends Client {
 
   // Fail fast (MINOR-4): structured TLS material is loaded and parsed here so
@@ -117,9 +119,7 @@ class LoomH2ClientDriver(
 
   private def sendTls(host: String, port: Int, request: Request): Response = {
     val context = ClientTlsSupport.resolveContext(config.tls, sslContextOverride)
-    val raw     = new Socket()
-    raw.connect(new InetSocketAddress(host, port), connectTimeoutMillis())
-    raw.setSoTimeout(requestTimeoutMillis())
+    val raw     = connectPlain(host, port)
     val socket  = context.getSocketFactory.createSocket(raw, host, port, true).asInstanceOf[SSLSocket]
     try {
       socket.setSSLParameters(ClientTlsSupport.alpnParameters(config.alpn.alpnProtocols, config.tls, context))
@@ -171,21 +171,8 @@ class LoomH2ClientDriver(
       case None          => JavaH2Client.h11(config)
     }
 
-  private def connectPlain(host: String, port: Int): Socket = {
-    val socket = new Socket()
-    socket.connect(new InetSocketAddress(host, port), connectTimeoutMillis())
-    socket.setSoTimeout(requestTimeoutMillis())
-    socket
-  }
-
-  private def connectTimeoutMillis(): Int =
-    clampMillis(config.effectiveConnectTimeout.toMillis)
-
-  private def requestTimeoutMillis(): Int =
-    clampMillis(config.effectiveRequestTimeout.toMillis)
-
-  private def clampMillis(millis: Long): Int =
-    math.min(math.max(millis, 1L), Int.MaxValue.toLong).toInt
+  private def connectPlain(host: String, port: Int): Socket =
+    ClientConnectSupport.connect(config, dnsResolver, host, port)
 
   private def closeQuietly(socket: Socket): Unit =
     if (socket != null) {
@@ -209,4 +196,12 @@ object LoomH2ClientDriver {
    */
   def apply(config: ClientConfig, sslContext: SSLContext): LoomH2ClientDriver =
     new LoomH2ClientDriver(config, Some(sslContext))
+
+  /** Test/ops seam: inject a custom DNS resolver (defaults to system DNS). */
+  def apply(config: ClientConfig, resolver: ClientDnsResolver): LoomH2ClientDriver =
+    new LoomH2ClientDriver(config, None, resolver)
+
+  /** Test/ops seam: inject both a custom SSLContext and DNS resolver. */
+  def apply(config: ClientConfig, sslContext: SSLContext, resolver: ClientDnsResolver): LoomH2ClientDriver =
+    new LoomH2ClientDriver(config, Some(sslContext), resolver)
 }
