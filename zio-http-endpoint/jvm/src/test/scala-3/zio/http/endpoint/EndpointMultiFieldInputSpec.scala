@@ -25,10 +25,9 @@ import zio.http.{Headers, Method, Path, Request, Status, URL, Version}
 /**
  * Multi-field `Input`, `.implement`-d with a handler taking the FULL input.
  *
- * This is the "safe baseline" per this module's known limitations (see
- * `.omo/notepads/endpoint-blocks/decisions.md`): Scala 3's partial-parameter
- * macro is NOT implemented, so the handler always declares the complete `Input`
- * case class here, never a subset.
+ * A handler may also declare a subset of the case-class fields matched by name
+ * and type; this baseline keeps the full-`Input` shape to complement the
+ * partial-application coverage in `EndpointPartialApplicationSpec`.
  *
  * All three fields are carried in a single JSON request body (rather than split
  * across path/query/body) because `EndpointCodec.decodeRequest` currently only

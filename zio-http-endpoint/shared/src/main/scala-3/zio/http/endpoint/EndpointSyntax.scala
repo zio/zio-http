@@ -45,20 +45,23 @@ import zio.http.ResultType._
  * own [[Unions]] machinery via [[Alternator.fromUnions]].
  *
  * Current, tested behavior (see `.omo/notepads/endpoint-blocks/decisions.md`):
- *   - `.implement`: the handler receives the complete `Input` value and returns
- *     `F[Err | Output]`, dispatched across effect types by the
+ *   - `.implement`: the handler receives either the complete `Input` value or a
+ *     subset of the fields of a case-class `Input`, matched by parameter name
+ *     and type. A field typed [[Unused]] may be consumed as `Unused[A]` or as
+ *     its unwrapped `A` value. `Request` / `Scope` parameters are injected from
+ *     the runtime, route `PathInput` values are threaded from the route's
+ *     `RoutePattern` (whole value or case-class field projection), a decoded
+ *     auth credential can be taken as a parameter of the auth requirement type,
+ *     and any other nominal-typed parameter is a `Context` requirement. The
+ *     handler returns `F[Err | Output]`, dispatched across effect types by the
  *     [[EndpointResultHandler]] TC. The endpoint's `auth` codec is enforced on
- *     dispatch; a decoded credential can be taken as a handler parameter of the
- *     auth requirement type. Route path variables are threaded from the route's
- *     `RoutePattern`: a handler may take the whole `PathInput` or (when
- *     `PathInput` is a case class) project its fields by name and type.
- *   - Partial parameter application (handler declaring a SUBSET of Input fields
- *     matched by name+type) and the `.unused` marker's 4-combination warning
- *     logic are NOT implemented on Scala 3: the intended inline macro is
- *     blocked by a quoted type-parameter inference issue (the macro context
- *     cannot infer `Input: Type` when called from an extension method with
- *     implicit type parameters). [[Unused]] exists as a type only, with no
- *     compile-time effect.
+ *     dispatch. An exact `Input` (or `PathInput`) field-name match takes
+ *     precedence over an auth credential of the same type; request the
+ *     credential with a parameter name that does not match a field.
+ *   - `.unused` markers on case-class `Input` fields drive the four-combination
+ *     compile-time warning logic documented on [[Unused]]: plain unused fields
+ *     warn, marked unused fields are silent, and marked fields actually
+ *     consumed by the handler warn that the marker is stale.
  */
 extension [PathInput, Input, Err, Output, Auth <: AuthType](
   endpoint: Endpoint[PathInput, Input, Err, Output, Auth]
@@ -67,24 +70,22 @@ extension [PathInput, Input, Err, Output, Auth <: AuthType](
   /**
    * Turns this endpoint into a [[Route]] backed by a user-provided handler.
    *
-   * The handler receives the complete `Input` value and returns
-   * `F[Err | Output]`. This single method (no overloads per effect type) is
-   * dispatched by the `resultHandler` TC across all effect types `F[_]` (ZIO,
-   * IO, Try, Identity, custom monads).
+   * The handler may take the complete `Input` value, or (when `Input` is a case
+   * class) a subset of its fields matched by parameter name and type. A field
+   * typed [[Unused]] may be consumed as `Unused[A]` or as its unwrapped `A`.
+   * `Request` / `Scope`, auth credentials, and `Context` requirements can be
+   * mixed with input parameters in any order. Route `PathInput` values are
+   * threaded from the route's `RoutePattern`: a parameter typed `PathInput`
+   * receives the whole extracted value, and a case-class `PathInput` field can
+   * be projected by name and type. The handler returns `F[Err | Output]`; this
+   * single method (no overloads per effect type) is dispatched by the
+   * `resultHandler` TC across all effect types `F[_]` (ZIO, IO, Try, Identity,
+   * custom monads).
    *
-   * The route's `PathInput` is threaded from the route's `RoutePattern`: a
-   * handler parameter whose type is `PathInput` receives the whole extracted
-   * path value, and when `PathInput` is a case class a parameter matching a
-   * field name and type receives that field. `Request` / `Scope`, auth
-   * credentials, and `Context` requirements can be mixed with input and path
-   * parameters in any order.
-   *
-   * Partial application (handler declaring a SUBSET of Input fields matched by
-   * name+type) and `.unused` warning emission are NOT implemented on Scala 3:
-   * the intended inline macro is blocked by a quoted type-parameter inference
-   * issue (see the type-level Scaladoc above and
-   * `.omo/notepads/endpoint-blocks/decisions.md`). Today the whole `Input`
-   * value is passed to the handler as-is.
+   * Unconsumed plain `Input` fields emit a compile-time warning, and consumed
+   * fields marked with `.unused` emit a warning that the marker is stale (see
+   * [[Unused]] for all four combinations). A handler taking the complete
+   * `Input` value suppresses per-field warnings.
    */
   transparent inline def implement[F[_]](inline handler: Any)(using
     resultHandler: EndpointResultHandler[F],

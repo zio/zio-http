@@ -15,19 +15,14 @@
  */
 package zio.http.endpoint
 
+import zio.blocks.schema.Schema
+import zio.blocks.typeid.{Owner, TypeId}
+
 /**
  * Marker for endpoint input fields that are intentionally unused.
  *
- * '''Internal only''': `Unused` and its companion are `private[endpoint]`. This
- * type is reserved for future `.implement` unused-field-warning support and
- * currently has no runtime or compile-time effect. It is not part of the public
- * API and cannot be referenced from outside the `zio.http.endpoint` package.
- *
- * Mirrors `zio.blocks.endpoint.PathVar.Ignored` pattern: used at the INPUT
- * schema level to annotate a field that the developer has explicitly marked as
- * not consumed by the handler.
- *
- * Intended future usage (not yet functional):
+ * Use it as the type of a field in an endpoint's `Input` case class to tell the
+ * `.implement` macro that a handler intentionally does not consume that field:
  * {{{
  * case class MyInput(
  *   userId: Int,
@@ -35,22 +30,59 @@ package zio.http.endpoint
  * )
  * }}}
  *
- * Four combinations of (isMarked, consumed) would emit warnings:
- *   - plain, unconsumed -> "field X was defined but never used"
+ * A field can also be marked with the `.unused` extension syntax:
+ * {{{
+ * import zio.http.endpoint.*
+ *
+ * case class MyInput(userId: Int, debugFlag: Unused[Boolean] = false.unused)
+ * }}}
+ *
+ * The marker is a schema wrapper around `A`: it encodes and decodes exactly as
+ * `A` on the wire, and [[Unused#value]] exposes the wrapped value.
+ *
+ * `.implement` emits four `(isMarked, consumed)` diagnostic combinations for
+ * the fields of a case-class `Input` when the handler consumes a subset of
+ * fields by name:
+ *   - plain, unconsumed -> warning "field X was defined but never used"
  *   - plain, consumed -> no warning (normal)
  *   - marked, unconsumed -> no warning (suppressed)
- *   - marked, consumed -> "field X was marked .unused but is referenced" (lint)
+ *   - marked, consumed -> warning "field X was marked .unused but is
+ *     referenced"
+ *
+ * A handler parameter consuming a marked field may declare either the field's
+ * declared `Unused[A]` type or the unwrapped `A` type; the latter is projected
+ * through `.value` at runtime.
  */
-private[endpoint] sealed trait Unused[A] {
-  def value: A
-}
+final case class Unused[A](value: A)
 
-private[endpoint] object Unused {
-  def apply[A](a: A): Unused[A] = new Unused[A] {
-    def value = a
+object Unused {
+
+  /**
+   * Derives the wire schema of [[Unused]] by delegating to the wrapped value's
+   * schema, so a marked field has exactly the same representation as `A`.
+   *
+   * The derived schema's `TypeId` is per-element (its name embeds the wrapped
+   * type's `TypeId`), so `Unused[Boolean]` and `Unused[Int]` in the same
+   * `Input` do not collide in schema registries or generated OpenAPI
+   * components.
+   */
+  given schema[A](using element: Schema[A]): Schema[Unused[A]] = {
+    val elementId = element.reflect.typeId
+    val typeId    = TypeId
+      .nominal[Any](s"Unused[${elementId.toString}]", Owner.fromPackagePath("zio.http.endpoint"))
+      .asInstanceOf[TypeId[Unused[A]]]
+    element.transform(Unused(_), _.value)(using typeId)
   }
 
   implicit final class UnusedOps[A](a: A) {
     def unused: Unused[A] = Unused(a)
   }
+}
+
+/**
+ * Marks a value as intentionally unused when placed in an endpoint `Input`
+ * field. Available after `import zio.http.endpoint.*`.
+ */
+extension [A](a: A) {
+  def unused: Unused[A] = Unused(a)
 }
