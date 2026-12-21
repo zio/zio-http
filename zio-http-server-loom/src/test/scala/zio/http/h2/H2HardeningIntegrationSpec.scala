@@ -29,6 +29,7 @@ import zio.http.{
   Handler,
   Http2Config,
   LoomServer,
+  NegotiationPolicy,
   Protocol,
   Request,
   Response,
@@ -259,7 +260,14 @@ object H2HardeningIntegrationSpec extends ZIOSpecDefault {
                 alpnProtocols = List("h2", "http/1.1"),
                 alpnPolicy = AlpnPolicy.NegotiateH2Preferred,
               )
-              withLoom(routes, Connector(bind = BindAddress.localhost(0), protocol = Protocol.H2(negotiate))) { port =>
+              withLoom(
+                routes,
+                Connector(
+                  bind = BindAddress.localhost(0),
+                  protocol = Protocol.H2(negotiate),
+                  negotiation = NegotiationPolicy.TlsAlpn,
+                ),
+              ) { port =>
                 ZIO.attemptBlocking {
                   // Wire proof the ALPN list came from config: h2 negotiated…
                   val negotiated           = handshakeOnly(port, Array("h2"))

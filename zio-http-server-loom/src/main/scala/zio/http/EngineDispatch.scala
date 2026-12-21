@@ -24,6 +24,9 @@ private[http] final class EngineDispatch[Ctx](
   context: Context[Ctx],
   defectHandler: DefectHandler,
   trustedProxy: TrustedProxyConfig,
+  responseCompression: Option[ResponseCompressionConfig] = None,
+  requestDecompression: RequestDecompression = RequestDecompression.Disabled,
+  maxRequestBodySize: Long = Long.MaxValue,
 ) {
 
   private val routeTree: RouteTree[Route[Ctx]] = EngineDispatch.buildRouteTree(routes)
@@ -54,15 +57,72 @@ private[http] final class EngineDispatch[Ctx](
   /**
    * Runs a pre-matched decision against a fully materialised request (the
    * engine may have applied proxy resolution to it after routing).
+   *
+   * Request decompression runs first, protocol-neutrally: a strict unknown
+   * encoding short-circuits with the helper's `415` response without invoking
+   * the handler; otherwise the decoded body (still lazy, capped by
+   * `min(policy.maxDecompressedSize, connector.maxRequestBodySize,
+   * route.bodyLimit)` for the matched route) is dispatched. Response
+   * compression wraps every response returned here — including route misses,
+   * defects, and decompression rejections — under this connector's own
+   * configuration only.
    */
-  def dispatch(request: Request, decision: HeadDecision[Ctx]): Response =
-    decision match {
-      case HeadDecision.Serve(route, vars)  =>
-        val scope = Scope.global.open()
-        try toResponse(invokeHandler(route, request, vars, scope.scope), request)
-        finally scope.close().orThrow()
-      case HeadDecision.Reject(response, _) =>
-        response
+  def dispatch(request: Request, decision: HeadDecision[Ctx]): Response = {
+    val bodyLimit =
+      decision match {
+        case HeadDecision.Serve(route, _) =>
+          math.min(maxRequestBodySize, route.bodyLimitBytes.getOrElse(Long.MaxValue))
+        case HeadDecision.Reject(_, _)    =>
+          maxRequestBodySize
+      }
+    val prepared  = prepareRequest(request, bodyLimit)
+    val response  =
+      prepared match {
+        case response: Response      =>
+          response
+        case decodedRequest: Request =>
+          decision match {
+            case HeadDecision.Serve(route, vars)  =>
+              val scope = Scope.global.open()
+              try toResponse(invokeHandler(route, decodedRequest, vars, scope.scope), decodedRequest)
+              finally scope.close().orThrow()
+            case HeadDecision.Reject(response, _) =>
+              response
+          }
+      }
+    applyResponseCompression(request, response)
+  }
+
+  /**
+   * Applies only this connector's response-compression configuration. Shared
+   * with the H1 reject path, which writes a route-miss response without
+   * invoking a handler.
+   */
+  def applyResponseCompression(request: Request, response: Response): Response =
+    responseCompression match {
+      case Some(config) => Compression.compressResponse(request, response, config)
+      case None         => response
+    }
+
+  /**
+   * Decodes the request body lazily when this connector enables request
+   * decompression. The decoded body is identity-tracked back to the wire body
+   * through [[BodyForwarding]] so transports still recognise an echoed body as
+   * upload forwarding and stream it instead of draining the raw upload first.
+   * `maxDecompressedBytes` is the effective connector/route body limit, passed
+   * to the core transformer so decompressed output never exceeds the same cap
+   * that bounds the wire body.
+   */
+  private def prepareRequest(request: Request, maxDecompressedBytes: Long): Request | Response =
+    requestDecompression match {
+      case RequestDecompression.Disabled => request
+      case config                        =>
+        Compression.decompressRequest(request, config, maxDecompressedBytes) match {
+          case response: Response => response
+          case decoded: Request   =>
+            val tracked = BodyForwarding.track(decoded.body, request.body)
+            if (tracked eq decoded.body) decoded else decoded.copy(body = tracked)
+        }
     }
 
   /**
@@ -163,13 +223,16 @@ private[http] final class EngineDispatch[Ctx](
     catch {
       // A live body's read failure is an engine-level outcome (413/400, or a
       // dead connection), not a handler defect: the engine maps it itself. It
-      // must not be swallowed into a 500 response.
-      case bodyFailure: RequestBodyException => throw bodyFailure
-      case throwable: Throwable              =>
-        try defectHandler.handleDefect(request, throwable)
-        catch {
-          case _: Throwable => Response.internalServerError
-        }
+      // must not be swallowed into a 500 response. Streaming transformers may
+      // surface the public failure as the cause of a stream wrapper, so unwrap.
+      case throwable: Throwable =>
+        val bodyFailure = EngineDispatch.bodyFailure(throwable)
+        if (bodyFailure ne null) throw bodyFailure
+        else
+          try defectHandler.handleDefect(request, throwable)
+          catch {
+            case _: Throwable => Response.internalServerError
+          }
     }
 
   private def toResponse(result: Any, request: Request): Response =
@@ -193,6 +256,24 @@ private[http] final class EngineDispatch[Ctx](
 }
 
 private[http] object EngineDispatch {
+
+  /**
+   * Finds a public [[RequestBodyException]] on the throwable's cause chain, or
+   * returns `null` when the failure is not a request-body failure. Used by the
+   * transports to map errors raised while a lazily transformed body is pulled
+   * (gzip/deflate decompression, response compression) to the same transport
+   * outcome as a direct cursor failure.
+   */
+  private[http] def bodyFailure(error: Throwable): RequestBodyException = {
+    var current = error
+    while (current != null) {
+      current match {
+        case failure: RequestBodyException => return failure
+        case _                             => current = current.getCause
+      }
+    }
+    null
+  }
 
   private[http] def buildRouteTree[Ctx](routes: Routes[Ctx]): RouteTree[Route[Ctx]] =
     routes.routes.foldLeft(RouteTree.empty[Route[Ctx]]) { (tree, route) =>
