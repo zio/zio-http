@@ -149,23 +149,42 @@ object H2RawClientFixture {
       result
     }
 
-    def roundTrip(method: String, path: String, body: Chunk[Byte], streamId: Int): RawResponse = {
+    def roundTrip(method: String, path: String, body: Chunk[Byte], streamId: Int): RawResponse =
+      roundTripWithHeaders(method, path, Nil, body, streamId)
+
+    def roundTripWithHeaders(
+      method: String,
+      path: String,
+      headers: List[(String, String)],
+      body: Chunk[Byte],
+      streamId: Int,
+      dataChunkSize: Int = Int.MaxValue,
+    ): RawResponse = {
+      val fields =
+        List(
+          HeaderField(":method", method),
+          HeaderField(":path", path),
+          HeaderField(":scheme", "http"),
+          HeaderField(":authority", s"127.0.0.1:$port"),
+        ) ++ headers.map { case (name, value) => HeaderField(name, value) }
       sendFrame(
         Headers(
           streamId = streamId,
-          headerBlock = encoder.encode(
-            List(
-              HeaderField(":method", method),
-              HeaderField(":path", path),
-              HeaderField(":scheme", "http"),
-              HeaderField(":authority", s"127.0.0.1:$port"),
-            ),
-          ),
+          headerBlock = encoder.encode(fields),
           endStream = body.isEmpty,
           endHeaders = true,
         ),
       )
-      if (body.nonEmpty) sendFrame(Data(streamId, body, endStream = true))
+      if (body.nonEmpty) {
+        val size = math.max(1, dataChunkSize)
+        var pos  = 0
+        while (pos < body.length) {
+          val end   = math.min(body.length, pos + size)
+          val chunk = body.slice(pos, end)
+          sendFrame(Data(streamId, chunk, endStream = end == body.length))
+          pos = end
+        }
+      }
       awaitResponse(streamId)
     }
 
@@ -226,6 +245,9 @@ object H2RawClientFixture {
 
   final case class RawResponse(status: Int, headers: List[HeaderField], body: Chunk[Byte]) {
     def bodyText: String = new String(body.toArray, StandardCharsets.UTF_8)
+
+    def header(name: String): Option[String] =
+      headers.find(_.name.equalsIgnoreCase(name)).map(_.value)
   }
 
   private sealed trait BufferedFrame
