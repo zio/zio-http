@@ -37,6 +37,14 @@ final case class ClientConfig(
    * the cap, so a malicious server cannot force unbounded buffering.
    */
   maxResponseBodySize: Long = ClientConfig.DefaultMaxResponseBodySize,
+  /**
+   * Optional outbound HTTP proxy. `None` (the default) connects directly. When
+   * defined, every leg routes through this proxy (CONNECT tunnel for Loom and
+   * HTTPS-JDK traffic; absolute-form forwarding for plaintext JDK HTTP/1.1) and
+   * never falls back to a direct connection. Proxies are plaintext HTTP only;
+   * [[ProxyConfig.fromUrl]] rejects `https://` URLs.
+   */
+  proxy: Option[ProxyConfig] = None,
 ) {
   if (maxRedirects < 0)
     throw new IllegalArgumentException(s"ClientConfig.maxRedirects must be >= 0, got $maxRedirects")
