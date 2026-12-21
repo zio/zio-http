@@ -68,9 +68,13 @@ load cells that the regular `testJvm` job does not run.
 
 | Trigger | Behaviour |
 | --- | --- |
+| Push to `v4.x` | All three jobs. Every push build of the v4 line runs the gate. |
 | `workflow_dispatch` | Optional inputs: `h1_scenarios`, `h1_connections` (default `8`), `h1_duration` (default `3` seconds), `h1_warmup` (default `300000` requests), `h2_bytes` (default `10485760`), `run_load`, `run_soak`, `soak_minutes` (default `3`). |
 | Weekly `schedule` | Mondays 03:00 UTC, all three jobs. GitHub only dispatches scheduled workflows from the repository's default branch. |
 | PR labelled `perf` | Same three jobs when a pull request carries the `perf` label. |
+| `workflow_call` | Reusable: called by `.github/workflows/snapshot.yml` as its `perf` job. |
+
+**Publish gate:** `snapshot.yml` runs this workflow as a required job (`perf`) before `publishSnapshot`, so a failing perf gate blocks snapshot publishing. Any other publishing job must call this workflow the same way (`uses: ./.github/workflows/perf.yml` + `needs: perf`) — nothing may publish when a gate fails.
 
 Jobs:
 
