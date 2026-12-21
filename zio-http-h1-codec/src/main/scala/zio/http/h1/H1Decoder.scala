@@ -207,6 +207,11 @@ final class H1Decoder(
   def compactions: Long   = compactionCount
 
   /**
+   * Body bytes the installed sink wants next (the machine's demand contract).
+   */
+  private[h1] def bodyDemand: Int = bodySink.demand
+
+  /**
    * Monotonic count of buffer bytes examined by the active scanner. A decoder
    * instance is driven on one path only, so this is the request or the response
    * scan count depending on which entry point is used.
@@ -417,6 +422,16 @@ final class H1Decoder(
     }
 
   /**
+   * Caps a streaming slice to the sink's demand contract. A non-positive demand
+   * is treated as unbounded here so the default assembling sink (which does not
+   * participate in demand gating) keeps its historical slices.
+   */
+  private def demandBounded(size: Long): Long = {
+    val demand = bodySink.demand
+    if (demand > 0 && demand.toLong < size) demand.toLong else size
+  }
+
+  /**
    * One fixed body state for both retention modes: buffered/discard waits for
    * the full declared length and emits one request; streamed slices emit
    * partial chunks as they arrive and end at the declared length.
@@ -427,7 +442,7 @@ final class H1Decoder(
       if (available <= 0) Blocked
       else {
         val remaining = bodyLength - streamBodyBytes
-        val size      = math.min(remaining, available.toLong).toInt
+        val size      = demandBounded(math.min(remaining, available.toLong)).toInt
         if (size.toLong > maxBytesRemaining)
           H1Decoder.Step.Fail(H1Error.BodyTooLarge("streamed body exceeds the effective body limit"))
         else
@@ -518,7 +533,7 @@ final class H1Decoder(
         val available = end - dataStart
         if (available <= 0) Blocked
         else {
-          val size = math.min(chunkRemaining, available.toLong).toInt
+          val size = demandBounded(math.min(chunkRemaining, available.toLong)).toInt
           if (size.toLong > maxBytesRemaining)
             H1Decoder.Step.Fail(H1Error.BodyTooLarge("chunked body exceeds the effective body limit"))
           else

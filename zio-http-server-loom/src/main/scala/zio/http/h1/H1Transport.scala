@@ -154,7 +154,7 @@ final class H1Transport[Ctx](
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)
     }
 
-  private def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo): Unit =
+  private[h1] def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo): Unit =
     try {
       // Trust inputs (peer IP literal) are connection-stable: decide once per
       // connection so the per-request path never re-parses the peer IP.
@@ -209,7 +209,7 @@ final class H1Transport[Ctx](
     while (alive) {
       val cancelRequest = newRequestGuard(input, output)
       try {
-        readOneRequest(decoder, input, readBuffer, output, decisions) match {
+        readOneRequest(decoder, input, readBuffer, output, decisions, bodySink) match {
           case H1Transport.InboundClosed                       => alive = false
           case H1Transport.InboundStreamingHead                =>
             alive = handleStreamingAndRespond(
@@ -221,6 +221,7 @@ final class H1Transport[Ctx](
               writeBuffer,
               peer,
               peerTrusted,
+              bodySink,
             )
           case H1Transport.InboundMalformed(error)             =>
             // The machine's ordered Out is the authority for the terminal
@@ -288,9 +289,12 @@ final class H1Transport[Ctx](
    * decoder slice entry point. The read array belongs to the connection: it is
    * reused across requests, doubles while a read fills it and the message is
    * still incomplete (up to [[H1Transport.ReadBuffer.MaxSize]]), and is
-   * released back toward its initial size after the turn. After a bodyless feed
-   * the in-flight head decision is drained: the interim 100 is written before
-   * the next blocking read, and a close-now rejection is answered immediately.
+   * released back toward its initial size after the turn. Each read length is
+   * the machine's inbound `demand` bounded by the buffer and retention room
+   * (full buffer while parsing a head, where demand is `0`). After a bodyless
+   * feed the in-flight head decision is drained: the interim 100 is written
+   * before the next blocking read, and a close-now rejection is answered
+   * immediately.
    */
   private def readOneRequest(
     decoder: H1Decoder,
@@ -298,6 +302,7 @@ final class H1Transport[Ctx](
     readBuffer: H1Transport.ReadBuffer,
     output: OutputStream,
     decisions: java.util.ArrayDeque[HeadOutcome],
+    bodySink: H1MachineSink,
   ): H1Transport.Inbound = {
     var outcome: H1Transport.Inbound = null
     while (outcome == null) {
@@ -315,9 +320,10 @@ final class H1Transport[Ctx](
           }
         }
         if (outcome == null) {
-          val buf = readBuffer.current
-          val n   =
-            try input.read(buf, 0, buf.length)
+          val buf       = readBuffer.current
+          val requested = H1Transport.readLength(decoder, bodySink, readBuffer, Long.MaxValue)
+          val n         =
+            try input.read(buf, 0, requested)
             catch {
               case NonFatal(_) => -2
             }
@@ -619,6 +625,7 @@ final class H1Transport[Ctx](
     writeBuffer: WriteBuffer,
     peer: PeerInfo,
     peerTrusted: Boolean,
+    bodySink: H1MachineSink,
   ): Boolean = {
     val method          = outcome.head.method
     // Once response bytes have started, an error must close the connection
@@ -629,7 +636,11 @@ final class H1Transport[Ctx](
       outcome.decision match {
         case HeadDecision.Serve(route, _)         =>
           val limit        = effectiveBodyLimit(route)
-          val cursor       = new H1RequestBody(decoder, () => readMoreBody(decoder, input, readBuffer), limit)
+          val cursor       = new H1RequestBody(
+            decoder,
+            budget => readMoreBody(decoder, input, readBuffer, bodySink, budget),
+            limit,
+          )
           val declared     = outcome.h1head.framing match {
             case H1BodyFraming.Fixed(length) => Some(length)
             case _                           => None
@@ -721,13 +732,22 @@ final class H1Transport[Ctx](
     }
 
   /**
-   * Reads more socket bytes into the streamed body's decoder buffer. Returns
-   * false on EOF or a closed socket; the cursor then reports an aborted body.
+   * Reads more socket bytes into the streamed body's decoder buffer, bounded by
+   * the machine's demand, the read buffer, the retention room and the route's
+   * remaining body allowance. Returns false on EOF or a closed socket; the
+   * cursor then reports an aborted body.
    */
-  private def readMoreBody(decoder: H1Decoder, input: InputStream, readBuffer: H1Transport.ReadBuffer): Boolean = {
-    val buf = readBuffer.current
-    val n   =
-      try input.read(buf, 0, buf.length)
+  private def readMoreBody(
+    decoder: H1Decoder,
+    input: InputStream,
+    readBuffer: H1Transport.ReadBuffer,
+    bodySink: H1MachineSink,
+    bodyBudget: Long,
+  ): Boolean = {
+    val buf       = readBuffer.current
+    val requested = H1Transport.readLength(decoder, bodySink, readBuffer, bodyBudget)
+    val n         =
+      try input.read(buf, 0, requested)
       catch {
         case NonFatal(_) => -1
       }
@@ -810,6 +830,33 @@ object H1Transport {
 
   /** Empty feed for draining bytes already buffered by the decoder. */
   private val EmptyRead: Array[Byte] = new Array[Byte](0)
+
+  /**
+   * Sizes the next socket read from the machine's body demand: min(read buffer
+   * capacity, retention room, demand, remaining route body allowance), never
+   * zero so framing/header progress can still be made. When demand is `0`
+   * (head, trailers, next pipelined request) the buffer and retention bounds
+   * alone apply; headers stay readable at full buffer size.
+   */
+  private[h1] def readLength(
+    decoder: H1Decoder,
+    bodySink: H1MachineSink,
+    readBuffer: ReadBuffer,
+    bodyBudget: Long,
+  ): Int = {
+    val capacity      = readBuffer.current.length
+    val retentionRoom = decoder.limits.maxUndecodedBytes.toLong - decoder.bufferedBytes.toLong
+    val retentionCap  = if (retentionRoom > 0L) math.min(retentionRoom, Int.MaxValue.toLong).toInt else 1
+    val cap           = math.min(capacity, retentionCap)
+    val demand        = bodySink.demand
+    if (demand <= 0) math.max(1, cap)
+    else {
+      val demandCap = math.min(cap, demand)
+      if (bodyBudget < demandCap.toLong)
+        math.max(1, math.min(bodyBudget, Int.MaxValue.toLong).toInt)
+      else math.max(1, demandCap)
+    }
+  }
 
   /** Empty body chunk for the response writer's request view. */
   private[h1] val EmptyBody: Chunk[Byte] = Chunk.fromArray(new Array[Byte](0))

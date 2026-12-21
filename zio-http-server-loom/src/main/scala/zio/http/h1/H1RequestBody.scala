@@ -18,7 +18,9 @@ import zio.http.RequestBodyException
  * (connector cap narrowed by any route-level [[zio.http.Route#bodyLimit]]) are
  * enforced before an over-limit chunk is retained or handed to the handler: the
  * connector cap is in `H1MachineSink`, the route limit is passed into the
- * decoder as the remaining pull budget and checked here as well.
+ * decoder as the remaining pull budget and checked here as well. Each pull and
+ * socket read is also bounded by the machine's `demand` (the decoder's
+ * `pullBody` slice and the transport's read length).
  *
  * Failures are terminal and one-shot. They are public
  * [[zio.http.RequestBodyException]] values so the transport maps them to the
@@ -27,7 +29,7 @@ import zio.http.RequestBodyException
  */
 private[h1] final class H1RequestBody(
   decoder: H1Decoder,
-  readMore: () => Boolean,
+  readMore: Long => Boolean,
   maxBytes: Long,
 ) {
   private var read: Long         = 0L
@@ -48,7 +50,10 @@ private[h1] final class H1RequestBody(
   def next(): Chunk[Byte] = {
     if (failure != null) throw failure
     while (!ended) {
-      decoder.pullBody(math.max(0L, maxBytes - read)) match {
+      val remainingLimit = math.max(0L, maxBytes - read)
+      val demand         = decoder.bodyDemand
+      val pullBudget     = if (demand > 0) math.min(remainingLimit, demand.toLong) else remainingLimit
+      decoder.pullBody(pullBudget) match {
         case H1Decoder.BodyPull.Data(chunk) =>
           val updated = read + chunk.length.toLong
           if (updated > maxBytes) {
@@ -62,7 +67,7 @@ private[h1] final class H1RequestBody(
         case H1Decoder.BodyPull.End         =>
           ended = true
         case H1Decoder.BodyPull.NeedMore    =>
-          if (!readMore()) {
+          if (!readMore(remainingLimit)) {
             val error = RequestBodyException.Aborted("HTTP/1.1 request body ended before its framing terminator")
             failure = error
             ended = true
