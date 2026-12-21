@@ -201,7 +201,11 @@ object H2FlowControlConformanceSpec extends ZIOSpecDefault {
                 // number of WU frames on the wire, each 9 bytes.
                 wuWireBytes <= totalBytes / 1000L,
                 wuFrames <= uploads * 32,
-                wuBytes >= totalBytes - uploads.toLong * 32768L,
+                // Per upload, stream-level credit can withhold at most one
+                // sub-threshold remainder (< 32 KiB) plus the terminal frame's
+                // credit (<= 16 KiB), which moves to the connection window
+                // instead of a per-stream WINDOW_UPDATE.
+                wuBytes >= totalBytes - uploads.toLong * (FlowController.StreamCreditThreshold + 16384L),
               )
             } finally client.close()
           }

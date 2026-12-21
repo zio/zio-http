@@ -1,0 +1,349 @@
+name: Performance gate
+
+# Scheduled/manual performance regression gate. The e2e harnesses and the
+# H2_LOAD_FULL / H2_SOAK_MINUTES cells live outside the default JVM test run;
+# this workflow pins their stable thresholds and publishes the tables.
+# See docs/reference/h1-load-harness.md ("Performance regression gate").
+
+env:
+  JDK_JAVA_OPTIONS: >-
+    -XX:+PrintCommandLineFlags -Xms4G -Xmx8G -XX:+UseG1GC -Xss10M
+    -XX:ReservedCodeCacheSize=1G -XX:NonProfiledCodeHeapSize=512m
+    -Dfile.encoding=UTF-8
+  # Maven Central is rate limiting (HTTP 429) on repo1.maven.org; resolve through
+  # Google's official Central mirror first and keep the canonical host as fallback.
+  COURSIER_REPOSITORIES: 'https://maven-central.storage-download.googleapis.com/maven2/|https://repo.maven.apache.org/maven2/'
+
+on:
+  workflow_dispatch:
+    inputs:
+      h1_scenarios:
+        description: 'H1 scenarios (comma-separated, or "all")'
+        required: false
+        default: 'get-small,post-fixed,not-found-discard'
+        type: string
+      h1_connections:
+        description: 'H1 keep-alive connections'
+        required: false
+        default: '8'
+        type: string
+      h1_duration:
+        description: 'H1 measured duration per scenario (seconds)'
+        required: false
+        default: '3'
+        type: string
+      h1_warmup:
+        description: 'H1 unmeasured warmup request budget (total, ~3 s locally at 8 connections)'
+        required: false
+        default: '300000'
+        type: string
+      h2_bytes:
+        description: 'H2 streaming body size in bytes'
+        required: false
+        default: '10485760'
+        type: string
+      run_load:
+        description: 'Run H2_LOAD_FULL load cells (2 GiB cumulative + concurrent streams)'
+        required: false
+        default: true
+        type: boolean
+      run_soak:
+        description: 'Run the mixed H1/H2 soak (H2_SOAK_MINUTES)'
+        required: false
+        default: true
+        type: boolean
+      soak_minutes:
+        description: 'Mixed soak duration in minutes'
+        required: false
+        default: '3'
+        type: string
+  schedule:
+    # Weekly on Monday at 03:00 UTC.
+    - cron: '0 3 * * 1'
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Perf smoke — H1 load + H2 streaming
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup JDK
+        uses: coursier/setup-action@v3
+        with:
+          jvm: temurin:25
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2/
+            https://repo1.maven.org/maven2/=https://maven-central.storage-download.googleapis.com/maven2/
+      - name: Cache Coursier dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: ${{ runner.os }}-coursier-${{ hashFiles('build.mill') }}
+          restore-keys: |
+            ${{ runner.os }}-coursier-
+      - name: Prime the Mill launcher from the Maven Central mirror
+        run: |
+          # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
+          # is rate limited (HTTP 429). Seed its cache from Google's Central
+          # mirror instead; if that fails the launcher falls back to its own URL.
+          set -euo pipefail
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
+      - name: Compile benchmarks module
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          chmod +x ./mill
+          ./mill 'benchmarks.jvm[3.9.0].compile' 2>&1 | tee target/logs/benchmarks-compile.txt
+      - name: Run H1 loopback load smoke
+        timeout-minutes: 10
+        env:
+          H1_SCENARIOS: ${{ inputs.h1_scenarios || 'get-small,post-fixed,not-found-discard' }}
+          H1_CONNECTIONS: ${{ inputs.h1_connections || '8' }}
+          H1_DURATION: ${{ inputs.h1_duration || '3' }}
+          H1_WARMUP: ${{ inputs.h1_warmup || '300000' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          scenario_args=()
+          IFS=',' read -r -a raw_scenarios <<< "$H1_SCENARIOS"
+          for scenario in "${raw_scenarios[@]}"; do
+            scenario="$(tr -d '[:space:]' <<< "$scenario")"
+            [[ -n "$scenario" ]] || continue
+            scenario_args+=(--scenario "$scenario")
+          done
+          [[ "${#scenario_args[@]}" -gt 0 ]] || { echo "no H1 scenarios provided" >&2; exit 2; }
+          ./mill 'benchmarks.jvm[3.9.0].runMain' zio.http.benchmarks.e2e.H1LoadHarness \
+            "${scenario_args[@]}" \
+            --connections "$H1_CONNECTIONS" --duration "$H1_DURATION" --warmup "$H1_WARMUP" \
+            --json target/logs/h1-load.json 2>&1 | tee target/logs/h1-load.txt
+      - name: Run H2 streaming allocation smoke (10 MiB, -Xmx1g)
+        timeout-minutes: 10
+        env:
+          # The allocation/heap evidence was recorded with a 1 GiB heap; do not
+          # inherit the 8 GiB default from the job env.
+          JDK_JAVA_OPTIONS: >-
+            -XX:+PrintCommandLineFlags -Xms256m -Xmx1g -XX:+UseG1GC -Xss10M
+            -XX:ReservedCodeCacheSize=1G -XX:NonProfiledCodeHeapSize=512m
+            -Dfile.encoding=UTF-8
+          JAVA_TOOL_OPTIONS: '-Xmx1g'
+          H2_BYTES: ${{ inputs.h2_bytes || '10485760' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          ./mill 'benchmarks.jvm[3.9.0].runMain' zio.http.benchmarks.e2e.H2StreamingBodyHarness \
+            --bytes "$H2_BYTES" --iterations 20 --warmup 3 \
+            2>&1 | tee target/logs/h2-streaming-body.txt
+      - name: Enforce smoke thresholds
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          .github/scripts/check-perf-smoke.sh \
+            target/logs/h1-load.json target/logs/h2-streaming-body.txt \
+            | tee target/logs/smoke-thresholds.txt
+      - name: Publish harness tables in workflow summary
+        if: always()
+        run: |
+          {
+            echo '## Performance smoke (H1 load + H2 streaming)'
+            echo
+            if [[ -f target/logs/h1-load.txt ]]; then
+              echo '### H1 loopback load'
+              echo '```'
+              sed -n '/^# zio-http H1/,/^$/p' target/logs/h1-load.txt || true
+              echo '```'
+            fi
+            if [[ -f target/logs/h2-streaming-body.txt ]]; then
+              echo
+              echo '### H2 streaming request body'
+              echo '```'
+              sed -n '/^| route /,/^$/p' target/logs/h2-streaming-body.txt || true
+              echo '```'
+            fi
+            if [[ -f target/logs/smoke-thresholds.txt ]]; then
+              echo
+              echo '### Threshold check'
+              echo '```'
+              cat target/logs/smoke-thresholds.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  load:
+    name: H2 load cells — H2_LOAD_FULL=1
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    if: |
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf')) &&
+      (github.event_name != 'workflow_dispatch' || inputs.run_load)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup JDK
+        uses: coursier/setup-action@v3
+        with:
+          jvm: temurin:25
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2/
+            https://repo1.maven.org/maven2/=https://maven-central.storage-download.googleapis.com/maven2/
+      - name: Cache Coursier dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: ${{ runner.os }}-coursier-${{ hashFiles('build.mill') }}
+          restore-keys: |
+            ${{ runner.os }}-coursier-
+      - name: Prime the Mill launcher from the Maven Central mirror
+        run: |
+          # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
+          # is rate limited (HTTP 429). Seed its cache from Google's Central
+          # mirror instead; if that fails the launcher falls back to its own URL.
+          set -euo pipefail
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
+      - name: H2 flow-control conformance + 2 GiB cumulative load
+        timeout-minutes: 20
+        env:
+          H2_LOAD_FULL: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          chmod +x ./mill
+          ./mill 'serverLoom.jvm[3.9.0].test.testOnly' 'zio.http.h2.H2FlowControlConformanceSpec' 2>&1 \
+            | tee target/logs/h2-flow-control-conformance.txt
+      - name: H2 window-update load (single + eight concurrent 1 MiB streams)
+        timeout-minutes: 10
+        env:
+          H2_LOAD_FULL: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          ./mill 'serverLoom.jvm[3.9.0].test.testOnly' 'zio.http.h2.H2WindowUpdateLoadSpec' 2>&1 \
+            | tee target/logs/h2-window-update-load.txt
+      - name: Enforce load thresholds
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          .github/scripts/check-perf-load.sh \
+            target/logs/h2-flow-control-conformance.txt target/logs/h2-window-update-load.txt - \
+            | tee target/logs/load-thresholds.txt
+      - name: Publish load evidence in workflow summary
+        if: always()
+        run: |
+          {
+            echo '## H2 load cells (`H2_LOAD_FULL=1`)'
+            echo
+            if [[ -f target/logs/load-thresholds.txt ]]; then
+              echo '### Threshold check'
+              echo '```'
+              cat target/logs/load-thresholds.txt
+              echo '```'
+            fi
+            for log in target/logs/h2-flow-control-conformance.txt target/logs/h2-window-update-load.txt; do
+              if [[ -f "$log" ]]; then
+                echo
+                echo "### \`$log\`"
+                echo '```'
+                grep -E '\[H2(FlowControlConformanceSpec|WindowUpdateLoadSpec)\]' "$log" | tail -n 20 || true
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  soak:
+    name: Mixed H1/H2 soak — H2_SOAK_MINUTES
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: |
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'perf')) &&
+      (github.event_name != 'workflow_dispatch' || inputs.run_soak)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup JDK
+        uses: coursier/setup-action@v3
+        with:
+          jvm: temurin:25
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2/
+            https://repo1.maven.org/maven2/=https://maven-central.storage-download.googleapis.com/maven2/
+      - name: Cache Coursier dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: ${{ runner.os }}-coursier-${{ hashFiles('build.mill') }}
+          restore-keys: |
+            ${{ runner.os }}-coursier-
+      - name: Prime the Mill launcher from the Maven Central mirror
+        run: |
+          # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
+          # is rate limited (HTTP 429). Seed its cache from Google's Central
+          # mirror instead; if that fails the launcher falls back to its own URL.
+          set -euo pipefail
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
+      - name: Mixed H1/H2 soak with aborted uploads
+        timeout-minutes: 12
+        env:
+          H2_SOAK_MINUTES: ${{ inputs.soak_minutes || '3' }}
+          # Keep the cumulative phase bounded; the full 2 GiB cumulative cell
+          # already runs in the load job (H2_LOAD_FULL=1).
+          H2_SOAK_UPLOADS: '256'
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          chmod +x ./mill
+          ./mill 'serverLoom.jvm[3.9.0].test.testOnly' 'zio.http.h2.H2SoakMixedSpec' 2>&1 \
+            | tee target/logs/h2-soak-mixed.txt
+      - name: Enforce soak thresholds
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          .github/scripts/check-perf-load.sh - - target/logs/h2-soak-mixed.txt \
+            | tee target/logs/soak-thresholds.txt
+      - name: Publish soak evidence in workflow summary
+        if: always()
+        run: |
+          {
+            echo '## Mixed H1/H2 soak (`H2_SOAK_MINUTES`)'
+            echo
+            if [[ -f target/logs/soak-thresholds.txt ]]; then
+              echo '```'
+              cat target/logs/soak-thresholds.txt
+              echo '```'
+            fi
+            if [[ -f target/logs/h2-soak-mixed.txt ]]; then
+              echo
+              echo '### Timeline'
+              echo '```'
+              grep -E '\[H2SoakMixedSpec\]' target/logs/h2-soak-mixed.txt | tail -n 20 || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
