@@ -22,6 +22,7 @@ import zio.blocks.docs.Doc
 import zio.blocks.endpoint.{AuthType, CodecKind, Endpoint, HttpCodec, RoutePattern}
 import zio.blocks.schema.Schema
 import zio.http.{Method, Path, Request, Status, URL, Version}
+import zio.http.testkit.InProcessDispatcher
 
 object EndpointContextParamSpec extends ZIOSpecDefault {
 

@@ -22,7 +22,7 @@ import zio.blocks.openapi.*
 import zio.blocks.schema.Schema
 import zio.blocks.schema.json.Json
 import zio.http.{Body, Header, Headers, Method, Path, Request, Status, URL, Version}
-import zio.http.endpoint.InProcessDispatcher
+import zio.http.testkit.InProcessDispatcher
 
 object SwaggerUISpec extends ZIOSpecDefault {
 

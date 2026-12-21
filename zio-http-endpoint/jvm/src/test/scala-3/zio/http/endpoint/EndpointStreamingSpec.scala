@@ -17,6 +17,7 @@ package zio.http.endpoint
 
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
+import zio.http.testkit.InProcessDispatcher
 
 import zio.test.*
 

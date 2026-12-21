@@ -16,6 +16,7 @@
 package zio.http.endpoint
 
 import zio.test.*
+import zio.http.testkit.InProcessDispatcher
 
 import zio.blocks.docs.Doc
 import zio.blocks.endpoint.{AuthType, CodecKind, Endpoint, HttpCodec, RoutePattern}

@@ -16,6 +16,7 @@
 package zio.http.endpoint
 
 import zio.test.*
+import zio.http.testkit.InProcessDispatcher
 
 import zio.blocks.combinators.Tuples
 import zio.blocks.context.Context
