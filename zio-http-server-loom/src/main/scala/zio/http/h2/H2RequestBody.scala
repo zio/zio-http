@@ -76,14 +76,30 @@ private[h2] final class H2RequestBody(
    * queued behind it).
    */
   def readAll(): Chunk[Byte] = {
-    val builder = Chunk.newBuilder[Byte]
+    var buffer = new Array[Byte](0)
+    var used   = 0
+
+    def append(chunk: Chunk[Byte]): Unit = {
+      val length = chunk.length
+      val needed = math.addExact(used, length)
+      if (needed > buffer.length) {
+        // Geometric growth keeps total copying O(body bytes) rather than
+        // reallocating the whole accumulated prefix per DATA frame.
+        val capacity = math.max(needed.toLong, buffer.length.toLong * 2L).min(Int.MaxValue.toLong).toInt
+        val grown    = new Array[Byte](capacity)
+        System.arraycopy(buffer, 0, grown, 0, used)
+        buffer = grown
+      }
+      chunk.copyToArray(buffer, used, length)
+      used = needed
+    }
 
     while (!ended) {
       var frame = pull()
       var more  = true
       while (!ended && more) {
         val chunk = handleFrame(frame, streaming = false)
-        if (chunk ne null) builder ++= chunk
+        if (chunk ne null) append(chunk)
         if (!ended)
           poll() match {
             case MuxEmpty      => more = false
@@ -94,7 +110,9 @@ private[h2] final class H2RequestBody(
       // A batch that carries the terminal frame emits connection credit only.
       credit(!ended)
     }
-    builder.result()
+    if (used == 0) Chunk.empty
+    else if (used == buffer.length) Chunk.fromArray(buffer)
+    else Chunk.fromArray(java.util.Arrays.copyOf(buffer, used))
   }
 
   /**

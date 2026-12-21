@@ -990,6 +990,111 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
           index == 2,
         )
       },
+      test("prefetch readAll reassembles a 4 MiB body across 256 DATA frames") {
+        withServer(
+          digestRoutes,
+          maxBody = 8L * 1024L * 1024L,
+          maxPrefetched = 4L * 1024L * 1024L,
+        ) { port =>
+          ZIO.attemptBlocking {
+            val client = new StreamClient(port)
+            try {
+              val body     = Array.tabulate(4 * 1024 * 1024) { i => (i % 251).toByte }
+              var sum      = 0L
+              var index    = 0
+              while (index < body.length) {
+                sum = (sum * 31L + (body(index).toInt & 0xff)) & 0x7fffffffL
+                index += 1
+              }
+              val response = client.postWindowed(
+                streamId = 1,
+                path = "/digest",
+                body = body,
+                declared = Some(body.length.toLong),
+                frameBytes = 16384,
+              )
+              assertTrue(
+                response == Outcome.Response(200, s"${body.length}:$sum"),
+                client.windowUpdatesFor(1).nonEmpty,
+              )
+            } finally client.close()
+          }
+        }
+      },
+      test("prefetch readAll allocation grows with body size, not frame count squared") {
+        ZIO.attemptBlocking {
+          val bean  = java.lang.management.ManagementFactory.getThreadMXBean
+            .asInstanceOf[com.sun.management.ThreadMXBean]
+          val frame = 16384
+
+          def measure(frameCount: Int): (Int, Long) = {
+            val total     = frameCount * frame
+            val frames    = Array.tabulate(frameCount) { i =>
+              val data = new Array[Byte](frame)
+              java.util.Arrays.fill(data, (i % 251).toByte)
+              Data(1, Chunk.fromArray(data), endStream = i == frameCount - 1)
+            }
+            val flow      = new FlowController(total, total)
+            flow.registerStream(1)
+            flow.markBuffered(1)
+            var pullIndex = 0
+            var pollIndex = 1
+            val reader    =
+              new H2RequestBody(
+                streamId = 1,
+                declaredLength = total.toLong,
+                maxBytes = total.toLong,
+                flowController = flow,
+                pullFrame = () => {
+                  val next = frames(pullIndex)
+                  pullIndex += 1
+                  next
+                },
+                pollNext = () => {
+                  if (pollIndex < frames.length) {
+                    val next = frames(pollIndex)
+                    pollIndex += 1
+                    next
+                  } else MuxEmpty
+                },
+                reset = _ => (),
+                emitCredit = _ => (),
+                onBodyEnd = () => (),
+              )
+            val before    = bean.getCurrentThreadAllocatedBytes
+            val chunk     = reader.readAll()
+            val allocated = bean.getCurrentThreadAllocatedBytes - before
+            var valid     = chunk.length == total
+            var index     = 0
+            var offset    = 0
+            while (valid && index < frameCount) {
+              val expected = (index % 251).toByte
+              valid = chunk(offset) == expected && chunk(offset + frame - 1) == expected
+              index += 1
+              offset += frame
+            }
+            (if (valid) chunk.length else -1, allocated)
+          }
+
+          measure(64) // warm the readAll loop before measuring
+          val (smallBytes, smallAllocated) = measure(64)  // 1 MiB / 64 frames
+          val (largeBytes, largeAllocated) = measure(256) // 4 MiB / 256 frames
+          val ratio                        = largeAllocated.toDouble / math.max(1.0, smallAllocated.toDouble)
+          println(
+            s"prefetch readAll allocation: small=$smallAllocated bytes ($smallBytes B / 64 frames), " +
+              s"large=$largeAllocated bytes ($largeBytes B / 256 frames), ratio=$ratio",
+          )
+          assertTrue(
+            smallBytes == 64 * frame,
+            largeBytes == 256 * frame,
+            // The old builder copied the accumulated bytes on every frame
+            // (~537 MiB for 4 MiB / 256 frames); a linear accumulator stays
+            // within a small multiple of the body.
+            largeAllocated < 32L * 1024L * 1024L,
+            ratio < 8.0,
+          )
+        }
+      },
     ) @@ sequential
 
   // ── routes ───────────────────────────────────────────────────────────────
@@ -1110,11 +1215,15 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
    * handler is paused.
    */
   private final class StreamClient(port: Int) extends H2RawClientFixture.RawWireH2Client(port, 15000) {
-    private val events      = mutable.Map.empty[Int, mutable.Queue[Event]]
-    private val windows     = mutable.ListBuffer.empty[(Int, Int)]
-    private val resets      = mutable.ListBuffer.empty[(Int, H2Error.Code)]
-    private val headersSeen = mutable.Map.empty[Int, List[HeaderField]]
-    private var goAwayFrame = Option.empty[(Int, H2Error.Code)]
+    private val events         = mutable.Map.empty[Int, mutable.Queue[Event]]
+    private val windows        = mutable.ListBuffer.empty[(Int, Int)]
+    private val resets         = mutable.ListBuffer.empty[(Int, H2Error.Code)]
+    private val headersSeen    = mutable.Map.empty[Int, List[HeaderField]]
+    private var goAwayFrame    = Option.empty[(Int, H2Error.Code)]
+    private var serverSettings = Map.empty[Int, Long]
+
+    override protected def onServerSettings(values: List[Setting]): Unit =
+      serverSettings = values.map(setting => setting.id -> setting.value).toMap
 
     handshake()
 
@@ -1162,6 +1271,61 @@ object H2StreamingRequestBodySpec extends ZIOSpecDefault {
       while (index < chunks.length) {
         sendData(streamId, chunks(index), endStream = index == chunks.length - 1)
         index += 1
+      }
+      await(streamId)
+    }
+
+    /**
+     * Uploads a large body while honouring the server's connection and
+     * per-stream send windows: stops sending when either runs out, reads frames
+     * (recording WINDOW_UPDATEs and queueing response events) until credit
+     * arrives, and resumes. Needed for bodies larger than the 64 KiB initial
+     * window, such as the raised-prefetch-threshold regression.
+     */
+    def postWindowed(
+      streamId: Int,
+      path: String,
+      body: Array[Byte],
+      declared: Option[Long],
+      frameBytes: Int,
+    ): Outcome = {
+      sendHeaders("POST", path, streamId, endStream = body.isEmpty, declared)
+      val initialWindow    = serverSettings.getOrElse(
+        Setting.INITIAL_WINDOW_SIZE,
+        H2Settings.DefaultInitialWindowSize,
+      )
+      val maxFrame         = math
+        .min(
+          frameBytes.toLong,
+          serverSettings.getOrElse(Setting.MAX_FRAME_SIZE, H2Settings.DefaultMaxFrameSize),
+        )
+      var connectionWindow = H2Settings.DefaultInitialWindowSize
+      var streamWindow     = initialWindow
+      var offset           = 0
+      while (offset < body.length) {
+        val available = math.min(math.min(connectionWindow, streamWindow), maxFrame).toInt
+        if (available <= 0) {
+          readFrame() match {
+            case WindowUpdate(0, increment)                    =>
+              windows += ((0, increment))
+              connectionWindow += increment.toLong
+            case WindowUpdate(id, increment) if id == streamId =>
+              windows += ((id, increment))
+              streamWindow += increment.toLong
+            case rst: RstStream                                =>
+              handle(rst)
+              return await(streamId)
+            case other                                         =>
+              handle(other)
+          }
+        } else {
+          val end       = math.min(offset + available, body.length)
+          val endStream = end == body.length
+          sendData(streamId, Chunk.fromArray(java.util.Arrays.copyOfRange(body, offset, end)), endStream)
+          connectionWindow -= (end - offset).toLong
+          streamWindow -= (end - offset).toLong
+          offset = end
+        }
       }
       await(streamId)
     }
