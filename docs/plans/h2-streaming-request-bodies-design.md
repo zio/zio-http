@@ -1,7 +1,6 @@
 # Streaming request bodies (design)
 
-Status: implemented across the `stream-body-*` stack. Issue:
-`docs/plans/issues/h2-streaming-request-bodies.md`. Parent:
+Status: implemented across the `stream-body-*` stack. Parent:
 `docs/plans/stream-machine-design.md`.
 
 ## Objective
@@ -309,5 +308,6 @@ pipelined bytes are processed before another socket read; the adaptive
 
 ## Follow-ups (not this stack)
 
-- Request trailers surfaced to the handler (needs a `Request` model change).
+- Request trailers surfaced to the handler: validated and dropped, not surfaced
+  to handlers (decision A, `docs/plans/issues/request-trailers.md`).
 - A typed live-body API, if ever needed, as a separate additive surface.
