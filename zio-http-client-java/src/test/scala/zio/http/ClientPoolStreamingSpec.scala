@@ -39,8 +39,7 @@ import zio.http.h2.hpack.HpackCodec
  */
 object ClientPoolStreamingSpec extends ZIOSpecDefault {
 
-  private val BigBodyBytes: Int    = 8 * 1024 * 1024
-  private val HeapBoundBytes: Long = 4L * 1024L * 1024L
+  private val BigBodyBytes: Int = 8 * 1024 * 1024
 
   override def spec: Spec[TestEnvironment & Scope, Any] =
     suite("ClientPoolStreamingSpec")(
@@ -299,40 +298,59 @@ object ClientPoolStreamingSpec extends ZIOSpecDefault {
         }
       },
       test("large response bodies stream with bounded heap and no full buffering") {
-        withStubServer(StubBehavior()) { stub =>
+        val gate = new BigBodyGate
+        withStubServer(StubBehavior(bigGate = Some(gate))) { stub =>
           ZIO.attemptBlocking {
-            val pool = PooledLoomH2Client(ClientConfig(pool = PoolConfig(maxPerHost = 1, maxTotal = 1)))
+            val pool = PooledLoomH2Client(
+              ClientConfig(
+                deadline = DeadlineConfig(
+                  requestTimeout = Some(Duration.ofSeconds(4)),
+                  streamTimeout = Some(Duration.ofSeconds(4)),
+                ),
+                pool = PoolConfig(maxPerHost = 1, maxTotal = 1),
+              ),
+            )
             try {
-              java.lang.System.gc()
-              Thread.sleep(150L)
-              val heapBefore = java.lang.Runtime.getRuntime.totalMemory() - java.lang.Runtime.getRuntime.freeMemory()
-              val response   = pool.send(Request.get(absUrl(s"http://127.0.0.1:${stub.port}/big")))
-              val bodyStream = response.body.toStream
-              val lazyProof  = bodyStream.knownChunk.isEmpty
-              val total      = bodyStream.runFold(0L)((count: Long, _: Byte) => count + 1L) match {
+              val response            = pool.send(Request.get(absUrl(s"http://127.0.0.1:${stub.port}/big")))
+              val bodyStream          = response.body.toStream
+              val lazyProof           = bodyStream.knownChunk.isEmpty
+              // The stub withholds the body after its first frame until the
+              // consumer observes the opening bytes. A full-buffering body
+              // cannot pass this gate; incremental consumption releases it.
+              var firstByteWhileGated = false
+              var released            = false
+              val total               = bodyStream.runFold(0L) { (count: Long, _: Byte) =>
+                val next = count + 1L
+                if (!released && next == 1024L) {
+                  released = true
+                  firstByteWhileGated = gate.firstFrameSent && !gate.restReleased
+                  gate.release()
+                }
+                next
+              } match {
                 case Right(count) => count
                 case Left(_)      => -1L
               }
-              java.lang.System.gc()
-              Thread.sleep(150L)
-              val heapAfter  = java.lang.Runtime.getRuntime.totalMemory() - java.lang.Runtime.getRuntime.freeMemory()
-              val delta      = heapAfter - heapBefore
-              proof(s"stream total=$total lazy=$lazyProof heapDelta=$delta bound=$HeapBoundBytes")
+              gate.release()
+              proof(
+                s"stream total=$total lazy=$lazyProof firstByteWhileGated=$firstByteWhileGated accepted=${stub.accepted.get()}",
+              )
               // The lease is released once the lazy body is fully consumed:
               // the next request must reuse the same connection.
-              val reuseBody  = new String(
+              val reuseBody           = new String(
                 pool.send(Request.get(absUrl(s"http://127.0.0.1:${stub.port}/ok"))).body.toArray,
                 StandardCharsets.UTF_8,
               )
-              (total, lazyProof, delta, stub.accepted.get(), pool.stats, reuseBody)
+              (total, lazyProof, firstByteWhileGated, stub.accepted.get(), pool.stats, reuseBody)
             } finally {
+              gate.release()
               pool.close()
             }
-          }.map { case (total, lazyProof, delta, accepted, stats, reuseBody) =>
+          }.map { case (total, lazyProof, firstByteWhileGated, accepted, stats, reuseBody) =>
             assertTrue(
               total == BigBodyBytes.toLong,
               lazyProof,
-              delta < HeapBoundBytes,
+              firstByteWhileGated,
               accepted == 1,
               stats.checkedOut == 0,
               reuseBody == "pool-ok",
@@ -598,7 +616,27 @@ object ClientPoolStreamingSpec extends ZIOSpecDefault {
     (0 until n).map(results.getOrDefault(_, false)).toList
   }
 
-  private final case class StubBehavior(slowMs: Long = 0L, bodyDelayMs: Long = 0L)
+  private final case class StubBehavior(
+    slowMs: Long = 0L,
+    bodyDelayMs: Long = 0L,
+    bigGate: Option[BigBodyGate] = None,
+  )
+
+  private final class BigBodyGate {
+    @volatile var firstFrameSent: Boolean = false
+    @volatile var restReleased: Boolean   = false
+    private val rest                      = new CountDownLatch(1)
+
+    def release(): Unit = {
+      restReleased = true
+      rest.countDown()
+    }
+
+    def awaitRest(timeoutMs: Long): Unit = {
+      rest.await(timeoutMs, TimeUnit.MILLISECONDS)
+      ()
+    }
+  }
 
   private final class StubServer(
     val port: Int,
@@ -794,7 +832,7 @@ object ClientPoolStreamingSpec extends ZIOSpecDefault {
       case "/big"        =>
         sendHeaders(output, hpack, streamId, endStream = false)
         output.flush()
-        sendBig(output, reader, streamId, BigBodyBytes, cancelled)
+        sendBig(output, reader, streamId, BigBodyBytes, cancelled, behavior.bigGate)
         StubAction.KeepGoing
       case "/echo"       =>
         sendText(output, hpack, streamId, requestBytes.toString)
@@ -890,11 +928,13 @@ object ClientPoolStreamingSpec extends ZIOSpecDefault {
     streamId: Int,
     total: Int,
     cancelled: java.util.Set[Int],
+    gate: Option[BigBodyGate],
   ): Unit = {
     val frame  = new Array[Byte](16384)
     java.util.Arrays.fill(frame, 'x'.toByte)
     var sent   = 0
     var window = 65535
+    var first  = true
     while (sent < total) {
       while (window <= 0) {
         reader.readFrame() match {
@@ -913,10 +953,15 @@ object ClientPoolStreamingSpec extends ZIOSpecDefault {
         if (length == frame.length) Chunk.fromArray(frame)
         else Chunk.fromArray(java.util.Arrays.copyOf(frame, length))
       val last   = sent + length == total
+      if (first) gate.foreach(_.firstFrameSent = true)
       writeFrame(output, Data(streamId, chunk, endStream = last))
       output.flush()
       window -= length
       sent += length
+      if (first) {
+        first = false
+        gate.foreach(_.awaitRest(15000L))
+      }
     }
   }
 

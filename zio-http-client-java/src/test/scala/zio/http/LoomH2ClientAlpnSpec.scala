@@ -12,6 +12,7 @@ import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -19,11 +20,17 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509ExtendedTrustManager
 
 import zio._
+import zio.blocks.chunk.Chunk
 import zio.blocks.config.Secret
 import zio.blocks.context.Context
 import zio.blocks.endpoint.RoutePattern
 import zio.test.TestAspect.sequential
 import zio.test._
+
+import zio.http.h2.FrameCodec
+import zio.http.h2.H2Error
+import zio.http.h2.H2Frame
+import zio.http.h2.H2Frame._
 
 /**
  * Todo 14: the Loom H2 client driver negotiates per [[ClientAlpnPolicy]].
@@ -164,6 +171,102 @@ tylLU8iZnM9E7+/GSVghdQ==
               response.version == Version.`HTTP/1.1`,
               response.status == Status.Ok,
               body == "h11-fallback-ok",
+            )
+          }
+        }
+      },
+      test("H2PreferredWithH11Fallback falls back to the JDK h1.1 leg against a cleartext h1.1-only endpoint") {
+        withCleartextH1OnlyStubServer { port =>
+          ZIO.attemptBlocking {
+            val config   = ClientConfig()
+            val driver   = LoomH2ClientDriver(config)
+            val response = driver.send(Request.get(absUrl(s"http://127.0.0.1:$port/")))
+            val body     = new String(response.body.toArray, StandardCharsets.UTF_8)
+            proof(s"h2c-h11-fallback negotiated=${response.version} status=${response.status} body=$body")
+            assertTrue(
+              response.version == Version.`HTTP/1.1`,
+              response.status == Status.Ok,
+              body == "h1-clear-fallback-ok",
+            )
+          }
+        }
+      },
+      test(
+        "H2C failures after request commit never replay the request over h1.1 (one handler execution, original error)",
+      ) {
+        val executions = new AtomicInteger(0)
+        val accepted   = new AtomicInteger(0)
+        withSharedCleartextStubServer(executions, accepted) { port =>
+          ZIO.attemptBlocking {
+            val driver = LoomH2ClientDriver(ClientConfig())
+            val error  =
+              try {
+                driver.send(Request.get(absUrl(s"http://127.0.0.1:$port/reset-after-handler")))
+                null
+              } catch {
+                case failure: Throwable => failure
+              }
+            proof(
+              s"h2c-no-replay error=${Option(error).map(e => e.getClass.getSimpleName + ":" + e.getMessage)} " +
+                s"executions=${executions.get()} accepted=${accepted.get()}",
+            )
+            (error, executions.get(), accepted.get())
+          }.map { case (error, execs, connections) =>
+            assertTrue(
+              error != null,
+              error.isInstanceOf[java.io.IOException],
+              Option(error.getMessage).exists(_.toLowerCase(java.util.Locale.ROOT).contains("reset")),
+              execs == 1,
+              connections == 1,
+            )
+          }
+        }
+      },
+      test("PooledLoomH2Client fresh-connection TLS h1.1 fallback releases permits and delegates to JDK h1.1") {
+        withH11StubServer(List("http/1.1")) { port =>
+          ZIO.attemptBlocking {
+            val pool =
+              PooledLoomH2Client(ClientConfig(pool = PoolConfig(maxPerHost = 1, maxTotal = 1)), trustAllSslContext())
+            try {
+              val response = pool.send(Request.get(absUrl(s"https://127.0.0.1:$port/")))
+              val body     = new String(response.body.toArray, StandardCharsets.UTF_8)
+              val stats    = pool.stats
+              proof(
+                s"pooled-tls-h11-fallback negotiated=${response.version} status=${response.status} body=$body stats=$stats",
+              )
+              (response.version, response.status, body, stats)
+            } finally pool.close()
+          }.map { case (version, status, body, stats) =>
+            assertTrue(
+              version == Version.`HTTP/1.1`,
+              status == Status.Ok,
+              body == "h11-fallback-ok",
+              stats.checkedOut == 0,
+              stats.queued == 0,
+            )
+          }
+        }
+      },
+      test("PooledLoomH2Client fresh-connection cleartext h1.1 fallback releases permits and delegates to JDK h1.1") {
+        withCleartextH1OnlyStubServer { port =>
+          ZIO.attemptBlocking {
+            val pool = PooledLoomH2Client(ClientConfig(pool = PoolConfig(maxPerHost = 1, maxTotal = 1)))
+            try {
+              val response = pool.send(Request.get(absUrl(s"http://127.0.0.1:$port/")))
+              val body     = new String(response.body.toArray, StandardCharsets.UTF_8)
+              val stats    = pool.stats
+              proof(
+                s"pooled-clear-h11-fallback negotiated=${response.version} status=${response.status} body=$body stats=$stats",
+              )
+              (response.version, response.status, body, stats)
+            } finally pool.close()
+          }.map { case (version, status, body, stats) =>
+            assertTrue(
+              version == Version.`HTTP/1.1`,
+              status == Status.Ok,
+              body == "h1-clear-fallback-ok",
+              stats.checkedOut == 0,
+              stats.queued == 0,
             )
           }
         }
@@ -352,6 +455,204 @@ tylLU8iZnM9E7+/GSVghdQ==
           i += 1
         }
       }
+    }
+  }
+
+  private def withCleartextH1OnlyStubServer[R](
+    use: Int => ZIO[R, Throwable, TestResult],
+  ): ZIO[R & Scope, Throwable, TestResult] =
+    withRawCleartextStub(handleH1OnlyStub)(use)
+
+  private def withSharedCleartextStubServer[R](
+    executions: AtomicInteger,
+    accepted: AtomicInteger,
+  )(use: Int => ZIO[R, Throwable, TestResult]): ZIO[R & Scope, Throwable, TestResult] =
+    withRawCleartextStub((socket, _) => handleSharedCleartextStub(socket, executions), accepted)(use)
+
+  private def withRawCleartextStub[R](
+    connectionHandler: (Socket, AtomicInteger) => Unit,
+    acceptedCounter: AtomicInteger = new AtomicInteger(0),
+  )(use: Int => ZIO[R, Throwable, TestResult]): ZIO[R & Scope, Throwable, TestResult] =
+    ZIO
+      .acquireRelease(
+        ZIO.attempt {
+          val serverSocket = new ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+          val running      = new AtomicBoolean(true)
+          val acceptor     = Thread.ofVirtual().name("loom-h2client-cleartext-stub").start { () =>
+            while (running.get()) {
+              try {
+                val raw = serverSocket.accept()
+                acceptedCounter.incrementAndGet()
+                Thread
+                  .ofVirtual()
+                  .name("loom-h2client-cleartext-stub-conn")
+                  .start(() => {
+                    try connectionHandler(raw, acceptedCounter)
+                    catch { case _: Throwable => () }
+                    finally {
+                      try raw.close()
+                      catch { case _: Throwable => () }
+                    }
+                  })
+              } catch {
+                case _: java.net.SocketException => ()
+              }
+            }
+          }
+          (serverSocket, running, acceptor)
+        },
+      ) { case (serverSocket, running, acceptor) =>
+        ZIO.succeed {
+          running.set(false)
+          try serverSocket.close()
+          catch { case _: Throwable => () }
+          acceptor.join(5000L)
+        }
+      }
+      .flatMap { case (serverSocket, _, _) => use(serverSocket.getLocalPort) }
+
+  private def handleH1OnlyStub(socket: Socket, _accepted: AtomicInteger): Unit = {
+    socket.setSoTimeout(10000)
+    val input  = socket.getInputStream
+    val prefix = readPrefix(input)
+    if (prefix != null && new String(prefix, StandardCharsets.US_ASCII) == "PRI ") {
+      // H2C preface detected: this endpoint only speaks HTTP/1.1; closing makes
+      // the client's pre-request handshake fail (no request was committed).
+      socket.close()
+    } else if (prefix != null) {
+      readHead(input, prefix)
+      val body = "h1-clear-fallback-ok".getBytes(StandardCharsets.UTF_8)
+      val head =
+        s"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n"
+      val out  = socket.getOutputStream
+      out.write(head.getBytes(StandardCharsets.US_ASCII))
+      out.write(body)
+      out.flush()
+    }
+  }
+
+  private def handleSharedCleartextStub(socket: Socket, executions: AtomicInteger): Unit = {
+    socket.setSoTimeout(10000)
+    val input  = socket.getInputStream
+    val output = socket.getOutputStream
+    val prefix = readPrefix(input)
+    if (prefix != null && new String(prefix, StandardCharsets.US_ASCII) == "PRI ") {
+      val rest   = new Array[Byte](20)
+      readFully(input, rest, 0, rest.length)
+      writeFrame(output, Settings(ack = false, Nil))
+      output.flush()
+      val reader = new StubFrameReader(input)
+      var done   = false
+      while (!done) {
+        reader.readFrame() match {
+          case Headers(streamId, _, _, _, _, _) =>
+            executions.incrementAndGet()
+            writeFrame(output, RstStream(streamId, H2Error.Code.CANCEL))
+            output.flush()
+            done = true
+          case Settings(false, _)               =>
+            writeFrame(output, Settings(ack = true, Nil))
+            output.flush()
+          case Ping(false, data)                =>
+            writeFrame(output, Ping(ack = true, data))
+            output.flush()
+          case _                                => ()
+        }
+      }
+      // Keep the socket open until the client closes after observing the RST,
+      // so the reset frame is not raced by a FIN.
+      try input.read()
+      catch { case _: Throwable => () }
+    } else if (prefix != null) {
+      // A fallback HTTP/1.1 request reaching the shared cleartext server proves
+      // the request was replayed after the H2 commit: count it and answer 200.
+      executions.incrementAndGet()
+      readHead(input, prefix)
+      val body = "h1-should-not-run".getBytes(StandardCharsets.UTF_8)
+      val head =
+        s"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n"
+      output.write(head.getBytes(StandardCharsets.US_ASCII))
+      output.write(body)
+      output.flush()
+    }
+  }
+
+  private def readPrefix(input: java.io.InputStream): Array[Byte] = {
+    val prefix = new Array[Byte](4)
+    val first  = input.read(prefix, 0, 4)
+    if (first < 0) null
+    else {
+      if (first < 4) readFully(input, prefix, first, 4 - first)
+      prefix
+    }
+  }
+
+  private def readFully(input: java.io.InputStream, into: Array[Byte], offset: Int, length: Int): Unit = {
+    var filled = 0
+    while (filled < length) {
+      val read = input.read(into, offset + filled, length - filled)
+      if (read < 0) throw new java.io.EOFException("stub EOF")
+      filled += read
+    }
+  }
+
+  private def readHead(input: java.io.InputStream, prefix: Array[Byte]): Unit = {
+    val buffer = new java.io.ByteArrayOutputStream()
+    buffer.write(prefix, 0, prefix.length)
+    val tail   = new Array[Int](4)
+    var seen   = 0
+    prefix.foreach { b =>
+      val v = b & 0xff
+      tail(3) = tail(2)
+      tail(2) = tail(1)
+      tail(1) = tail(0)
+      tail(0) = v
+      seen += 1
+    }
+    var done   = false
+    while (!done && buffer.size() < 65536) {
+      val next = input.read()
+      if (next < 0) done = true
+      else {
+        buffer.write(next)
+        tail(3) = tail(2)
+        tail(2) = tail(1)
+        tail(1) = tail(0)
+        tail(0) = next
+        seen += 1
+        if (
+          seen >= 4 && tail(3) == '\r'.toInt && tail(2) == '\n'.toInt && tail(1) == '\r'.toInt && tail(0) == '\n'.toInt
+        )
+          done = true
+      }
+    }
+  }
+
+  private def writeFrame(output: java.io.OutputStream, frame: H2Frame): Unit = {
+    val bytes = FrameCodec.encode(frame).toArray
+    output.write(bytes, 0, bytes.length)
+  }
+
+  private final class StubFrameReader(input: java.io.InputStream) {
+    private var buffer = Chunk.empty[Byte]
+
+    def readFrame(): H2Frame = {
+      var result: H2Frame = null
+      while (result == null) {
+        FrameCodec.decode(buffer) match {
+          case Right((decoded, rest))         =>
+            buffer = rest
+            result = decoded
+          case Left(H2Error.InsufficientData) =>
+            val chunk = new Array[Byte](8192)
+            val read  = input.read(chunk)
+            if (read < 0) throw new java.io.EOFException("stub EOF mid-frame")
+            buffer = buffer ++ Chunk.fromArray(java.util.Arrays.copyOf(chunk, read))
+          case Left(error)                    =>
+            throw new java.io.IOException("stub bad frame: " + error)
+        }
+      }
+      result
     }
   }
 

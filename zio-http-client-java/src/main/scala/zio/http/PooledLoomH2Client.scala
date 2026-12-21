@@ -113,10 +113,23 @@ final class PooledLoomH2Client private (
   }
 
   def send(request: Request): Response =
-    sendCancellable(request).await()
+    Redirects.follow(request, config, sendRaw)
+
+  /** Single-hop exchange; redirects are handled by [[Redirects.follow]]. */
+  private def sendRaw(request: Request): Response =
+    try sendCancellable(request).await()
+    catch {
+      // A fresh pooled checkout (no idle connection) can discover an
+      // h1.1-only peer while opening the connection. checkout() has already
+      // released the slot permits before letting the internal signal escape;
+      // delegate once to the one-shot JDK h1.1 leg (never replay an H2
+      // exchange that already committed a request).
+      case _: H11FallbackSignal => h11Fallback().sendRaw(request)
+    }
 
   /**
-   * Starts an exchange, acquiring its pool slot immediately.
+   * Starts an exchange, acquiring its pool slot immediately. Redirects are
+   * followed by [[send]]; this one-hop entry point returns the first response.
    * [[CancellableExchange.await]] blocks the calling (virtual) thread for the
    * response HEADERS; the body - unless empty - streams lazily and holds the
    * slot until fully consumed.
@@ -165,26 +178,42 @@ final class PooledLoomH2Client private (
       )
     }
     try {
-      val deadlineNanos = java.lang.System.nanoTime() + acquireTimeoutMs() * 1000000L
-      if (!globalPermits.tryAcquire(deadlineNanos - java.lang.System.nanoTime(), TimeUnit.NANOSECONDS))
+      val deadlineNanos  = java.lang.System.nanoTime() + acquireTimeoutMs() * 1000000L
+      val globalAcquired =
+        try globalPermits.tryAcquire(deadlineNanos - java.lang.System.nanoTime(), TimeUnit.NANOSECONDS)
+        catch {
+          case interrupted: InterruptedException =>
+            Thread.currentThread().interrupt()
+            throw interrupted
+        }
+      if (!globalAcquired)
         throw new TimeoutException(
           s"Timed out acquiring a pooled connection for $key after ${acquireTimeoutMs()}ms " +
             s"(maxTotal=${poolConfig.maxTotal})",
         )
       try {
-        val remaining = deadlineNanos - java.lang.System.nanoTime()
-        if (!permitsFor(key).tryAcquire(remaining, TimeUnit.NANOSECONDS))
+        val remaining    = deadlineNanos - java.lang.System.nanoTime()
+        val hostAcquired =
+          try permitsFor(key).tryAcquire(remaining, TimeUnit.NANOSECONDS)
+          catch {
+            case interrupted: InterruptedException =>
+              Thread.currentThread().interrupt()
+              throw interrupted
+          }
+        if (!hostAcquired)
           throw new TimeoutException(
             s"Timed out acquiring a pooled connection for $key after ${acquireTimeoutMs()}ms " +
               s"(maxPerHost=${poolConfig.maxPerHost})",
           )
       } catch {
-        case timeout: TimeoutException =>
+        case failure: Throwable =>
+          // Release the global permit on any failure/interrupt waiting for the
+          // per-host permit (the interrupt flag was restored above).
           globalPermits.release()
-          throw timeout
+          throw failure
       }
       checkedOut.incrementAndGet()
-      val existing      = lock.synchronized {
+      val existing       = lock.synchronized {
         sweepIdleLocked()
         popLiveLocked(key)
       }
@@ -342,7 +371,7 @@ final class PooledLoomH2Client private (
     }
   }
 
-  private def h11Fallback(): Client =
+  private def h11Fallback(): JavaH2Client =
     sslContextOverride match {
       case Some(context) => JavaH2Client.h11(config, context)
       case None          => JavaH2Client.h11(config)
@@ -441,7 +470,7 @@ final class PooledLoomH2Client private (
           } catch {
             case fallback: H11FallbackSignal =>
               checkout.finish()
-              return h11Fallback().send(request)
+              return h11Fallback().sendRaw(request)
             case failure: Throwable          =>
               checkout.finish()
               throw failure
@@ -451,14 +480,14 @@ final class PooledLoomH2Client private (
           } catch {
             case fallback: H11FallbackSignal =>
               checkout.finish()
-              h11Fallback().send(request)
+              h11Fallback().sendRaw(request)
             case failure: Throwable          =>
               checkout.finish()
               throw failure
           }
         case fallback: H11FallbackSignal =>
           checkout.finish()
-          h11Fallback().send(request)
+          h11Fallback().sendRaw(request)
         case failure: Throwable          =>
           checkout.finish()
           throw failure

@@ -1,14 +1,11 @@
 package zio.http
 
-import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
-
-import scala.util.control.NonFatal
 
 /**
  * Loom (virtual-thread, blocking) HTTP client driver with policy-driven
@@ -51,7 +48,10 @@ class LoomH2ClientDriver(
   // programmatic SSLContext bypasses structured config entirely.
   if (sslContextOverride.isEmpty) ClientTlsSupport.validateTlsMaterial(config.tls)
 
-  def send(request: Request): Response = {
+  def send(request: Request): Response =
+    Redirects.follow(request, config, sendRaw)
+
+  private[http] def sendRaw(request: Request): Response = {
     val url  = request.url
     if (!url.isAbsolute) throw new IllegalArgumentException("LoomH2ClientDriver requires absolute request URLs")
     val host = url.host.getOrElse(
@@ -99,15 +99,22 @@ class LoomH2ClientDriver(
     } catch {
       // The H2 exchange itself succeeded: a fallback would only re-download
       // the same over-cap body under another protocol and mask the cause.
-      case cap: ResponseBodyTooLarge                                                       =>
+      case cap: ResponseBodyTooLarge                                                                     =>
         closeQuietly(socket)
         throw cap
-      case NonFatal(failure) if config.alpn == ClientAlpnPolicy.H2PreferredWithH11Fallback =>
+      case handshake: H2HandshakeException if config.alpn == ClientAlpnPolicy.H2PreferredWithH11Fallback =>
+        // Only a pre-request handshake/preface failure may fall back to the
+        // h1.1 leg: no request HEADERS/DATA has been committed yet, so a
+        // h1.1-only server can be tried safely. Any failure after the request
+        // was committed must surface unchanged (never replay the request).
         closeQuietly(socket)
-        h11Fallback().send(request)
-      case NonFatal(failure)                                                               =>
+        h11Fallback().sendRaw(request)
+      case handshake: H2HandshakeException                                                               =>
         closeQuietly(socket)
-        throw new IOException(s"H2C prior-knowledge exchange failed under ${config.alpn}: $failure")
+        throw handshake
+      case failure: Throwable                                                                            =>
+        closeQuietly(socket)
+        throw failure
     } finally {
       closeQuietly(socket)
     }
@@ -142,7 +149,7 @@ class LoomH2ClientDriver(
         case "http/1.1" =>
           closeQuietly(socket)
           config.alpn match {
-            case ClientAlpnPolicy.H2PreferredWithH11Fallback => h11Fallback().send(request)
+            case ClientAlpnPolicy.H2PreferredWithH11Fallback => h11Fallback().sendRaw(request)
             case policy                                      =>
               throw new SSLHandshakeException(
                 s"ClientAlpnPolicy $policy forbids the negotiated protocol 'http/1.1' (server $host:$port)",
@@ -163,7 +170,7 @@ class LoomH2ClientDriver(
     }
   }
 
-  private def h11Fallback(): Client =
+  private def h11Fallback(): JavaH2Client =
     sslContextOverride match {
       case Some(context) => JavaH2Client.h11(config, context)
       case None          => JavaH2Client.h11(config)

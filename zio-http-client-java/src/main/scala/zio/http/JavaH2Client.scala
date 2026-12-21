@@ -43,7 +43,11 @@ class JavaH2Client(
    */
   private lazy val httpClient: HttpClient = httpClient0
 
-  def send(request: Request): Response = {
+  def send(request: Request): Response =
+    Redirects.follow(request, config, sendRaw)
+
+  /** Single-hop exchange; redirects are handled by [[Redirects.follow]]. */
+  private[http] def sendRaw(request: Request): Response = {
     val javaRequest  = toJavaRequest(request)
     val javaResponse = httpClient.send(javaRequest, JavaH2Client.boundedByteArrayHandler(config.maxResponseBodySize))
 
@@ -68,10 +72,18 @@ class JavaH2Client(
     }
 
   private def toJavaRequest(request: Request): HttpRequest = {
-    val builder = HttpRequest
+    val baseBuilder = HttpRequest
       .newBuilder(toUri(request.url))
       .timeout(config.effectiveRequestTimeout)
-      .method(request.method.name, toBodyPublisher(request.body))
+    val builder     =
+      if (request.body.isEmpty)
+        request.method match {
+          case Method.GET    => baseBuilder.GET()
+          case Method.HEAD   => baseBuilder.HEAD()
+          case Method.DELETE => baseBuilder.DELETE()
+          case other         => baseBuilder.method(other.name, HttpRequest.BodyPublishers.noBody())
+        }
+      else baseBuilder.method(request.method.name, toBodyPublisher(request.body))
 
     val headerPairs = request.headers.toList
     var i           = 0
@@ -239,7 +251,9 @@ object JavaH2Client {
       .newBuilder()
       .version(version)
       .connectTimeout(config.effectiveConnectTimeout)
-      .followRedirects(if (config.followRedirects) HttpClient.Redirect.NORMAL else HttpClient.Redirect.NEVER)
+      // Redirects are handled once by the shared Redirects helper across all
+      // legs; the JDK client must never follow on its own.
+      .followRedirects(HttpClient.Redirect.NEVER)
       .sslContext(context)
     val params  = ClientTlsSupport.alpnParameters(offerProtocols(config, version), config.tls, context)
     builder.sslParameters(params).build()
