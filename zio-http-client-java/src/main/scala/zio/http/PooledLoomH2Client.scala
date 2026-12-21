@@ -114,12 +114,29 @@ final class PooledLoomH2Client private (
     drained.foreach(_.close())
   }
 
-  def send(request: Request): Response =
-    Redirects.follow(request, config, sendRaw)
+  def send(request: Request): Response = {
+    val response = Redirects.follow(request, config, sendRaw)
+    decodeFinalResponse(request, response)
+  }
+
+  /**
+   * Decodes the final response per config. If header validation fails eagerly
+   * (e.g. Strict unsupported Content-Encoding), the raw response body is
+   * drained so its pool slot is released before the error propagates.
+   */
+  private def decodeFinalResponse(request: Request, response: Response): Response =
+    try ClientDecompression.decodeFinal(request, response, config)
+    catch {
+      case failure: Throwable =>
+        try {
+          val _ = response.body.toStream.runFold(0L)((count: Long, _: Byte) => count + 1L)
+        } catch { case _: Throwable => () }
+        throw failure
+    }
 
   /** Single-hop exchange; redirects are handled by [[Redirects.follow]]. */
   private def sendRaw(request: Request): Response =
-    try sendCancellable(request).await()
+    try sendCancellable(request).awaitRaw()
     catch {
       // A fresh pooled checkout (no idle connection) can discover an
       // h1.1-only peer while opening the connection. checkout() has already
@@ -137,8 +154,9 @@ final class PooledLoomH2Client private (
    * slot until fully consumed.
    */
   def sendCancellable(request: Request): CancellableExchange = {
-    val (key, _, _, _) = route(request)
-    new CancellableExchange(key, request)
+    val outgoing       = ClientDecompression.withAcceptEncoding(request, config)
+    val (key, _, _, _) = route(outgoing)
+    new CancellableExchange(key, outgoing)
   }
 
   private def route(request: Request): (PoolKey, String, Int, String) = {
@@ -439,14 +457,26 @@ final class PooledLoomH2Client private (
       }
 
     /**
-     * Blocks for the response HEADERS and returns the response. The body -
-     * unless empty - streams lazily and holds the pool slot until fully
-     * consumed (or cancelled / failed). Throws [[StaleConnectionException]]-
-     * free errors: pre-flush transport failures retry once on a fresh
-     * connection; [[TimeoutException]] on deadline expiry;
-     * [[java.util.concurrent.CancellationException]] when cancelled.
+     * Blocks for the response HEADERS and returns the decoded final response.
+     * The body - unless empty - streams lazily and holds the pool slot until
+     * fully consumed (or cancelled / failed). Throws
+     * [[StaleConnectionException]]-free errors: pre-flush transport failures
+     * retry once on a fresh connection; [[TimeoutException]] on deadline
+     * expiry; [[java.util.concurrent.CancellationException]] when cancelled.
      */
     def await(): Response = {
+      val raw = awaitRaw()
+      try ClientDecompression.decodeFinal(request, raw, config)
+      catch {
+        case failure: Throwable =>
+          try {
+            val _ = raw.body.toStream.runFold(0L)((count: Long, _: Byte) => count + 1L)
+          } catch { case _: Throwable => () }
+          throw failure
+      }
+    }
+
+    private[PooledLoomH2Client] def awaitRaw(): Response = {
       if (cancelled.get()) {
         checkout.finish()
         throw new java.util.concurrent.CancellationException("H2 request was cancelled before sending")
