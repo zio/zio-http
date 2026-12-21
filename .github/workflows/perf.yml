@@ -59,6 +59,52 @@ on:
         required: false
         default: '3'
         type: string
+  workflow_call:
+    inputs:
+      h1_scenarios:
+        description: 'H1 scenarios (comma-separated, or "all")'
+        required: false
+        default: 'get-small,post-fixed,not-found-discard'
+        type: string
+      h1_connections:
+        description: 'H1 keep-alive connections'
+        required: false
+        default: '8'
+        type: string
+      h1_duration:
+        description: 'H1 measured duration per scenario (seconds)'
+        required: false
+        default: '3'
+        type: string
+      h1_warmup:
+        description: 'H1 unmeasured warmup request budget (total, ~3 s locally at 8 connections)'
+        required: false
+        default: '300000'
+        type: string
+      h2_bytes:
+        description: 'H2 streaming body size in bytes'
+        required: false
+        default: '10485760'
+        type: string
+      run_load:
+        description: 'Run H2_LOAD_FULL load cells (2 GiB cumulative + concurrent streams)'
+        required: false
+        default: true
+        type: boolean
+      run_soak:
+        description: 'Run the mixed H1/H2 soak (H2_SOAK_MINUTES)'
+        required: false
+        default: true
+        type: boolean
+      soak_minutes:
+        description: 'Mixed soak duration in minutes'
+        required: false
+        default: '3'
+        type: string
+  push:
+    # Every push build of the v4 line runs the gate; snapshot publishing also
+    # calls this workflow as a required job (see snapshot.yml).
+    branches: ['v4.x']
   schedule:
     # Weekly on Monday at 03:00 UTC.
     - cron: '0 3 * * 1'
