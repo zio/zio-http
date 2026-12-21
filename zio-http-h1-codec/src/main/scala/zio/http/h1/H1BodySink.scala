@@ -123,6 +123,14 @@ private[h1] trait H1BodySink {
    * pure: no I/O, no exceptions, no blocking.
    */
   def onEvent(event: H1BodyEvent): H1BodyDecision
+
+  /**
+   * Inbound body bytes the sink wants next, or `Int.MaxValue` when the sink
+   * does not impose a body-demand bound. A machine-backed sink returns
+   * `H1StreamMachine.demand`; the decoder uses it to bound a streaming slice
+   * and the transport uses it to size socket reads.
+   */
+  def demand: Int = Int.MaxValue
 }
 
 private[h1] object H1BodySink {

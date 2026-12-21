@@ -303,9 +303,10 @@ private[http] trait StreamMachine[S <: StreamState, I <: In, O <: Out] {
   /**
    * Inbound body demand: bytes the machine wants next.
    *
-   * Advisory in this release: no production reader consults it yet (H1 reads
-   * are retention-bounded, H2 credit is `FlowController`-owned). `0` means
-   * "stop reading".
+   * `0` means "stop reading". The H1 driver derives its socket read length and
+   * streaming pull budget from it (bounded by the read buffer, retention room
+   * and route body allowance); the H2 receive side stays `FlowController`-owned
+   * while `sendDemand` gates outbound windows.
    */
   def demand(state: S): Int
 

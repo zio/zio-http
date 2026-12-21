@@ -24,8 +24,8 @@ thread, lock, clock and byte on the wire still belongs to an engine.
 | H1 request lifecycle effects (`Continue100`, `EndStream`, `Trailers`, `Respond`, `CloseConnection`) | `H1StreamMachine` `Out`, applied by `H1Transport` |
 | H2 inbound framing/classification (initial vs trailer HEADERS), remote `END_STREAM`, per-stream phase, local end | `H2StreamMachine`, through `H2StreamLifecycle` |
 | H2 request-body streaming/prefetch, effective limit, reset codes on cap/mismatch | `H2Transport` + `H2RequestBody` (policy shared via `BodyDeliveryPolicy`) |
-| H1 head-first routing, body policy (`Buffer`/`Stream`/`Discard`), sequential turn loop, keep-alive | `H1Transport` + `H1Decoder` + `H1RequestBody` |
-| H1 byte scanner, header/line parsing, `Host`/`Expect` validation, chunk CRLF scanning, adaptive read buffer | `H1Decoder` |
+| H1 head-first routing, body policy (`Buffer`/`Stream`/`Discard`), demand-sized reads, sequential turn loop, keep-alive | `H1Transport` + `H1Decoder` + `H1RequestBody` |
+| H1 byte scanner, header/line parsing, `Host`/`Expect` validation, chunk CRLF scanning, adaptive read buffer, demand-capped streaming slices | `H1Decoder` |
 | Connection framing loop, preface, SETTINGS, `highestStreamId`, GOAWAY, mux capacity and `isClosed` | `H2Connection` |
 | HPACK decode order (reader thread) and encode order (write lock), CONTINUATION assembly and its caps | `H2Connection` + `hpack` |
 | PRIORITY (ignored), RST tolerance bookkeeping for closed streams | `H2Connection` |
@@ -257,7 +257,9 @@ stack trace. Drivers decide what to log; the machine stays silent.
     head; a chunked body is rejected on the byte that crosses the cap (see
     deviation 4), not after the terminal chunk.
 17. Adaptive read buffer (1 KiB → 64 KiB) and the per-connection retention
-    bound remain driver-owned.
+    bound remain driver-owned, and each read is demand-gated: its length is
+    `min(buffer, retention room, H1StreamMachine.demand)` (plus the route's
+    remaining body allowance on a streaming pull), never the buffer alone.
 
 ### H2
 
@@ -307,6 +309,7 @@ Adoption and receive-flow-control specs added by the stack:
 | `H1BodySinkEventsSpec` (h1-codec) | every decoder body event fires once per scanned unit; the default sink reproduces `H1Request` byte-for-byte |
 | `H1MachineSinkAdapterSpec` | event → `In` → `Out` → sink decision round-trip |
 | `H1StreamingBodySpec`, `H1MachineSmugglingGuardSpec`, `H1MachineLifecycleSpec` | incremental H1 bodies, the smuggling corpus through the machine path, and `Continue100`/`EndStream`/`Trailers`/`Respond`/`CloseConnection` applied from `Out` |
+| `H1DemandGatingSpec` (8 tests) | demand-sized H1 reads over a trace stream, per-route limit read cap, chunk-demand slices, prefetch reads, pipelined pairing after a streamed body, and a live slow-consumer backpressure/resume without RST |
 | `H2MachineOutboundAdoptionSpec` | response + terminal trailers lifecycle with the machine deciding the local end |
 | `H2ReceiveWindowAccountingSpec` | charged at wire size, windows clamp at zero, credit ≤ consumed, reset true-up; streaming/buffered delivery split pinned by `FlowControllerStreamingCreditSpec` |
 | `H2WindowUpdateEmissionSpec` | the wire side: half-window credit, setup has no connection WU, no per-stream WU after `END_STREAM` |
@@ -314,7 +317,7 @@ Adoption and receive-flow-control specs added by the stack:
 | `H2WindowUpdateFloodBoundSpec` (3 tests) | 256 KiB 1-byte trickle completes; WU : DATA amortisation bound; no per-stream WU after `END_STREAM`; credit threshold never exceeds the advertised window |
 | `H2WindowUpdateLoadSpec` (2 tests) | reproducible 1 MiB single-stream and 8 × 1 MiB concurrent-stream evidence (numbers in `docs/plans/load-evidence.md`) |
 
-`serverLoom` at this tip: **777 tests**, 0 failures (4 ignored).
+`serverLoom` at this tip: **787 tests**, 0 failures (4 ignored).
 
 Head-only H1 cases are cross-checked against `H1Framing.resolve` as an oracle,
 so the machine and the shipped codec cannot drift on framing without a test
@@ -435,9 +438,11 @@ and every socket/thread concern.
 6. **H2 204/304 response bodies are still not suppressed.** That is response
    policy, not inbound framing; H1 suppresses it in `H1Transport.writeResponse`,
    H2 does not. Unchanged by the adoption.
-7. **H1 demand is advisory today.** The machine reports `demand`, but
-   `H1Transport` still drives reads through the decoder's own buffering; the
-   integer is pinned by tests and is not yet the read-size contract.
+7. **H1 demand is enforced by the driver.** `H1StreamMachine.demand` is the
+   read-size contract: `H1Transport` sizes socket reads from it and `H1Decoder`
+   caps streaming slices by it, bounded by the read buffer, retention room and
+   route body allowance (see `docs/plans/issues/h1-demand-gating.md`). Head and
+   trailer reads still use the full buffer because demand is `0` there.
 
 H2 request bodies now stream by default through `H2RequestBody` and
 `FlowController` (with small declared bodies prefetched by
@@ -448,11 +453,12 @@ H2 request bodies now stream by default through `H2RequestBody` and
 Filed as issue notes, each stating scope, why it is deferred and what would
 have to change:
 
-- `docs/plans/issues/h1-demand-gating.md` — make `H1StreamMachine.demand` the
-  actual read-size contract.
 - `docs/plans/issues/request-trailers.md` — decision A: keep validating and
   dropping request trailers; handlers do not receive them (revisit with option
   B first if a concrete use case appears).
+
+`docs/plans/issues/h1-demand-gating.md` is resolved: `H1StreamMachine.demand` is
+now the H1 read-size and streaming-slice contract (`H1DemandGatingSpec`).
 
 Two behaviours are documented rather than deferred because they are
 intentional: H1's connection-fatal framing errors (single implicit stream) and
@@ -476,7 +482,7 @@ Kept, with the reason:
 | `RequestBodyException` (public) | thrown by `H1RequestBody`/`H2RequestBody` and mapped by each transport to the protocol outcome (413/400/close or reset); one public error contract shared by both protocols and not a duplicate of `StreamError` |
 | `H2Transport` body-cap and declared-length checks | the machine runs with `maxBodyBytes = Long.MaxValue` because `Connector.maxRequestBodySize` is enforced, with the exact reset codes, while the body is read; enabling it in both places would double-report |
 | `H2StreamMachine`'s `receiveWindow` / `autoWindowUpdate` / `Out.WindowUpdate` | the machine's window model is part of its tested contract (`H2StreamMachineSpec`) and the opt-in path for a future driver; production keeps it unlimited so it cannot double count with `FlowController` (see known deviations) |
-| `H1MachineSink.demand` | the machine's read-size contract is tested and is the prerequisite for demand-gated reads; the driver does not consult it yet (deferred issue) |
+| `H1BodySink.demand` / `H1MachineSink.demand` | the machine's demand is the H1 read-size and streaming-slice contract, consulted by `H1Transport` and `H1Decoder`; `H1BodySink.demand` defaults to unbounded for the codec's strict assembling sink |
 | `FlowController` send side | still the outbound window owner and park for response writes; `sendDemand` adoption is not part of this stack |
 
 Two duplicate-looking rules that stay duplicated on purpose: H1's

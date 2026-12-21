@@ -30,7 +30,7 @@ private[h1] final class H1MachineSink(
   def out: List[Out] = lastEffects
 
   /** Body bytes the machine still wants; `0` means the body is complete. */
-  def demand: Int = machine.demand(state)
+  override def demand: Int = machine.demand(state)
 
   /** The terminal machine failure, if the message failed. */
   def failure: Option[H1Error] = state.failure.flatMap(_.h1Error)

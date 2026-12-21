@@ -62,8 +62,11 @@ private[http] final class H1StreamMachine(
     else Transition(state.copy(phase = Phase.Closed), Nil)
 
   /**
-   * Bytes the machine will accept next; advisory in this release (no production
-   * reader consults it yet, reads are retention-bounded).
+   * Inbound body demand the H1 driver reads by: remaining fixed length, current
+   * chunk remaining, or the 64 KiB default while waiting for a chunk-size line;
+   * `0` after the terminal chunk or when closed. The transport bounds each
+   * socket read and streaming slice by this value (its read buffer, retention
+   * room and route allowance still apply).
    */
   def demand(state: H1State): Int =
     if (state.closed) 0
