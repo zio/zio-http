@@ -19,7 +19,21 @@ import scala.quoted.*
 import zio.blocks.combinators.Unions
 import zio.blocks.endpoint.{Alternator, AuthType, CodecKind, Endpoint, HttpCodec}
 import zio.blocks.mediatype.MediaType
-import zio.http.{Body, Client, Handler, Headers, QueryParams, Request, Response, ResultType, Route, URL, Version}
+import zio.http.{
+  Body,
+  Client,
+  Handler,
+  Headers,
+  MultipartForm,
+  MultipartLimits,
+  QueryParams,
+  Request,
+  Response,
+  ResultType,
+  Route,
+  URL,
+  Version,
+}
 import zio.http.ResultType._
 
 /**
@@ -78,6 +92,30 @@ extension [PathInput, Input, Err, Output, Auth <: AuthType](
   ): Route[Nothing] =
     ${
       EndpointImplementMacro.implementImpl[PathInput, Input, Err, Output, Auth, F](
+        'endpoint,
+        'handler,
+        'resultHandler,
+        'unions,
+      )
+    }
+
+  /**
+   * Turns this endpoint into a [[Route]] backed by a streaming handler.
+   *
+   * The handler has the same parameter classification as [[implement]] (decoded
+   * `Input`, `Request`, `Scope`, auth credential, context requirements, and raw
+   * `Body` / `Stream[Nothing, Byte]` / `MultipartForm` parameters), but returns
+   * `F[Err | Body]` instead of `F[Err | Output]`. Error results are encoded
+   * through `endpoint.error`; success bodies are returned directly without
+   * materialization, with the status and declared media type of
+   * `endpoint.output` (negotiated against the request `Accept` header).
+   */
+  transparent inline def implementStreaming[F[_]](inline handler: Any)(using
+    resultHandler: EndpointResultHandler[F],
+    unions: Unions.Unions.WithOut[Err, Body, Err | Body],
+  ): Route[Nothing] =
+    ${
+      EndpointImplementMacro.implementStreamingImpl[PathInput, Input, Err, Output, Auth, F](
         'endpoint,
         'handler,
         'resultHandler,
@@ -184,6 +222,22 @@ private[endpoint] object EndpointBridge {
     encodeResult(endpoint, result, alternator, Some(request))
 
   /**
+   * Encodes a streaming `Err | Body` result: errors through `endpoint.error`
+   * and bodies through [[EndpointCodec.encodeStreamingResponseForRequest]]
+   * using `endpoint.output`'s status and declared media types.
+   */
+  def encodeStreamingResultPublic[PathInput, Input, Err, Output, Auth <: AuthType](
+    endpoint: Endpoint[PathInput, Input, Err, Output, Auth],
+    result: Err | Body,
+    alternator: Alternator.WithOut[Err, Body, Err | Body],
+    request: Request,
+  ): Response =
+    alternator.separate(result) match {
+      case Left(err)   => EndpointCodec.encodeErrorResponseForRequest(endpoint.error, err, request)
+      case Right(body) => EndpointCodec.encodeStreamingResponseForRequest(endpoint.output, body, request)
+    }
+
+  /**
    * Enforces the endpoint's auth codec against the request. On success returns
    * the decoded credential (available to the handler as a parameter of the auth
    * requirement type); on failure returns the failure [[Response]] with the
@@ -214,8 +268,8 @@ private[endpoint] object EndpointBridge {
 
   /**
    * Decodes a request input, turning a decode failure into a ready HTTP error
-   * response (`415` for unsupported content types, `400` otherwise) carrying
-   * the descriptive decode error body.
+   * response (`415` for unsupported content types, `413` when multipart limits
+   * are exceeded, `400` otherwise) carrying the descriptive decode error body.
    */
   def decodeRequestOrResponse[Input](
     codec: HttpCodec[CodecKind.Request, Input],
@@ -224,6 +278,30 @@ private[endpoint] object EndpointBridge {
     EndpointCodec.decodeRequestWithStatus(codec, request) match {
       case Right(value) => Right(value)
       case Left(error)  => Left(Response.text(error.status, error.message))
+    }
+
+  /**
+   * Validates query/header request codec nodes while skipping body nodes; used
+   * when a streaming handler receives the raw request body instead of a decoded
+   * schema value.
+   */
+  def validateRequestWithoutBody[Input](
+    codec: HttpCodec[CodecKind.Request, Input],
+    request: Request,
+  ): Either[Response, Unit] =
+    EndpointCodec.validateRequestWithoutBody(codec, request) match {
+      case Right(value) => Right(value)
+      case Left(error)  => Left(Response.text(error.status, error.message))
+    }
+
+  /**
+   * Buffers and decodes the request body as `multipart/form-data` under the
+   * default limits, mapping multipart failures to HTTP error responses.
+   */
+  def decodeMultipartRequest(request: Request): Either[Response, MultipartForm] =
+    EndpointCodec.decodeMultipartForm(request, MultipartLimits.Default) match {
+      case Right(form) => Right(form)
+      case Left(error) => Left(Response.text(error.status, error.message))
     }
 
   private def challengeFor(auth: AuthType): Option[String] = auth match {
@@ -381,7 +459,7 @@ private[endpoint] object EndpointBridge {
       request.addHeader(name, value)
     }
     val withContentType = decomposed.body match {
-      case Some(body) => withHeaders.setHeader("Content-Type", body.contentType.mediaType.fullType)
+      case Some(body) => withHeaders.setHeader("Content-Type", body.contentType.render)
       case None       => withHeaders
     }
     withContentType.setHeader("Accept", acceptHeaderFor(endpoint))
