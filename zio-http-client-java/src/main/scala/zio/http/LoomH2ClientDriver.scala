@@ -29,14 +29,9 @@ import javax.net.ssl.SSLSocket
  *     protocols are never defaulted silently.
  *
  * Timeouts come from `ClientConfig.effectiveConnectTimeout` /
- * `effectiveRequestTimeout` (connect + socket read deadlines). Pooling is T15:
- * this driver opens one connection per `send` (single-connection, no pool, no
- * retry, bodies fully buffered) - [[PoolConfig]] is read where applicable and
- * its pooling semantics are deferred, not redefined.
- *
- * T15 seams: per-`send` connections (pooling/multiplexing), fully-buffered
- * bodies (streaming upload), no hostname endpoint identification on the raw H2
- * leg (the JDK fallback leg verifies per JDK defaults).
+ * `effectiveRequestTimeout` (connect + socket read deadlines). This driver
+ * opens one connection per `send` (no pool); request bodies stream from their
+ * body cursor frame by frame, and response bodies stream as well.
  */
 class LoomH2ClientDriver(
   config: ClientConfig,

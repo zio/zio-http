@@ -31,18 +31,19 @@ private[http] final class H2HandshakeException(message: String, cause: Throwable
 /**
  * Single-request HTTP/2 wire exchange over an already-connected byte stream.
  *
- * Speaks client prior-knowledge (`PRI * HTTP/2.0` preface + empty SETTINGS, RFC
- * 9113 section 3.4) on cleartext sockets and the exact same frame sequence on
- * TLS sockets that already negotiated `h2` via ALPN. Frame encoding/decoding
- * and HPACK are reused from h2-codec (`FrameCodec`, `Hpack`) - never
- * reimplemented here.
+ * Speaks client prior-knowledge (`PRI * HTTP/2.0` preface + SETTINGS
+ * advertising `ENABLE_PUSH=0`, RFC 9113 section 3.4) on cleartext sockets and
+ * the exact same frame sequence on TLS sockets that already negotiated `h2` via
+ * ALPN. Frame encoding/decoding and HPACK are reused from h2-codec
+ * (`FrameCodec`, `Hpack`) - never reimplemented here.
  *
- * Scope (T14): one request per connection, bodies fully buffered
- * (`Body.toArray`, like `JavaH2Client`). Connection pooling, multiplexed
- * streams, retries, and streaming upload belong to T15: the seams are the fixed
- * stream id (`StreamId`), the single `execute` call per socket in
- * [[LoomH2ClientDriver]], and [[PoolConfig]] (read by the driver where
- * applicable, pooling itself deferred).
+ * One request per connection. Request bodies stream from their body pull cursor
+ * (the `knownChunk` fast path slices in place; streaming bodies are pulled one
+ * frame at a time), and frames that arrive during upload are demultiplexed:
+ * control frames are handled, response frames are buffered for the response
+ * reader, and RST_STREAM/GOAWAY abort the upload. Seams remain fixed stream id
+ * (`StreamId`), one `execute` per socket in [[LoomH2ClientDriver]], and
+ * [[PoolConfig]] for the pooled leg.
  */
 private[http] object H2WireClient {
 
@@ -78,11 +79,12 @@ private[http] object H2WireClient {
     target: String,
     maxBodyBytes: Long = MaxBodyBytes,
   ): Response = {
-    val reader     = new FrameReader(input)
-    val negotiated =
+    val reader        = new FrameReader(input)
+    val writeLock     = new Object
+    val negotiated    =
       try {
         output.write(Preface)
-        writeFrame(output, Settings(ack = false, Nil))
+        writeFrame(output, Settings(ack = false, List(Setting(Setting.ENABLE_PUSH, 0L))))
         output.flush()
         awaitServerSettings(reader, output)
       } catch {
@@ -93,31 +95,96 @@ private[http] object H2WireClient {
             failure,
           )
       }
+    val upload        = new BodyUpload(request.body)
+    val pending       = new UploadResponseBuffer(StreamId, maxBodyBytes)
+    val knownEmpty    = upload.knownEmpty
+    val contentLength = upload.knownLength.filter(_ > 0L)
+    val headerBlock   = Hpack.encode(
+      pseudoHeaders(request, scheme, authority, target) ++ requestHeaders(request, contentLength),
+    )
 
-    val body        = request.body.toArray
-    val headerBlock = Hpack.encode(pseudoHeaders(request, scheme, authority, target) ++ requestHeaders(request, body))
-    writeFrame(output, Headers(StreamId, headerBlock, endStream = body.isEmpty, endHeaders = true))
-    output.flush()
-    sendBody(output, reader, body, negotiated)
+    writeLock.synchronized {
+      writeFrame(output, Headers(StreamId, headerBlock, endStream = knownEmpty, endHeaders = true))
+      output.flush()
+    }
 
-    readResponse(reader, output, maxBodyBytes)
+    val demux = new UploadDemux(
+      streamId = StreamId,
+      pending = pending,
+      readRawFrame = () => reader.readFrame(),
+      writeControl = frame => writeLock.synchronized { writeFrame(output, frame); output.flush() },
+      onConnWindow = increment => negotiated.connSendWindow += increment,
+      onStreamWindow = increment => negotiated.streamSendWindow += increment,
+      onSettings = settings => applySettings(settings, negotiated),
+      markDead = () => (),
+      isCancelled = () => false,
+      failCancelled = () => throw new IllegalStateException("one-shot HTTP/2 upload is not cancellable"),
+    )
+
+    val bodyComplete =
+      try
+        H2Upload.send(
+          StreamId,
+          upload,
+          demux,
+          () => negotiated.maxFrameSize,
+          () => negotiated.connSendWindow,
+          () => negotiated.streamSendWindow,
+          length => negotiated.connSendWindow -= length,
+          length => negotiated.streamSendWindow -= length,
+          writeData = (chunk, endStream) =>
+            writeLock.synchronized {
+              writeFrame(output, Data(StreamId, chunk, endStream))
+              output.flush()
+            },
+          onCommitted = () => (),
+          isCancelled = () => false,
+          failCancelled = () => throw new IllegalStateException("one-shot HTTP/2 upload is not cancellable"),
+        )
+      finally upload.close()
+
+    if (!bodyComplete) {
+      // The response completed before the request body did: close the local
+      // stream half so a peer that has not sent its own reset yet sees the
+      // upload cancelled, then deliver the buffered response.
+      try
+        writeLock.synchronized {
+          writeFrame(output, RstStream(StreamId, H2Error.Code.NO_ERROR))
+          output.flush()
+        }
+      catch { case _: Throwable => () }
+    }
+
+    readResponse(reader, output, maxBodyBytes, pending)
   }
 
-  private final class Negotiated(var maxFrameSize: Int, var sendWindow: Int)
+  private final class Negotiated(
+    var maxFrameSize: Int,
+    var connSendWindow: Int,
+    var streamInitialWindow: Int,
+    var streamSendWindow: Int,
+  )
+
+  private def applySettings(settings: List[Setting], negotiated: Negotiated): Unit =
+    settings.foreach {
+      case Setting(id, value) if id == Setting.MAX_FRAME_SIZE      =>
+        negotiated.maxFrameSize = math.min(math.max(value.toInt, 16384), 16777215)
+      case Setting(id, value) if id == Setting.INITIAL_WINDOW_SIZE =>
+        val next  = math.min(math.max(value.toLong, 0L), Int.MaxValue.toLong).toInt
+        val delta = next.toLong - negotiated.streamInitialWindow.toLong
+        negotiated.streamInitialWindow = next
+        negotiated.streamSendWindow =
+          math.min(math.max(negotiated.streamSendWindow.toLong + delta, 0L), Int.MaxValue.toLong).toInt
+      case _                                                       => ()
+    }
 
   private def awaitServerSettings(reader: FrameReader, output: OutputStream): Negotiated = {
-    val negotiated = new Negotiated(DefaultMaxFrame, DefaultSendWindow)
+    val negotiated = new Negotiated(DefaultMaxFrame, DefaultSendWindow, DefaultSendWindow, DefaultSendWindow)
     var done       = false
     while (!done) {
       reader.readFrame() match {
         case Settings(false, settings)                 =>
-          settings.foreach {
-            case Setting(id, value) if id == Setting.MAX_FRAME_SIZE      =>
-              negotiated.maxFrameSize = math.min(math.max(value.toInt, 16384), 16777215)
-            case Setting(id, value) if id == Setting.INITIAL_WINDOW_SIZE =>
-              negotiated.sendWindow = value.toInt
-            case _                                                       => ()
-          }
+          applySettings(settings, negotiated)
           writeFrame(output, Settings(ack = true, Nil))
           output.flush()
           done = true
@@ -126,7 +193,9 @@ private[http] object H2WireClient {
           writeFrame(output, Ping(ack = true, data))
           output.flush()
         case WindowUpdate(ConnectionStream, increment) =>
-          negotiated.sendWindow += increment
+          negotiated.connSendWindow += increment
+        case WindowUpdate(StreamId, increment)         =>
+          negotiated.streamSendWindow += increment
         case _                                         => ()
       }
     }
@@ -146,64 +215,38 @@ private[http] object H2WireClient {
       HeaderField(":authority", authority),
     )
 
-  private[http] def requestHeaders(request: Request, body: Array[Byte]): List[HeaderField] = {
+  private[http] def requestHeaders(request: Request, contentLength: Option[Long]): List[HeaderField] = {
     val builder = List.newBuilder[HeaderField]
     request.headers.toList.foreach { case (name, value) =>
       val lower = name.toLowerCase(java.util.Locale.ROOT)
       if (!lower.startsWith(":") && lower != "host" && lower != "content-length" && !ConnectionHeaders.contains(lower))
         builder += HeaderField(lower, value)
     }
-    if (body.nonEmpty) builder += HeaderField("content-length", body.length.toString)
+    contentLength.foreach(length => builder += HeaderField("content-length", length.toString))
     builder.result()
   }
 
-  private def sendBody(output: OutputStream, reader: FrameReader, body: Array[Byte], negotiated: Negotiated): Unit = {
-    var offset = 0
-    while (offset < body.length) {
-      while (negotiated.sendWindow <= 0) awaitSendWindow(reader, output, negotiated)
-      val length = math.min(body.length - offset, math.min(negotiated.maxFrameSize, negotiated.sendWindow))
-      val chunk  = Chunk.fromArray(java.util.Arrays.copyOfRange(body, offset, offset + length))
-      writeFrame(output, Data(StreamId, chunk, endStream = offset + length == body.length))
-      output.flush()
-      negotiated.sendWindow -= length
-      offset += length
-    }
+  private def nextResponseFrame(reader: FrameReader, pending: UploadResponseBuffer): H2Frame = {
+    val buffered = pending.poll()
+    if (buffered != null) buffered else reader.readFrame()
   }
 
-  // Send-window park: bounded like [[PooledH2Connection]] (one-shot leg, so at
-  // most the calling thread parks; each read runs under socket SoTimeout and
-  // stages at most one maxFrameSize chunk) - see that wait for the full bound
-  // math (MINOR-3).
-  private def awaitSendWindow(reader: FrameReader, output: OutputStream, negotiated: Negotiated): Unit =
-    reader.readFrame() match {
-      case WindowUpdate(ConnectionStream, increment) =>
-        negotiated.sendWindow += increment
-      case WindowUpdate(StreamId, increment)         =>
-        negotiated.sendWindow += increment
-      case Ping(false, data)                         =>
-        writeFrame(output, Ping(ack = true, data))
-        output.flush()
-      case Settings(false, _)                        =>
-        writeFrame(output, Settings(ack = true, Nil))
-        output.flush()
-      case RstStream(StreamId, code)                 =>
-        throw new IOException("HTTP/2 stream reset while sending request body: " + code)
-      case GoAway(_, code, _)                        =>
-        throw new IOException("HTTP/2 connection closed (GOAWAY) while sending request body: " + code)
-      case _                                         => ()
-    }
-
-  private def readResponse(reader: FrameReader, output: OutputStream, maxBodyBytes: Long): Response = {
+  private def readResponse(
+    reader: FrameReader,
+    output: OutputStream,
+    maxBodyBytes: Long,
+    pending: UploadResponseBuffer,
+  ): Response = {
     val headerBytes = new ByteArrayOutputStream()
     var endStream   = false
     var headersDone = false
     while (!headersDone) {
-      reader.readFrame() match {
+      nextResponseFrame(reader, pending) match {
         case Headers(StreamId, block, streamEnd, endHeaders, _, _) =>
           appendBounded(headerBytes, block)
           endStream = streamEnd
           if (endHeaders) headersDone = true
-          else readContinuations(reader, output, headerBytes)
+          else readContinuations(reader, output, headerBytes, pending)
         case Ping(false, data)                                     =>
           writeFrame(output, Ping(ack = true, data))
           output.flush()
@@ -214,6 +257,14 @@ private[http] object H2WireClient {
           throw new IOException("HTTP/2 stream reset while awaiting response headers: " + code)
         case GoAway(_, code, _)                                    =>
           throw new IOException("HTTP/2 connection closed (GOAWAY) while awaiting response headers: " + code)
+        case PushPromise(_, _, _, _, _)                            =>
+          throw protocolError("server push is disabled (SETTINGS_ENABLE_PUSH=0)")
+        case Data(other, _, _, _) if other != StreamId             =>
+          throw protocolError(s"DATA for inactive stream $other (active stream is $StreamId)")
+        case Headers(other, _, _, _, _, _) if other != StreamId    =>
+          throw protocolError(s"HEADERS for inactive stream $other (active stream is $StreamId)")
+        case Continuation(other, _, _) if other != StreamId        =>
+          throw protocolError(s"CONTINUATION for inactive stream $other (active stream is $StreamId)")
         case _                                                     => ()
       }
     }
@@ -240,7 +291,7 @@ private[http] object H2WireClient {
 
     val bodyBytes   =
       if (endStream) Array.emptyByteArray
-      else readBody(reader, output, maxBodyBytes)
+      else readBody(reader, output, maxBodyBytes, pending)
     val contentType =
       headers.get(Header.ContentType).map(_.value).getOrElse(ContentType.`application/octet-stream`)
 
@@ -252,60 +303,104 @@ private[http] object H2WireClient {
     )
   }
 
-  private def readContinuations(reader: FrameReader, output: OutputStream, headerBytes: ByteArrayOutputStream): Unit = {
+  private def readContinuations(
+    reader: FrameReader,
+    output: OutputStream,
+    headerBytes: ByteArrayOutputStream,
+    pending: UploadResponseBuffer,
+  ): Unit = {
     var done = false
     while (!done) {
-      reader.readFrame() match {
-        case Continuation(StreamId, block, endHeaders) =>
+      nextResponseFrame(reader, pending) match {
+        case Continuation(StreamId, block, endHeaders)          =>
           appendBounded(headerBytes, block)
           if (endHeaders) done = true
-        case Ping(false, data)                         =>
+        case Ping(false, data)                                  =>
           writeFrame(output, Ping(ack = true, data))
           output.flush()
-        case Settings(false, _)                        =>
+        case Settings(false, _)                                 =>
           writeFrame(output, Settings(ack = true, Nil))
           output.flush()
-        case RstStream(StreamId, code)                 =>
+        case RstStream(StreamId, code)                          =>
           throw new IOException("HTTP/2 stream reset inside CONTINUATION sequence: " + code)
-        case GoAway(_, code, _)                        =>
+        case GoAway(_, code, _)                                 =>
           throw new IOException("HTTP/2 connection closed (GOAWAY) inside CONTINUATION sequence: " + code)
-        case other                                     =>
+        case PushPromise(_, _, _, _, _)                         =>
+          throw protocolError("server push is disabled (SETTINGS_ENABLE_PUSH=0)")
+        case Data(other, _, _, _) if other != StreamId          =>
+          throw protocolError(s"DATA for inactive stream $other (active stream is $StreamId)")
+        case Headers(other, _, _, _, _, _) if other != StreamId =>
+          throw protocolError(s"HEADERS for inactive stream $other (active stream is $StreamId)")
+        case Continuation(other, _, _) if other != StreamId     =>
+          throw protocolError(s"CONTINUATION for inactive stream $other (active stream is $StreamId)")
+        case other                                              =>
           throw new IOException("Expected HTTP/2 CONTINUATION but received: " + other)
       }
     }
   }
 
-  private def readBody(reader: FrameReader, output: OutputStream, maxBodyBytes: Long): Array[Byte] = {
+  private def readBody(
+    reader: FrameReader,
+    output: OutputStream,
+    maxBodyBytes: Long,
+    pending: UploadResponseBuffer,
+  ): Array[Byte] = {
     val collected = new ByteArrayOutputStream()
     var total     = 0L
     var done      = false
     while (!done) {
-      reader.readFrame() match {
-        case Data(StreamId, data, streamEnd, _)       =>
-          val len   = data.length
+      nextResponseFrame(reader, pending) match {
+        case Data(StreamId, data, streamEnd, padLength)         =>
+          val len       = data.length
           if (total + len > maxBodyBytes) throw ResponseBodyTooLarge(maxBodyBytes)
-          val bytes = data.toArray
+          val bytes     = data.toArray
           collected.write(bytes, 0, bytes.length)
           total += bytes.length
           // Replenish connection- and stream-level flow-control windows as we
-          // consume, so multi-DATA-frame responses never stall.
-          writeFrame(output, WindowUpdate(ConnectionStream, bytes.length))
-          writeFrame(output, WindowUpdate(StreamId, bytes.length))
-          output.flush()
+          // consume, including DATA padding wire bytes (pad length byte +
+          // padding), so padded DATA frames never drain the window to zero.
+          val flowBytes = bytes.length.toLong + (if (padLength >= 0) 1L + padLength.toLong else 0L)
+          if (flowBytes > 0L) {
+            val increment = math.min(flowBytes, Int.MaxValue.toLong).toInt
+            if (streamEnd) {
+              // The body is complete: return connection-level credit only. No
+              // stream-level credit is needed after END_STREAM, and a peer
+              // that resets the idle one-shot connection immediately after
+              // END_STREAM must not turn a fully received body into a failure.
+              try {
+                writeFrame(output, WindowUpdate(ConnectionStream, increment))
+                output.flush()
+              } catch {
+                case _: IOException => ()
+              }
+            } else {
+              writeFrame(output, WindowUpdate(ConnectionStream, increment))
+              writeFrame(output, WindowUpdate(StreamId, increment))
+              output.flush()
+            }
+          }
           if (streamEnd) done = true
-        case Headers(StreamId, _, streamEnd, _, _, _) =>
+        case Headers(StreamId, _, streamEnd, _, _, _)           =>
           if (streamEnd) done = true
-        case Ping(false, data)                        =>
+        case Ping(false, data)                                  =>
           writeFrame(output, Ping(ack = true, data))
           output.flush()
-        case Settings(false, _)                       =>
+        case Settings(false, _)                                 =>
           writeFrame(output, Settings(ack = true, Nil))
           output.flush()
-        case RstStream(StreamId, code)                =>
+        case RstStream(StreamId, code)                          =>
           throw new IOException("HTTP/2 stream reset while reading response body: " + code)
-        case GoAway(_, code, _)                       =>
+        case GoAway(_, code, _)                                 =>
           throw new IOException("HTTP/2 connection closed (GOAWAY) while reading response body: " + code)
-        case _                                        => ()
+        case PushPromise(_, _, _, _, _)                         =>
+          throw protocolError("server push is disabled (SETTINGS_ENABLE_PUSH=0)")
+        case Data(other, _, _, _) if other != StreamId          =>
+          throw protocolError(s"DATA for inactive stream $other (active stream is $StreamId)")
+        case Headers(other, _, _, _, _, _) if other != StreamId =>
+          throw protocolError(s"HEADERS for inactive stream $other (active stream is $StreamId)")
+        case Continuation(other, _, _) if other != StreamId     =>
+          throw protocolError(s"CONTINUATION for inactive stream $other (active stream is $StreamId)")
+        case _                                                  => ()
       }
     }
     collected.toByteArray
@@ -321,6 +416,9 @@ private[http] object H2WireClient {
     val bytes = FrameCodec.encode(frame).toArray
     output.write(bytes, 0, bytes.length)
   }
+
+  private def protocolError(message: String): IOException =
+    new IOException("HTTP/2 protocol error: " + message)
 
   private final class FrameReader(input: InputStream) {
     private var buffer = Chunk.empty[Byte]
