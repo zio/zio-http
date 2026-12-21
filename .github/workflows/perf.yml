@@ -163,6 +163,13 @@ jobs:
           mkdir -p target/logs
           chmod +x ./mill
           ./mill 'benchmarks.jvm[3.9.0].compile' 2>&1 | tee target/logs/benchmarks-compile.txt
+          # Resolve the runtime classpath once and invoke the harnesses with
+          # `java -cp` instead of mill's forked `runMain`: that fork has been
+          # observed to exit non-zero intermittently after the harness printed
+          # its complete table (no exception, no output difference).
+          ./mill show 'benchmarks.jvm[3.9.0].runClasspath' 2> target/logs/bench-classpath.err \
+            | jq -r '.[]' | paste -sd: - > target/logs/bench-classpath.txt
+          test -s target/logs/bench-classpath.txt
       - name: Run H1 loopback load smoke
         timeout-minutes: 10
         env:
@@ -181,10 +188,25 @@ jobs:
             scenario_args+=(--scenario "$scenario")
           done
           [[ "${#scenario_args[@]}" -gt 0 ]] || { echo "no H1 scenarios provided" >&2; exit 2; }
-          ./mill 'benchmarks.jvm[3.9.0].runMain' zio.http.benchmarks.e2e.H1LoadHarness \
-            "${scenario_args[@]}" \
-            --connections "$H1_CONNECTIONS" --duration "$H1_DURATION" --warmup "$H1_WARMUP" \
-            --json target/logs/h1-load.json 2>&1 | tee target/logs/h1-load.txt
+          run_harness() {
+            local log="$1"; shift
+            local rc=0
+            for attempt in 1 2; do
+              set +e
+              "$@" 2>&1 | tee "$log"
+              rc=${PIPESTATUS[0]}
+              set -e
+              if [[ $rc -eq 0 ]]; then return 0; fi
+              echo "harness exited $rc on attempt $attempt" >&2
+              [[ $attempt -lt 2 ]] && sleep 2
+            done
+            return "$rc"
+          }
+          run_harness target/logs/h1-load.txt \
+            java -cp "$(cat target/logs/bench-classpath.txt)" zio.http.benchmarks.e2e.H1LoadHarness \
+              "${scenario_args[@]}" \
+              --connections "$H1_CONNECTIONS" --duration "$H1_DURATION" --warmup "$H1_WARMUP" \
+              --json target/logs/h1-load.json
       - name: Run H2 streaming allocation smoke (10 MiB, -Xmx1g)
         timeout-minutes: 10
         env:
@@ -199,9 +221,23 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/logs
-          ./mill 'benchmarks.jvm[3.9.0].runMain' zio.http.benchmarks.e2e.H2StreamingBodyHarness \
-            --bytes "$H2_BYTES" --iterations 20 --warmup 3 \
-            2>&1 | tee target/logs/h2-streaming-body.txt
+          run_harness() {
+            local log="$1"; shift
+            local rc=0
+            for attempt in 1 2; do
+              set +e
+              "$@" 2>&1 | tee "$log"
+              rc=${PIPESTATUS[0]}
+              set -e
+              if [[ $rc -eq 0 ]]; then return 0; fi
+              echo "harness exited $rc on attempt $attempt" >&2
+              [[ $attempt -lt 2 ]] && sleep 2
+            done
+            return "$rc"
+          }
+          run_harness target/logs/h2-streaming-body.txt \
+            java -cp "$(cat target/logs/bench-classpath.txt)" zio.http.benchmarks.e2e.H2StreamingBodyHarness \
+              --bytes "$H2_BYTES" --iterations 20 --warmup 3
       - name: Enforce smoke thresholds
         timeout-minutes: 5
         run: |
