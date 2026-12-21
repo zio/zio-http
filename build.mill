@@ -269,6 +269,7 @@ object endpoint extends Module {
     def moduleDeps       = Seq(core.jvm(), client.jvm())
     override def mvnDeps = super.mvnDeps() ++ Seq(
       blocksDep("endpoint"),
+      blocksDep("openapi"),
     )
     override def sources =
       Task.Sources(
@@ -306,6 +307,7 @@ object endpoint extends Module {
     def moduleDeps       = Seq(core.js(), client.js())
     override def mvnDeps = super.mvnDeps() ++ Seq(
       blocksDep("endpoint"),
+      blocksDep("openapi"),
     )
     override def sources =
       Task.Sources(
