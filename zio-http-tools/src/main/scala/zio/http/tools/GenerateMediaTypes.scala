@@ -96,7 +96,7 @@ case class MediaTypeInfo(
       else s", ${extensions.map { string => s""""$string"""" }.mkString("List(", ", ", ")")}"
 
     s"""
-lazy val `${subType}`: MediaType =
+@threadUnsafe lazy val `${subType}`: MediaType =
   new MediaType("$mainType", "$subType", compressible = $compressible, binary = $binary$extensionsString)
     """
   }
@@ -121,7 +121,7 @@ case class MediaTypeGroup(
     s"""
 object ${RenderUtils.snakeCase(mainType)} {
   ${subTypes.map(_.render).mkString("\n")}
-  lazy val all: List[MediaType] = List(${subTypes.map(t => RenderUtils.renderEscaped(t.subType)).mkString(", ")})
+  val all: List[MediaType] = List(${subTypes.map(t => RenderUtils.renderEscaped(t.subType)).mkString(", ")})
   lazy val any: MediaType       = new MediaType("$mainType", "*")
 }
     """
@@ -161,12 +161,26 @@ case class MediaTypeFile(
 
 package zio.http
 
+import zio.http.internal.threadUnsafe
+
 private[zio] trait MediaTypes {
   private[zio] lazy val allMediaTypes: List[MediaType] =
     ${groups.map(main => s"${RenderUtils.snakeCase(main.mainType)}.all").mkString(" ++ ")}
   lazy val any: MediaType = new MediaType("*", "*")
 
 ${groups.map(_.render).mkString("\n\n")}
+}
+
+// The predefined media types of each main type, so that looking one up initializes only those of its main type
+private[http] object MediaTypeGroups {
+  val mainTypes: Set[String] = Set(${groups.map(g => "\"" + g.mainType + "\"").mkString(", ")})
+
+  def of(mainType: String): List[MediaType] =
+    mainType match {
+${groups.map(g => "      case \"" + g.mainType + "\" => MediaType." + RenderUtils.snakeCase(g.mainType) + ".all")
+        .mkString("\n")}
+      case _ => Nil
+    }
 }
     """
   }

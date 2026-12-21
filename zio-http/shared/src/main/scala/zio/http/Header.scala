@@ -4017,7 +4017,7 @@ object Header {
       val tokenStringQuoted = RichTextCodec.charsNot(' ', '"').repeat.string
 
       val type1        = RichTextCodec.string.collectOrFail("unsupported main type") {
-        case value if MediaType.mainTypeMap.contains(value) => value
+        case value if MediaTypeGroups.mainTypes.contains(value) => value
       }
       val type1x       = (RichTextCodec.literalCI("x-") ~ tokenString).transform[String](in => s"${in._1}${in._2}")(in => ("x-", s"${in.substring(2)}"))
       val codecType1   = type1 | type1x
