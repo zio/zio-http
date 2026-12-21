@@ -1,7 +1,5 @@
 package zio.http.gen.smithy
 
-import zio.Chunk
-
 /**
  * Smithy IDL Parser and AST
  *

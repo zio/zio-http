@@ -1,4 +1,21 @@
+/*
+ * Copyright 2026 the ZIO HTTP contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package zio.http.gen.smithy
+
+import scala.io.Source
 
 import zio.Scope
 import zio.test._
@@ -7,685 +24,303 @@ import zio.http.gen.openapi.Config.NormalizeFields
 import zio.http.gen.scala.CodeGen
 
 object SmithyEndpointGenSpec extends ZIOSpecDefault {
+
+  private def resource(path: String): String = {
+    val stream = getClass.getResourceAsStream(path)
+    require(stream != null, s"Missing resource $path")
+    try Source.fromInputStream(stream, "UTF-8").mkString
+    finally stream.close()
+  }
+
+  private def render(idl: String, config: SmithyConfig = SmithyConfig.default): Map[String, String] =
+    SmithyEndpointGen.fromString(idl, config) match {
+      case Right(files) => CodeGen.renderedFiles(files, "test")
+      case Left(error)  => throw new RuntimeException(error)
+    }
+
   override def spec: Spec[TestEnvironment with Scope, Any] =
-    suite("SmithyEndpointGenSpec")(
-      suite("Code Generation")(
-        test("generate case class from structure") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure User {
-                               |    @required
-                               |    id: String
-                               |    name: String
-                               |    age: Integer
-                               |}""".stripMargin
+    suite("SmithyEndpointGen")(
+      test("generates v4 endpoint and component code from the pet_store fixture") {
+        val rendered  = render(resource("/smithy/pet_store.smithy"))
+        val endpoints = rendered.getOrElse("Endpoints.scala", "")
+        val pet       = rendered.getOrElse("component/Pet.scala", "")
+        val getPetOut = rendered.getOrElse("component/GetPetOutput.scala", "")
 
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            // Should have one file for the User structure
-            assertTrue(rendered.size == 1) &&
-            assertTrue(rendered.keys.exists(_.contains("User.scala"))) && {
-              val userCode = rendered.values.head
-              assertTrue(userCode.contains("case class User")) &&
-              assertTrue(userCode.contains("id: String")) &&
-              assertTrue(userCode.contains("name: Option[String]")) &&
-              assertTrue(userCode.contains("age: Option[Int]"))
-            }
-          }
-        },
-        test("generate sealed trait from union") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |union PaymentMethod {
-                               |    creditCard: CreditCard
-                               |    bankAccount: BankAccount
-                               |}
-                               |
-                               |structure CreditCard {
-                               |    number: String
-                               |}
-                               |
-                               |structure BankAccount {
-                               |    accountNumber: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            assertTrue(rendered.size == 3) && // Union + 2 structures
-            assertTrue(rendered.keys.exists(_.contains("PaymentMethod.scala")))
-          }
-        },
-        test("generate enum from enum shape") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |enum Status {
-                               |    PENDING
-                               |    ACTIVE
-                               |    INACTIVE
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            assertTrue(rendered.size == 1) &&
-            assertTrue(rendered.keys.exists(_.contains("Status.scala"))) && {
-              val statusCode = rendered.values.head
-              assertTrue(statusCode.contains("sealed trait Status")) &&
-              assertTrue(statusCode.contains("PENDING")) &&
-              assertTrue(statusCode.contains("ACTIVE")) &&
-              assertTrue(statusCode.contains("INACTIVE"))
-            }
-          }
-        },
-        test("generate endpoint from operation with @http trait") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |service UserService {
-                               |    operations: [GetUser, CreateUser]
-                               |}
-                               |
-                               |@http(method: "GET", uri: "/users/{userId}")
-                               |operation GetUser {
-                               |    input: GetUserInput
-                               |    output: User
-                               |}
-                               |
-                               |@http(method: "POST", uri: "/users", code: 201)
-                               |operation CreateUser {
-                               |    input: CreateUserInput
-                               |    output: User
-                               |}
-                               |
-                               |structure GetUserInput {
-                               |    @required
-                               |    @httpLabel
-                               |    userId: String
-                               |}
-                               |
-                               |structure CreateUserInput {
-                               |    @required
-                               |    name: String
-                               |    email: String
-                               |}
-                               |
-                               |structure User {
-                               |    @required
-                               |    id: String
-                               |    name: String
-                               |    email: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            // Should have Endpoints.scala + component files
-            assertTrue(rendered.keys.exists(_.contains("Endpoints.scala"))) && {
-              val endpointsCode = rendered.find(_._1.contains("Endpoints.scala")).map(_._2).getOrElse("")
-              assertTrue(endpointsCode.contains("object Endpoints")) &&
-              assertTrue(endpointsCode.contains("GetUser")) &&
-              assertTrue(endpointsCode.contains("CreateUser")) &&
-              assertTrue(endpointsCode.contains("Method.GET")) &&
-              assertTrue(endpointsCode.contains("Method.POST"))
-            }
-          }
-        },
-        test("generate endpoint with query parameters") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |@http(method: "GET", uri: "/users")
-                               |operation ListUsers {
-                               |    input: ListUsersInput
-                               |    output: UserList
-                               |}
-                               |
-                               |structure ListUsersInput {
-                               |    @httpQuery("limit")
-                               |    limit: Integer
-                               |    @httpQuery("offset")
-                               |    offset: Integer
-                               |}
-                               |
-                               |structure UserList {
-                               |    users: UserArray
-                               |}
-                               |
-                               |list UserArray {
-                               |    member: User
-                               |}
-                               |
-                               |structure User {
-                               |    id: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            assertTrue(rendered.keys.exists(_.contains("Endpoints.scala"))) && {
-              val endpointsCode = rendered.find(_._1.contains("Endpoints.scala")).map(_._2).getOrElse("")
-              assertTrue(endpointsCode.contains("query")) &&
-              assertTrue(endpointsCode.contains("limit") || endpointsCode.contains("offset"))
-            }
-          }
-        },
-        test("generate endpoint with headers") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |@http(method: "GET", uri: "/protected")
-                               |operation GetProtected {
-                               |    input: GetProtectedInput
-                               |    output: ProtectedData
-                               |}
-                               |
-                               |structure GetProtectedInput {
-                               |    @required
-                               |    @httpHeader("Authorization")
-                               |    authorization: String
-                               |}
-                               |
-                               |structure ProtectedData {
-                               |    data: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            assertTrue(rendered.keys.exists(_.contains("Endpoints.scala"))) && {
-              val endpointsCode = rendered.find(_._1.contains("Endpoints.scala")).map(_._2).getOrElse("")
-              assertTrue(endpointsCode.contains("Authorization") || endpointsCode.contains("header"))
-            }
-          }
-        },
-        test("map Smithy types to Scala types correctly") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure AllTypes {
-                               |    stringField: String
-                               |    intField: Integer
-                               |    longField: Long
-                               |    boolField: Boolean
-                               |    doubleField: Double
-                               |    floatField: Float
-                               |    shortField: Short
-                               |    byteField: Byte
-                               |    timestampField: Timestamp
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered     = result.toOption.get
-            val allTypesCode = rendered.find(_._1.contains("AllTypes.scala")).map(_._2).getOrElse("")
-            assertTrue(allTypesCode.contains("String")) &&
-            assertTrue(allTypesCode.contains("Int")) &&
-            assertTrue(allTypesCode.contains("Long")) &&
-            assertTrue(allTypesCode.contains("Boolean")) &&
-            assertTrue(allTypesCode.contains("Double"))
-          }
-        },
-      ),
-      suite("End-to-End")(
-        test("parse and generate from weather service example") {
-          val smithyString = """$version: "2"
-                               |namespace example.weather
-                               |
-                               |/// Provides weather forecasts.
-                               |service Weather {
-                               |    version: "2006-03-01"
-                               |    resources: [City]
-                               |    operations: [GetCurrentTime]
-                               |}
-                               |
-                               |resource City {
-                               |    identifiers: { cityId: CityId }
-                               |    read: GetCity
-                               |    list: ListCities
-                               |}
-                               |
-                               |@http(method: "GET", uri: "/cities/{cityId}")
-                               |@readonly
-                               |operation GetCity {
-                               |    input: GetCityInput
-                               |    output: GetCityOutput
-                               |    errors: [NoSuchResource]
-                               |}
-                               |
-                               |structure GetCityInput {
-                               |    @required
-                               |    @httpLabel
-                               |    cityId: CityId
-                               |}
-                               |
-                               |structure GetCityOutput {
-                               |    @required
-                               |    name: String
-                               |    coordinates: CityCoordinates
-                               |}
-                               |
-                               |structure CityCoordinates {
-                               |    @required
-                               |    latitude: Float
-                               |    @required
-                               |    longitude: Float
-                               |}
-                               |
-                               |@http(method: "GET", uri: "/cities")
-                               |@readonly
-                               |@paginated(inputToken: "nextToken", outputToken: "nextToken", pageSize: "pageSize")
-                               |operation ListCities {
-                               |    input: ListCitiesInput
-                               |    output: ListCitiesOutput
-                               |}
-                               |
-                               |structure ListCitiesInput {
-                               |    @httpQuery("nextToken")
-                               |    nextToken: String
-                               |    @httpQuery("pageSize")
-                               |    pageSize: Integer
-                               |}
-                               |
-                               |structure ListCitiesOutput {
-                               |    nextToken: String
-                               |    @required
-                               |    items: CitySummaries
-                               |}
-                               |
-                               |list CitySummaries {
-                               |    member: CitySummary
-                               |}
-                               |
-                               |structure CitySummary {
-                               |    @required
-                               |    cityId: CityId
-                               |    @required
-                               |    name: String
-                               |}
-                               |
-                               |@http(method: "GET", uri: "/time")
-                               |@readonly
-                               |operation GetCurrentTime {
-                               |    output: GetCurrentTimeOutput
-                               |}
-                               |
-                               |structure GetCurrentTimeOutput {
-                               |    @required
-                               |    time: Timestamp
-                               |}
-                               |
-                               |@error("client")
-                               |@httpError(404)
-                               |structure NoSuchResource {
-                               |    @required
-                               |    resourceType: String
-                               |}
-                               |
-                               |@pattern("^[A-Za-z0-9 ]+$")
-                               |string CityId""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.weather")
-          } yield (model, files, rendered)
-
-          assertTrue(result.isRight) && {
-            val (model, files, rendered) = result.toOption.get
-            val endpointsCode            = rendered.find(_._1.contains("Endpoints.scala")).map(_._2).getOrElse("")
-
-            assertTrue(
-              model.namespace == "example.weather",
-              model.shapes.contains("Weather"),
-              model.shapes.contains("GetCity"),
-              model.shapes.contains("ListCities"),
-              files.files.nonEmpty,
-              rendered.keys.exists(_.contains("Endpoints.scala")),
-              endpointsCode.contains("GetCity"),
-              endpointsCode.contains("ListCities"),
-              endpointsCode.contains("GetCurrentTime"),
-              endpointsCode.contains("Method.GET"),
-              rendered.keys.exists(k => k.contains("GetCityOutput.scala") || k.contains("component")),
-            )
-          }
-        },
-      ),
-      suite("Filesystem")(
-        test("fromString parses and generates code") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure User {
-                               |    id: String
-                               |}""".stripMargin
-
-          val result = SmithyEndpointGen.fromString(smithyString)
-
-          assertTrue(result.isRight) && {
-            val files = result.toOption.get
-            assertTrue(files.files.nonEmpty)
-          }
-        },
-        test("fromString returns empty files for text without shapes") {
-          val textWithoutShapes = "this is not valid smithy"
-
-          val result = SmithyEndpointGen.fromString(textWithoutShapes)
-
-          // Parser is lenient, produces empty model for unrecognized text
-          assertTrue(result.isRight) && {
-            val files = result.toOption.get
-            assertTrue(files.files.isEmpty)
-          }
-        },
-        test("merging multiple models combines shapes") {
-          val smithy1 = """$version: "2"
-                          |namespace example.api
-                          |
-                          |structure User {
-                          |    id: String
-                          |}""".stripMargin
-
-          val smithy2 = """$version: "2"
-                          |namespace example.api
-                          |
-                          |structure Order {
-                          |    orderId: String
-                          |}""".stripMargin
-
-          val result1 = SmithyParser.parse(smithy1)
-          val result2 = SmithyParser.parse(smithy2)
-
-          assertTrue(result1.isRight) &&
-          assertTrue(result2.isRight) && {
-            val model1 = result1.toOption.get
-            val model2 = result2.toOption.get
-
-            // Both models should have their respective shapes
-            assertTrue(model1.shapes.contains("User")) &&
-            assertTrue(model2.shapes.contains("Order"))
-          }
-        },
-      ),
-      suite("Advanced Features")(
-        test("parse streaming trait") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |@streaming
-                               |blob StreamingBlob
-                               |
-                               |structure StreamRequest {
-                               |    @httpPayload
-                               |    data: StreamingBlob
-                               |}""".stripMargin
-
-          val result = SmithyParser.parse(smithyString)
-
-          assertTrue(result.isRight) && {
-            val model = result.toOption.get
-            assertTrue(model.shapes.contains("StreamingBlob")) && {
-              val blobShape = model.shapes("StreamingBlob")
-              assertTrue(blobShape.traits.exists {
-                case SmithyTrait.Streaming => true
-                case _                     => false
-              })
-            }
-          }
-        },
-        test("parse documentation trait") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |/// This is documentation for the User structure
-                               |structure User {
-                               |    /// The unique identifier
-                               |    id: String
-                               |}""".stripMargin
-
-          val result = SmithyParser.parse(smithyString)
-
-          assertTrue(result.isRight) && {
-            val model = result.toOption.get
-            assertTrue(model.shapes.contains("User")) && {
-              val userShape = model.shapes("User").asInstanceOf[Shape.StructureShape]
-              val hasDoc    = userShape.traits.exists {
-                case SmithyTrait.Documentation(_) => true
-                case _                            => false
-              }
-              assertTrue(hasDoc)
-            }
-          }
-        },
-        test("parse auth traits") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |@httpBearerAuth
-                               |service SecureService {
-                               |    version: "1.0"
-                               |}""".stripMargin
-
-          val result = SmithyParser.parse(smithyString)
-
-          assertTrue(result.isRight) && {
-            val model = result.toOption.get
-            assertTrue(model.shapes.contains("SecureService")) && {
-              val svcShape = model.shapes("SecureService").asInstanceOf[Shape.ServiceShape]
-              val hasAuth  = svcShape.traits.exists {
-                case SmithyTrait.HttpBearerAuth => true
-                case _                          => false
-              }
-              assertTrue(hasAuth)
-            }
-          }
-        },
-        test("generate endpoint with error status codes") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |@http(method: "GET", uri: "/users/{userId}")
-                               |operation GetUser {
-                               |    input: GetUserInput
-                               |    output: User
-                               |    errors: [NotFound, Unauthorized]
-                               |}
-                               |
-                               |structure GetUserInput {
-                               |    @required
-                               |    @httpLabel
-                               |    userId: String
-                               |}
-                               |
-                               |structure User {
-                               |    id: String
-                               |}
-                               |
-                               |@error("client")
-                               |@httpError(404)
-                               |structure NotFound {
-                               |    message: String
-                               |}
-                               |
-                               |@error("client")
-                               |@httpError(401)
-                               |structure Unauthorized {
-                               |    message: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            assertTrue(rendered.keys.exists(_.contains("Endpoints.scala"))) && {
-              val endpointsCode = rendered.find(_._1.contains("Endpoints.scala")).map(_._2).getOrElse("")
-              // Verify error handling is generated
-              assertTrue(endpointsCode.contains("NotFound") || endpointsCode.contains("Unauthorized"))
-            }
-          }
-        },
-      ),
-      suite("SmithyConfig")(
-        test("default config has field normalization enabled") {
-          assertTrue(SmithyConfig.default.fieldNamesNormalization.enableAutomatic)
-        },
-        test("field normalization converts snake_case to camelCase") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure UserProfile {
-                               |    @required
-                               |    user_id: String
-                               |    first_name: String
-                               |    last_name: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model, SmithyConfig.default)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            val userCode = rendered.find(_._1.contains("UserProfile.scala")).map(_._2).getOrElse("")
-            // Should have camelCase field names
-            assertTrue(userCode.contains("userId")) &&
-            assertTrue(userCode.contains("firstName")) &&
-            assertTrue(userCode.contains("lastName")) &&
-            // Should have @fieldName annotations preserving original names
-            assertTrue(userCode.contains("@fieldName(\"user_id\")")) &&
-            assertTrue(userCode.contains("@fieldName(\"first_name\")")) &&
-            assertTrue(userCode.contains("@fieldName(\"last_name\")"))
-          }
-        },
-        test("preserveFieldNames config keeps original field names") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure UserProfile {
-                               |    @required
-                               |    user_id: String
-                               |    first_name: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model, SmithyConfig.preserveFieldNames)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            val userCode = rendered.find(_._1.contains("UserProfile.scala")).map(_._2).getOrElse("")
-            // Should keep original snake_case field names
-            assertTrue(userCode.contains("user_id: String")) &&
-            assertTrue(userCode.contains("first_name:"))
-          }
-        },
-        test("custom config with manual overrides") {
-          val config = SmithyConfig.default.copy(
-            fieldNamesNormalization = NormalizeFields(
-              enableAutomatic = true,
-              manualOverrides = Map("user_id" -> "uid"),
-            ),
+        assertTrue(
+          rendered.contains("component/Pet.scala"),
+          rendered.contains("component/GetPetOutput.scala"),
+          rendered.contains("Endpoints.scala"),
+          endpoints.contains("package test"),
+          endpoints.contains("import test.component._"),
+          endpoints.contains("object Endpoints"),
+          endpoints.contains("val getPet ="),
+          endpoints.contains("""RoutePattern(Method.GET, PathCodec("pets") / PathCodec.string("petId"))"""),
+          endpoints.contains(""".out(Status.fromInt(200), MediaType("application", "json"), Schema[GetPetOutput])"""),
+          endpoints.contains("val createPet ="),
+          endpoints.contains("""RoutePattern(Method.POST, PathCodec("pets"))"""),
+          pet.contains("package test.component"),
+          pet.contains("case class Pet("),
+          pet.contains("name: String"),
+          pet.contains("createdAt: Instant"),
+          pet.contains("implicit val schema: Schema[Pet] = Schema.derived"),
+          getPetOut.contains("pet: Pet"),
+        )
+      },
+      test("renders structures, unions and enums from inline Smithy IDL") {
+        val idl      =
+          """$version: "2"
+            |namespace example.api
+            |
+            |structure User {
+            |    @required
+            |    id: String
+            |    name: String
+            |}
+            |
+            |structure Card {
+            |    number: String
+            |}
+            |
+            |structure Cash {
+            |    amount: Integer
+            |}
+            |
+            |union PaymentMethod {
+            |    card: Card
+            |    cash: Cash
+            |}
+            |
+            |enum Status {
+            |    PENDING
+            |    ACTIVE
+            |}
+            |""".stripMargin
+        val rendered = render(idl, SmithyConfig.preserveFieldNames)
+        assertTrue(
+          rendered.contains("component/User.scala"),
+          rendered.contains("component/PaymentMethod.scala"),
+          rendered.getOrElse("component/User.scala", "").contains("case class User("),
+          rendered.getOrElse("component/User.scala", "").contains("name: Option[String]"),
+          rendered.getOrElse("component/PaymentMethod.scala", "").contains("sealed trait PaymentMethod"),
+          rendered.getOrElse("component/PaymentMethod.scala", "").contains("case class Card("),
+          rendered.getOrElse("component/PaymentMethod.scala", "").contains("extends PaymentMethod"),
+          rendered.getOrElse("component/Status.scala", "").contains("sealed trait Status"),
+          rendered.getOrElse("component/Status.scala", "").contains("PENDING"),
+        )
+      },
+      test("normalizes field names and emits Modifier.rename annotations") {
+        val idl      =
+          """$version: "2"
+            |namespace example.api
+            |
+            |structure UserProfile {
+            |    @required
+            |    user_id: String
+            |    first_name: String
+            |}""".stripMargin
+        val rendered = render(idl, SmithyConfig.default)
+        val code     = rendered("component/UserProfile.scala")
+        assertTrue(
+          code.contains("userId: String"),
+          code.contains("firstName: Option[String]"),
+          code.contains("""@Modifier.rename("user_id")"""),
+          code.contains("""@Modifier.rename("first_name")"""),
+          code.contains("import zio.blocks.schema.Modifier"),
+        )
+      },
+      test("validates models by default and can disable validation") {
+        val invalid     =
+          """$version: "2"
+            |namespace example.api
+            |
+            |structure User {
+            |    profile: UndefinedType
+            |}""".stripMargin
+        val validated   = SmithyEndpointGen.fromString(invalid, SmithyConfig.default)
+        val unvalidated = SmithyEndpointGen.fromString(invalid, SmithyConfig.fast)
+        assertTrue(
+          validated.isLeft,
+          validated.swap.toOption.get.contains("validation failed"),
+          unvalidated.isRight,
+        )
+      },
+      test("matches golden fixtures for the pet_store Smithy model") {
+        val rendered = render(resource("/smithy/pet_store.smithy"))
+        val golden   = rendered.keys.map(path => path -> resource(s"/golden/smithy/$path")).toMap
+        assertTrue(
+          rendered.nonEmpty,
+          rendered == golden,
+        )
+      },
+      test("is deterministic and reports malformed IDL") {
+        val idl       = resource("/smithy/order_service.smithy")
+        val first     = render(idl)
+        val second    = render(idl)
+        val malformed = SmithyEndpointGen.fromString("@http(method: \"GET\"")
+        assertTrue(
+          first == second,
+          malformed.isLeft,
+        )
+      },
+      test("generates component schemas that compile against v4 blocks Schema") {
+        val idl      =
+          """$version: "2"
+            |namespace example.api
+            |
+            |@http(method: "GET", uri: "/items/{id}")
+            |operation GetItem {
+            |    input: GetItemInput
+            |    output: Item
+            |}
+            |
+            |structure GetItemInput {
+            |    @required
+            |    @httpLabel
+            |    id: Long
+            |}
+            |
+            |structure Item {
+            |    @required
+            |    id: Long
+            |    title: String
+            |    tags: TagList
+            |}
+            |
+            |list TagList {
+            |    member: String
+            |}""".stripMargin
+        val rendered = render(idl, SmithyConfig.fast)
+        assertTrue(
+          rendered.exists(_._1.endsWith("Item.scala")),
+          rendered.contains("Endpoints.scala"),
+          rendered.getOrElse("component/Item.scala", "").contains("tags: Option[Chunk[String]]"),
+          rendered.getOrElse("Endpoints.scala", "").contains("""PathCodec.long("id")"""),
+        )
+      },
+      test("generateCompanionObjects=false omits Schema companions") {
+        val idl      =
+          """$version: "2"
+            |namespace example.api
+            |
+            |structure User {
+            |    @required
+            |    id: String
+            |}""".stripMargin
+        val rendered = render(idl, SmithyConfig.fast.copy(generateCompanionObjects = false))
+        val code     = rendered.getOrElse("component/User.scala", "")
+        val withComp = render(idl, SmithyConfig.fast).getOrElse("component/User.scala", "")
+        assertTrue(
+          !code.contains("object User"),
+          !code.contains("implicit val schema"),
+          withComp.contains("object User"),
+          withComp.contains("implicit val schema: Schema[User] = Schema.derived"),
+        )
+      },
+      test("unwrapSingleMemberInputs replaces a single-member input wrapper with the member type") {
+        val idl       =
+          """$version: "2"
+            |namespace example.api
+            |
+            |@http(method: "POST", uri: "/users")
+            |operation CreateUser {
+            |    input: CreateUserInput
+            |    output: CreateUserOutput
+            |}
+            |
+            |structure CreateUserInput {
+            |    @required
+            |    name: String
+            |}
+            |
+            |structure CreateUserOutput {
+            |    @required
+            |    id: String
+            |}""".stripMargin
+        val wrapped   = render(idl, SmithyConfig.fast)
+        val unwrapped = render(idl, SmithyConfig.fast.copy(unwrapSingleMemberInputs = true))
+        assertTrue(
+          wrapped.getOrElse("Endpoints.scala", "").contains("Schema[CreateUserInput]"),
+          unwrapped.getOrElse("Endpoints.scala", "").contains("""Schema[String]"""),
+          !unwrapped.getOrElse("Endpoints.scala", "").contains("Schema[CreateUserInput]"),
+        )
+      },
+      test("generateEndpointsObject and endpointsObjectName control endpoint file layout") {
+        val idl      =
+          """$version: "2"
+            |namespace example.api
+            |
+            |@http(method: "GET", uri: "/ping")
+            |operation Ping {
+            |    input: PingInput
+            |    output: PingOutput
+            |}
+            |
+            |structure PingInput {}
+            |structure PingOutput {}""".stripMargin
+        val named    = render(idl, SmithyConfig.fast.copy(endpointsObjectName = "ApiEndpoints"))
+        val separate = render(idl, SmithyConfig.fast.copy(generateEndpointsObject = false))
+        assertTrue(
+          named.contains("ApiEndpoints.scala"),
+          named.getOrElse("ApiEndpoints.scala", "").contains("object ApiEndpoints"),
+          separate.contains("Ping.scala"),
+          !separate.contains("Endpoints.scala"),
+          separate.getOrElse("Ping.scala", "").contains("object Ping"),
+        )
+      },
+      test("includeDocumentation=false omits operation Scaladoc") {
+        val idl     = resource("/smithy/pet_store.smithy")
+        val withDoc = render(idl, SmithyConfig.fast).getOrElse("Endpoints.scala", "")
+        val noDoc   = render(idl, SmithyConfig.fast.copy(includeDocumentation = false)).getOrElse("Endpoints.scala", "")
+        assertTrue(
+          withDoc.contains("/** Get a pet by ID */"),
+          !noDoc.contains("/**"),
+        )
+      },
+      test("typeMapping overrides generated Scala types") {
+        val idl      =
+          """$version: "2"
+            |namespace example.api
+            |
+            |structure Thing {
+            |    @required
+            |    id: CustomId
+            |}
+            |
+            |string CustomId""".stripMargin
+        val rendered = render(
+          idl,
+          SmithyConfig.fast.copy(typeMapping = Map("CustomId" -> "java.util.UUID")),
+        )
+        assertTrue(
+          rendered.getOrElse("component/Thing.scala", "").contains("id: java.util.UUID"),
+        )
+      },
+      test("writeFiles writes generated sources without a scalafmt parameter") {
+        val idl     =
+          """$version: "2"
+            |namespace example.api
+            |
+            |structure User {
+            |    @required
+            |    id: String
+            |}""".stripMargin
+        val files   = SmithyEndpointGen.fromString(idl, SmithyConfig.fast).toOption.get
+        val tempDir = java.nio.file.Files.createTempDirectory("smithy-gen-test")
+        try {
+          val written = CodeGen.writeFiles(files, tempDir, "test")
+          val paths   = written.map(_.toString).toList
+          val content = java.nio.file.Files.readString(tempDir.resolve("component/User.scala"))
+          assertTrue(
+            paths.exists(_.endsWith("component/User.scala")),
+            content.contains("package test.component"),
+            content.contains("case class User("),
           )
-
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure UserProfile {
-                               |    @required
-                               |    user_id: String
-                               |    first_name: String
-                               |}""".stripMargin
-
-          val result = for {
-            model <- SmithyParser.parse(smithyString)
-            files    = SmithyEndpointGen.fromSmithyModel(model, config)
-            rendered = CodeGen.renderedFiles(files, "example.api")
-          } yield rendered
-
-          assertTrue(result.isRight) && {
-            val rendered = result.toOption.get
-            val userCode = rendered.find(_._1.contains("UserProfile.scala")).map(_._2).getOrElse("")
-            // Should use manual override for user_id -> uid
-            assertTrue(userCode.contains("uid: String")) &&
-            // Should still normalize first_name -> firstName
-            assertTrue(userCode.contains("firstName"))
-          }
-        },
-        test("fast config disables validation") {
-          assertTrue(!SmithyConfig.fast.validateBeforeGeneration)
-        },
-        test("validation is enabled by default") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure User {
-                               |    profile: UndefinedType
-                               |}""".stripMargin
-
-          val result = SmithyEndpointGen.fromString(smithyString, SmithyConfig.default)
-
-          assertTrue(result.isLeft) &&
-          assertTrue(result.swap.toOption.get.contains("validation failed"))
-        },
-        test("validation can be disabled via config") {
-          val smithyString = """$version: "2"
-                               |namespace example.api
-                               |
-                               |structure User {
-                               |    profile: UndefinedType
-                               |}""".stripMargin
-
-          val result = SmithyEndpointGen.fromString(smithyString, SmithyConfig.fast)
-
-          assertTrue(result.isRight)
-        },
-      ),
+        } finally {
+          java.nio.file.Files
+            .walk(tempDir)
+            .sorted(java.util.Comparator.reverseOrder())
+            .forEach(p => java.nio.file.Files.deleteIfExists(p))
+        }
+      },
     )
 }

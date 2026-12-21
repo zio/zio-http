@@ -1,3 +1,18 @@
+/*
+ * Copyright 2026 the ZIO HTTP contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package zio.http.gen.smithy
 
 import java.nio.charset.StandardCharsets
@@ -21,13 +36,14 @@ import zio.http.gen.scala.{Code, CodeGen}
 object SmithyEndpointGen {
 
   private val DataImports = List(
-    Code.Import("zio.schema._"),
+    Code.Import("zio.blocks.schema.*"),
+    Code.Import("zio.blocks.chunk.Chunk"),
   )
 
   private val EndpointImports = List(
-    Code.Import("zio.http._"),
-    Code.Import("zio.http.endpoint._"),
-    Code.Import("zio.http.codec._"),
+    Code.Import("zio.blocks.endpoint.*"),
+    Code.Import("zio.blocks.schema.*"),
+    Code.Import("zio.http.{Method, Status}"),
   )
 
   /**
@@ -108,7 +124,8 @@ object SmithyEndpointGen {
    */
   def fromString(smithyIdl: String, config: SmithyConfig): Either[String, Code.Files] = {
     SmithyParser.parse(smithyIdl).flatMap { model =>
-      fromSmithyModelValidated(model, config, config.validateBeforeGeneration)
+      if (model.namespace.trim.isEmpty) Left("Smithy model is missing a namespace declaration")
+      else fromSmithyModelValidated(model, config, config.validateBeforeGeneration)
     }
   }
 
@@ -205,8 +222,6 @@ object SmithyEndpointGen {
    *   Directory to write generated Scala files
    * @param basePackage
    *   Base package for generated code
-   * @param scalafmtPath
-   *   Optional path to scalafmt config for formatting
    * @return
    *   Either an error message or the list of generated file paths
    */
@@ -214,9 +229,8 @@ object SmithyEndpointGen {
     sourceDir: Path,
     targetDir: Path,
     basePackage: String,
-    scalafmtPath: Option[Path] = None,
   ): Either[String, Iterable[Path]] =
-    generate(sourceDir, targetDir, basePackage, scalafmtPath, SmithyConfig.default)
+    generate(sourceDir, targetDir, basePackage, SmithyConfig.default)
 
   /**
    * Generate code from .smithy files and write to target directory
@@ -227,8 +241,6 @@ object SmithyEndpointGen {
    *   Directory to write generated Scala files
    * @param basePackage
    *   Base package for generated code
-   * @param scalafmtPath
-   *   Optional path to scalafmt config for formatting
    * @param config
    *   Configuration options for code generation
    * @return
@@ -238,11 +250,10 @@ object SmithyEndpointGen {
     sourceDir: Path,
     targetDir: Path,
     basePackage: String,
-    scalafmtPath: Option[Path],
     config: SmithyConfig,
   ): Either[String, Iterable[Path]] = {
     fromDirectory(sourceDir, config).map { files =>
-      CodeGen.writeFiles(files, targetDir, basePackage, scalafmtPath)
+      CodeGen.writeFiles(files, targetDir, basePackage)
     }
   }
 
@@ -256,8 +267,6 @@ object SmithyEndpointGen {
    *   Directory to write generated Scala files
    * @param basePackage
    *   Base package for generated code
-   * @param scalafmtPath
-   *   Optional path to scalafmt config for formatting
    * @return
    *   Either an error message or the list of generated file paths
    */
@@ -265,9 +274,8 @@ object SmithyEndpointGen {
     sourceFile: Path,
     targetDir: Path,
     basePackage: String,
-    scalafmtPath: Option[Path] = None,
   ): Either[String, Iterable[Path]] =
-    generateFromFile(sourceFile, targetDir, basePackage, scalafmtPath, SmithyConfig.default)
+    generateFromFile(sourceFile, targetDir, basePackage, SmithyConfig.default)
 
   /**
    * Generate code from a single .smithy file and write to target directory
@@ -278,8 +286,6 @@ object SmithyEndpointGen {
    *   Directory to write generated Scala files
    * @param basePackage
    *   Base package for generated code
-   * @param scalafmtPath
-   *   Optional path to scalafmt config for formatting
    * @param config
    *   Configuration options for code generation
    * @return
@@ -289,11 +295,10 @@ object SmithyEndpointGen {
     sourceFile: Path,
     targetDir: Path,
     basePackage: String,
-    scalafmtPath: Option[Path],
     config: SmithyConfig,
   ): Either[String, Iterable[Path]] = {
     fromFile(sourceFile, config).map { files =>
-      CodeGen.writeFiles(files, targetDir, basePackage, scalafmtPath)
+      CodeGen.writeFiles(files, targetDir, basePackage)
     }
   }
 
@@ -356,7 +361,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
   }
 
   private def structureToCode(name: String, structure: Shape.StructureShape): Option[Code.File] = {
-    val fields = structure.members.toList.map { case (memberName, member) =>
+    val fields = structure.members.toList.sortBy(_._1).map { case (memberName, member) =>
       val fieldType = shapeIdToType(member.target)
       val finalType = if (member.isRequired) fieldType else fieldType.opt
       Code.Field(memberName, finalType, Nil, config.fieldNamesNormalization)
@@ -372,8 +377,9 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
           Code.CaseClass(
             name = name,
             fields = fields,
-            companionObject = Some(Code.Object.schemaCompanion(name)),
+            companionObject = if (config.generateCompanionObjects) Some(Code.Object.schemaCompanion(name)) else None,
             mixins = Nil,
+            emitDefaultCompanion = config.generateCompanionObjects,
           ),
         ),
         enums = Nil,
@@ -382,7 +388,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
   }
 
   private def unionToCode(name: String, union: Shape.UnionShape): Option[Code.File] = {
-    val cases = union.members.toList.map { case (memberName, member) =>
+    val cases = union.members.toList.sortBy(_._1).map { case (memberName, member) =>
       val fields = List(
         Code.Field("value", shapeIdToType(member.target), Nil, config.fieldNamesNormalization),
       )
@@ -391,6 +397,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
         fields = fields,
         companionObject = None,
         mixins = List(name),
+        emitDefaultCompanion = config.generateCompanionObjects,
       )
     }
 
@@ -398,7 +405,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
       Code.File(
         path = List("component", s"${name.capitalize}.scala"),
         pkgPath = List("component"),
-        imports = DataImports ++ List(Code.Import("zio.schema.annotation._")),
+        imports = DataImports ++ List(Code.Import("zio.blocks.schema.Modifier")),
         objects = Nil,
         caseClasses = Nil,
         enums = List(
@@ -416,12 +423,13 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
   }
 
   private def enumToCode(name: String, `enum`: Shape.EnumShape): Option[Code.File] = {
-    val cases = `enum`.members.toList.map { case (memberName, _) =>
+    val cases = `enum`.members.toList.sortBy(_._1).map { case (memberName, _) =>
       Code.CaseClass(
         name = memberName,
         fields = Nil,
         companionObject = None,
         mixins = List(name),
+        emitDefaultCompanion = config.generateCompanionObjects,
       )
     }
 
@@ -455,34 +463,57 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
 
     if (httpOperations.isEmpty) return Nil
 
-    // Group operations by service or just put them all in one file
     val endpoints = httpOperations.toList.flatMap { case (opName, op) =>
       operationToEndpoint(opName, op)
     }
 
     if (endpoints.isEmpty) return Nil
 
-    // Create a single Endpoints object
-    List(
-      Code.File(
-        path = List("Endpoints.scala"),
-        pkgPath = Nil,
-        imports = EndpointImports ++ List(Code.Import.FromBase("component._")),
-        objects = List(
-          Code.Object(
-            name = "Endpoints",
-            extensions = Nil,
-            schema = None,
-            endpoints = endpoints.toMap,
-            objects = Nil,
-            caseClasses = Nil,
-            enums = Nil,
+    if (config.generateEndpointsObject) {
+      val objectName = Option(config.endpointsObjectName).map(_.trim).filter(_.nonEmpty).getOrElse("Endpoints")
+      List(
+        Code.File(
+          path = List(s"$objectName.scala"),
+          pkgPath = Nil,
+          imports = EndpointImports ++ List(Code.Import.FromBase("component._")),
+          objects = List(
+            Code.Object(
+              name = objectName,
+              extensions = Nil,
+              schema = None,
+              endpoints = endpoints.toMap,
+              objects = Nil,
+              caseClasses = Nil,
+              enums = Nil,
+            ),
           ),
+          caseClasses = Nil,
+          enums = Nil,
         ),
-        caseClasses = Nil,
-        enums = Nil,
-      ),
-    )
+      )
+    } else {
+      endpoints.map { case (field, endpoint) =>
+        val objectName = field.name.headOption.fold("Operation")(head => s"${head.toUpper}${field.name.drop(1)}")
+        Code.File(
+          path = List(s"$objectName.scala"),
+          pkgPath = Nil,
+          imports = EndpointImports ++ List(Code.Import.FromBase("component._")),
+          objects = List(
+            Code.Object(
+              name = objectName,
+              extensions = Nil,
+              schema = None,
+              endpoints = Map(field -> endpoint),
+              objects = Nil,
+              caseClasses = Nil,
+              enums = Nil,
+            ),
+          ),
+          caseClasses = Nil,
+          enums = Nil,
+        )
+      }
+    }
   }
 
   private def operationToEndpoint(name: String, op: Shape.OperationShape): Option[(Code.Field, Code.EndpointCode)] = {
@@ -525,7 +556,10 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
       val outType = op.output.map(_.name).getOrElse("Unit")
 
       // Get documentation from operation traits
-      val opDoc = op.traits.collectFirst { case SmithyTrait.Documentation(doc) => doc }
+      val opDoc =
+        if (config.includeDocumentation)
+          op.traits.collectFirst { case SmithyTrait.Documentation(doc) => doc }
+        else None
 
       // Determine media type
       val inMediaType  = determineMediaType(inputShape)
@@ -539,9 +573,12 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
           s.traits.collectFirst { case SmithyTrait.HttpError(code) => code }
         }.getOrElse(500)
 
-        val errorDoc = errorShape.flatMap { s =>
-          s.traits.collectFirst { case SmithyTrait.Documentation(doc) => doc }
-        }
+        val errorDoc =
+          if (config.includeDocumentation)
+            errorShape.flatMap { s =>
+              s.traits.collectFirst { case SmithyTrait.Documentation(doc) => doc }
+            }
+          else None
 
         Code.OutCode(
           outType = errorId.name,
@@ -557,7 +594,13 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
         pathPatternCode = Code.PathPatternCode(segments),
         queryParamsCode = queryParams,
         headersCode = Code.HeadersCode(headers),
-        inCode = Code.InCode(inType, inMediaType, opDoc, inputStreaming),
+        inCode = Code.InCode(
+          inType = inType,
+          name = None,
+          doc = opDoc,
+          streaming = inputStreaming,
+          mediaType = inMediaType,
+        ),
         outCodes = List(
           Code.OutCode(
             outType = outType,
@@ -569,6 +612,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
         ),
         errorsCode = errorCodes,
         authTypeCode = None,
+        doc = opDoc,
       )
 
       Code.Field(name, config.fieldNamesNormalization) -> endpointCode
@@ -642,7 +686,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
       case Some(struct) =>
         // Check if there's a @httpPayload member
         val payloadMember = struct.members.values.find(_.httpPayload)
-        payloadMember match {
+        val baseType      = payloadMember match {
           case Some(member) => shapeIdToTypeName(member.target)
           case None         =>
             // If no payload, check if there are non-path/query/header members
@@ -652,6 +696,17 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
             if (bodyMembers.isEmpty) "Unit"
             else op.input.map(_.name).getOrElse("Unit")
         }
+        val isWrapper     =
+          payloadMember.isEmpty && baseType == op.input.map(_.name).getOrElse("Unit")
+        if (config.unwrapSingleMemberInputs && isWrapper) {
+          val members = struct.members.values.toList
+          members match {
+            case single :: Nil if !single.httpLabel && single.httpQuery.isEmpty && single.httpHeader.isEmpty =>
+              shapeIdToTypeName(single.target)
+            case _                                                                                           =>
+              baseType
+          }
+        } else baseType
     }
   }
 
@@ -661,6 +716,11 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
 
   private def shapeIdToType(shapeId: ShapeId): Code.ScalaType = {
     val name = shapeId.name
+
+    config.typeMapping.get(name) match {
+      case Some(mapped) => return Code.TypeRef(mapped)
+      case None         => ()
+    }
 
     // Check if it's a prelude type
     name match {
@@ -728,6 +788,10 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
 
   private def shapeIdToTypeName(shapeId: ShapeId): String = {
     val name = shapeId.name
+    config.typeMapping.get(name) match {
+      case Some(mapped) => return mapped
+      case None         => ()
+    }
     name match {
       case "String"     => "String"
       case "Integer"    => "Int"
@@ -739,7 +803,7 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
       case "Boolean"    => "Boolean"
       case "Timestamp"  => "java.time.Instant"
       case "Blob"       => "Chunk[Byte]"
-      case "Document"   => "zio.json.ast.Json"
+      case "Document"   => "zio.blocks.schema.json.Json"
       case "BigInteger" => "BigInt"
       case "BigDecimal" => "BigDecimal"
       case "Unit"       => "Unit"
@@ -749,6 +813,22 @@ final class SmithyEndpointGen(model: SmithyModel, config: SmithyConfig) {
 
   private def shapeIdToCodecType(shapeId: ShapeId): Code.CodecType = {
     val name = shapeId.name
+    config.typeMapping.get(name) match {
+      case Some(mapped) =>
+        mapped.trim match {
+          case "String" | "java.lang.String"       => return Code.CodecType.String
+          case "Int" | "scala.Int"                 => return Code.CodecType.Int
+          case "Long" | "scala.Long"               => return Code.CodecType.Long
+          case "Boolean" | "scala.Boolean"         => return Code.CodecType.Boolean
+          case "UUID" | "java.util.UUID"           => return Code.CodecType.UUID
+          case "Instant" | "java.time.Instant"     => return Code.CodecType.Instant
+          case "LocalDate" | "java.time.LocalDate" => return Code.CodecType.LocalDate
+          case "LocalTime" | "java.time.LocalTime" => return Code.CodecType.LocalTime
+          case "Duration" | "java.time.Duration"   => return Code.CodecType.Duration
+          case _                                   => return Code.CodecType.String
+        }
+      case None         => ()
+    }
     name match {
       case "String"    => Code.CodecType.String
       case "Integer"   => Code.CodecType.Int
