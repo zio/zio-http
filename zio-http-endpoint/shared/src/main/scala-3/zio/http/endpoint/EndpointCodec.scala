@@ -20,7 +20,7 @@ import zio.blocks.combinators.Tuples
 import zio.blocks.endpoint.{Alternator, CodecKind, HttpCodec}
 import zio.blocks.mediatype.MediaType
 import zio.blocks.schema.{DynamicValue, PrimitiveValue, Schema}
-import zio.http.{Body, ContentType, Request, Response, Status}
+import zio.http.{Body, ContentType, MultipartError, MultipartForm, MultipartLimits, Request, Response, Status}
 
 /**
  * Internal bridge between a zio-blocks [[HttpCodec]] description and the
@@ -38,11 +38,12 @@ import zio.http.{Body, ContentType, Request, Response, Status}
  * absent optional), `Query` / `Header` parse their wire string back through the
  * node's own schema, and `Body` decodes according to the actual request
  * `Content-Type`. Only JSON media types (`application/json` and
- * `application/\*+json`) have a body codec here: non-JSON content types fail
- * with a clear error naming both the declared media types and the actual
- * content type rather than silently attempting a JSON decode. Multipart has a
- * dedicated extension seam ([[decodeMultipartBody]]) reserved for a future
- * codec branch.
+ * `application/\*+json`) and `multipart/form-data` have body codecs here:
+ * non-JSON, non-multipart content types fail with a clear error naming both the
+ * declared media types and the actual content type rather than silently
+ * attempting a JSON decode. Multipart bodies decode through
+ * [[MultipartForm.decode]] (honoring `MultipartLimits`) and map to the body
+ * schema via [[EndpointMultipartCodec]].
  *
  * The response side renders `Header` nodes onto the real [[Response]] headers,
  * negotiates the body `Content-Type` from the codec's declared `mediaTypes`
@@ -73,13 +74,24 @@ private[endpoint] object EndpointCodec {
   /**
    * Like [[decodeRequest]], but keeps the HTTP status attached to the failure
    * (`415 Unsupported Media Type` for an unsupported request content type,
-   * `400 Bad Request` for malformed values).
+   * `413 Payload Too Large` when multipart limits are exceeded, `400 Bad
+   * Request` for malformed values).
    */
   private[endpoint] def decodeRequestWithStatus[A](
     codec: HttpCodec[CodecKind.Request, A],
     request: Request,
   ): Either[RequestDecodeError, A] =
-    decodeRequestValue(codec, request)
+    decodeRequestWithStatus(codec, request, MultipartLimits.Default)
+
+  /**
+   * Like [[decodeRequestWithStatus]], using `limits` for multipart bodies.
+   */
+  private[endpoint] def decodeRequestWithStatus[A](
+    codec: HttpCodec[CodecKind.Request, A],
+    request: Request,
+    limits: MultipartLimits,
+  ): Either[RequestDecodeError, A] =
+    decodeRequestValue(codec, request, limits)
 
   def decodeHeader[A](header: HttpCodec.Header[CodecKind.Request, A], request: Request): Either[String, A] =
     parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption)
@@ -166,6 +178,79 @@ private[endpoint] object EndpointCodec {
     request: Request,
   ): Response =
     encodeResponseInternal(codec, value, Status.BadRequest, Some(request))
+
+  /**
+   * Encodes a streaming response body directly, using the status and declared
+   * media types of `codec` (negotiated against `request`'s `Accept` header).
+   * The body's underlying stream is preserved without materialization.
+   */
+  def encodeStreamingResponseForRequest[A](
+    codec: HttpCodec[CodecKind.Response, A],
+    body: Body,
+    request: Request,
+  ): Response = {
+    val status       = statusesOf(codec) match {
+      case Right(Nil)           => Status.Ok
+      case Right(single :: Nil) => single
+      case Right(many)          =>
+        throw new IllegalArgumentException(
+          s"Cannot encode streaming response: codec declares multiple statuses ${many.mkString(", ")}",
+        )
+      case Left(message)        => throw new IllegalArgumentException(message)
+    }
+    val acceptHeader = acceptHeaderOf(request)
+    val declared     = declaredMediaTypes(codec)
+    val contentType  =
+      if (declared.isEmpty) body.contentType
+      else ContentType(selectMediaType(Chunk.fromIterable(declared), acceptHeader))
+    val streamBody   =
+      if (body.contentType == contentType) body
+      else Body.fromStream(body.toStream, contentType)
+    Response(status, body = streamBody).addHeader("Content-Type", contentType.render)
+  }
+
+  /**
+   * Validates the query and header parts of a request codec while skipping body
+   * nodes, used by streaming handlers that consume the raw request body.
+   */
+  private[endpoint] def validateRequestWithoutBody[A](
+    codec: HttpCodec[CodecKind.Request, A],
+    request: Request,
+  ): Either[RequestDecodeError, Unit] =
+    if (codec == null) Left(RequestDecodeError(Status.BadRequest, "Cannot decode request: codec is null"))
+    else
+      (codec: HttpCodec[CodecKind.Request, A] @unchecked) match {
+        case HttpCodec.Empty                                                     => Right(())
+        case _: HttpCodec.Body[CodecKind.Request, ?]                             => Right(())
+        case header: HttpCodec.Header[CodecKind.Request, ?] @unchecked           =>
+          parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption).left
+            .map(message => RequestDecodeError(Status.BadRequest, message))
+            .map(_ => ())
+        case query: HttpCodec.Query[?] @unchecked                                =>
+          parseLeaf("query", query.name, query.schema, request.url.queryParams.getFirst(query.name).toOption).left
+            .map(message => RequestDecodeError(Status.BadRequest, message))
+            .map(_ => ())
+        case combine: HttpCodec.Combine[CodecKind.Request, a, b, c] @unchecked   =>
+          for {
+            _ <- validateRequestWithoutBody(combine.left, request)
+            _ <- validateRequestWithoutBody(combine.right, request)
+          } yield ()
+        case fallback: HttpCodec.Fallback[CodecKind.Request, a, b, c] @unchecked =>
+          validateRequestWithoutBody(fallback.left, request) match {
+            case Right(_)         => Right(())
+            case Left(firstError) =>
+              validateRequestWithoutBody(fallback.right, request) match {
+                case Right(_)          => Right(())
+                case Left(secondError) =>
+                  Left(
+                    RequestDecodeError(
+                      Status.BadRequest,
+                      s"Cannot decode request: neither alternative matched (${firstError.message}; ${secondError.message})",
+                    ),
+                  )
+              }
+          }
+      }
 
   /**
    * Encodes a client-side input value into a request [[Body]], negotiating the
@@ -363,6 +448,7 @@ private[endpoint] object EndpointCodec {
   private def decodeRequestValue[A](
     codec: HttpCodec[CodecKind.Request, A],
     request: Request,
+    limits: MultipartLimits,
   ): Either[RequestDecodeError, A] =
     // The match is exhaustive for request-side codecs (`StatusCodec` is
     // response-only); `@unchecked` keeps the exhaustivity checker quiet,
@@ -372,7 +458,7 @@ private[endpoint] object EndpointCodec {
       (codec: HttpCodec[CodecKind.Request, A] @unchecked) match {
         case HttpCodec.Empty                                                     => Right(().asInstanceOf[A])
         case body: HttpCodec.Body[CodecKind.Request, A] @unchecked               =>
-          decodeRequestBody(body.schema, body.mediaTypes, request)
+          decodeRequestBody(body.schema, body.mediaTypes, request, limits)
         case header: HttpCodec.Header[CodecKind.Request, A] @unchecked           =>
           parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption).left
             .map(message => RequestDecodeError(Status.BadRequest, message))
@@ -380,9 +466,9 @@ private[endpoint] object EndpointCodec {
           parseLeaf("query", query.name, query.schema, request.url.queryParams.getFirst(query.name).toOption).left
             .map(message => RequestDecodeError(Status.BadRequest, message))
         case combine: HttpCodec.Combine[CodecKind.Request, a, b, c] @unchecked   =>
-          decodeRequestCombine(combine.left, combine.right, combine.combiner, request)
+          decodeRequestCombine(combine.left, combine.right, combine.combiner, request, limits)
         case fallback: HttpCodec.Fallback[CodecKind.Request, a, b, c] @unchecked =>
-          decodeRequestFallback(fallback.left, fallback.right, fallback.alternator, request)
+          decodeRequestFallback(fallback.left, fallback.right, fallback.alternator, request, limits)
       }
 
   private def decodeRequestCombine[A, B, C](
@@ -390,10 +476,11 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Request, B],
     combiner: Tuples.Tuples.WithOut[A, B, C],
     request: Request,
+    limits: MultipartLimits,
   ): Either[RequestDecodeError, C] =
     for {
-      first  <- decodeRequestValue(left, request)
-      second <- decodeRequestValue(right, request)
+      first  <- decodeRequestValue(left, request, limits)
+      second <- decodeRequestValue(right, request, limits)
     } yield combiner.combine(first, second)
 
   private def decodeRequestFallback[A, B, C](
@@ -401,11 +488,12 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Request, B],
     alternator: Alternator.WithOut[A, B, C],
     request: Request,
+    limits: MultipartLimits,
   ): Either[RequestDecodeError, C] =
-    decodeRequestValue(left, request) match {
+    decodeRequestValue(left, request, limits) match {
       case Right(first)     => Right(alternator.combine(Left(first): Either[A, B]))
       case Left(firstError) =>
-        decodeRequestValue(right, request) match {
+        decodeRequestValue(right, request, limits) match {
           case Right(second)     => Right(alternator.combine(Right(second): Either[A, B]))
           case Left(secondError) =>
             val status =
@@ -432,7 +520,7 @@ private[endpoint] object EndpointCodec {
       (codec: HttpCodec[CodecKind.Response, A] @unchecked) match {
         case HttpCodec.Empty                                                      => Right(().asInstanceOf[A])
         case body: HttpCodec.Body[CodecKind.Response, A] @unchecked               =>
-          decodeResponseBody(body.schema, body.mediaTypes, response.body)
+          decodeResponseBody(body.schema, body.mediaTypes, response)
         case header: HttpCodec.Header[CodecKind.Response, A] @unchecked           =>
           parseLeaf("header", header.name, header.schema, response.headers.rawGet(header.name).toOption)
         case _: HttpCodec.StatusCodec                                             =>
@@ -654,12 +742,18 @@ private[endpoint] object EndpointCodec {
     value: A,
     acceptHeader: Option[String],
   ): Either[String, Body] =
-    try {
-      val bytes = schema.jsonCodec.encode(value)
-      Right(Body.fromArray(bytes, contentTypeFor(mediaTypes, acceptHeader)))
-    } catch {
-      case scala.util.control.NonFatal(e) => Left(s"Cannot encode response body: ${e.getMessage}")
-    }
+    if (EndpointMultipartCodec.shouldEncodeMultipart(schema, mediaTypes, acceptHeader, value))
+      EndpointMultipartCodec
+        .encodeBody(schema, value)
+        .left
+        .map(message => s"Cannot encode response body: $message")
+    else
+      try {
+        val bytes = schema.jsonCodec.encode(value)
+        Right(Body.fromArray(bytes, contentTypeFor(mediaTypes, acceptHeader)))
+      } catch {
+        case scala.util.control.NonFatal(e) => Left(s"Cannot encode response body: ${e.getMessage}")
+      }
 
   private def encodeBodyFromSchemaRequest[A](codec: HttpCodec[CodecKind.Request, A], value: A): Body =
     schemaOf(codec) match {
@@ -672,7 +766,9 @@ private[endpoint] object EndpointCodec {
    *
    *   - JSON-ish (`application/json` or `application/\*+json`) decodes through
    *     the schema's JSON codec.
-   *   - Multipart dispatches to the [[decodeMultipartBody]] extension seam.
+   *   - `multipart/form-data` decodes through
+   *     [[EndpointCodec.decodeMultipartBody]] using [[MultipartForm.decode]]
+   *     and [[EndpointMultipartCodec]].
    *   - Any other non-JSON content type fails with `415 Unsupported Media Type`
    *     naming both the declared and actual media types; garbage bytes are
    *     never silently decoded as JSON.
@@ -684,6 +780,7 @@ private[endpoint] object EndpointCodec {
     schema: Schema[A],
     mediaTypes: Chunk[MediaType],
     request: Request,
+    limits: MultipartLimits,
   ): Either[RequestDecodeError, A] = {
     val headerRaw         = request.headers.rawGet("Content-Type").toOption
     val headerContentType = headerRaw.flatMap(raw => ContentType.parse(raw).toOption)
@@ -697,7 +794,7 @@ private[endpoint] object EndpointCodec {
     if (isJsonMediaType(actualMediaType))
       decodeJsonRequestBody(schema, mediaTypes, actualMediaType, request.body)
     else if (actualMediaType.mainType.equalsIgnoreCase("multipart"))
-      decodeMultipartBody(schema, mediaTypes, actualMediaType, request.body)
+      decodeMultipartBody(schema, mediaTypes, actualMediaType, request, limits)
     else if (
       headerRaw.isEmpty &&
       actualMediaType.mainType.equalsIgnoreCase("application") &&
@@ -751,54 +848,109 @@ private[endpoint] object EndpointCodec {
     }
 
   /**
-   * Extension point for a future multipart/form-data codec branch. Multipart
-   * decoding is intentionally not implemented in this bridge; the content-type
-   * dispatcher in [[decodeRequestBody]] already routes multipart requests here
-   * so adding the codec later only requires replacing this method body.
+   * Decodes a `request` body as `multipart/form-data`, taking the boundary
+   * solely from `request.contentType` and honoring `limits`. Multipart limit
+   * violations map to `413 Payload Too Large`; malformed, incomplete or
+   * header-invalid bodies and missing boundaries map to `400 Bad Request`.
+   */
+  private[endpoint] def decodeMultipartForm(
+    request: Request,
+    limits: MultipartLimits,
+  ): Either[RequestDecodeError, MultipartForm] =
+    MultipartForm.decode(request, limits) match {
+      case Right(form) => Right(form)
+      case Left(error) =>
+        val status = error match {
+          case _: MultipartError.ExceededLimits => Status.PayloadTooLarge
+          case _                                => Status.BadRequest
+        }
+        Left(RequestDecodeError(status, s"Cannot decode multipart request body: ${error.message}"))
+    }
+
+  /**
+   * Decodes a multipart request body into the schema's value using
+   * [[MultipartForm.decode]] and [[EndpointMultipartCodec]].
    */
   private[endpoint] def decodeMultipartBody[A](
     schema: Schema[A],
     mediaTypes: Chunk[MediaType],
     actualMediaType: MediaType,
-    body: Body,
+    request: Request,
+    limits: MultipartLimits,
   ): Either[RequestDecodeError, A] =
-    Left(
-      RequestDecodeError(
-        Status.UnsupportedMediaType,
-        s"Cannot decode multipart request body (declared media type: ${describeMediaTypes(mediaTypes)}, " +
-          s"actual: ${actualMediaType.fullType}): multipart decoding is not implemented",
-      ),
-    )
+    if (!EndpointMultipartCodec.isMultipartFormData(actualMediaType))
+      Left(
+        RequestDecodeError(
+          Status.UnsupportedMediaType,
+          s"Cannot decode multipart request body (declared media type: ${describeMediaTypes(mediaTypes)}, " +
+            s"actual: ${actualMediaType.fullType}): only multipart/form-data is supported",
+        ),
+      )
+    else
+      for {
+        form  <- decodeMultipartForm(request, limits)
+        value <- EndpointMultipartCodec
+          .decodeForm(schema, form)
+          .left
+          .map(message => RequestDecodeError(Status.BadRequest, s"Cannot decode multipart form: $message"))
+      } yield value
 
   private def decodeResponseBody[A](
     schema: Schema[A],
     mediaTypes: Chunk[MediaType],
-    body: Body,
-  ): Either[String, A] =
-    try
-      schema.jsonCodec.decode(body.toArray) match {
-        case Right(parsed) => Right(parsed)
-        case Left(error)   =>
+    response: Response,
+  ): Either[String, A] = {
+    val actualMediaType = response.contentType.mediaType
+    if (EndpointMultipartCodec.isMultipartFormData(actualMediaType)) decodeMultipartResponseBody(schema, response)
+    else
+      try
+        schema.jsonCodec.decode(response.body.toArray) match {
+          case Right(parsed) => Right(parsed)
+          case Left(error)   =>
+            Left(
+              s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): " +
+                s"${error.getMessage}",
+            )
+        }
+      catch {
+        case scala.util.control.NonFatal(e) =>
           Left(
-            s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): " +
-              s"${error.getMessage}",
+            s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): ${e.getMessage}",
           )
       }
-    catch {
-      case scala.util.control.NonFatal(e) =>
-        Left(
-          s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): ${e.getMessage}",
-        )
+  }
+
+  private def decodeMultipartResponseBody[A](
+    schema: Schema[A],
+    response: Response,
+  ): Either[String, A] =
+    response.contentType.boundary.toOption match {
+      case None           => Left("Cannot decode multipart response body: Missing multipart boundary")
+      case Some(boundary) =>
+        MultipartForm.decode(response.body, boundary, MultipartLimits.Default) match {
+          case Left(error) => Left(s"Cannot decode multipart response body: ${error.message}")
+          case Right(form) =>
+            EndpointMultipartCodec
+              .decodeForm(schema, form)
+              .left
+              .map(message => s"Cannot decode multipart response body: $message")
+        }
     }
 
   private def describeMediaTypes(mediaTypes: Chunk[MediaType]): String =
     if (mediaTypes.isEmpty) jsonContentType.mediaType.fullType
     else mediaTypes.map(_.fullType).mkString(",")
 
-  private def encodeBody[A](schema: Schema[A], mediaTypes: Chunk[MediaType], value: A): Body = {
-    val bytes = schema.jsonCodec.encode(value)
-    Body.fromArray(bytes, contentTypeFor(mediaTypes, None))
-  }
+  private def encodeBody[A](schema: Schema[A], mediaTypes: Chunk[MediaType], value: A): Body =
+    if (EndpointMultipartCodec.shouldEncodeMultipart(schema, mediaTypes, None, value))
+      EndpointMultipartCodec.encodeBody(schema, value) match {
+        case Right(body)   => body
+        case Left(message) => throw new IllegalArgumentException(message)
+      }
+    else {
+      val bytes = schema.jsonCodec.encode(value)
+      Body.fromArray(bytes, contentTypeFor(mediaTypes, None))
+    }
 
   /** Extracts the [[Schema]] backing a codec when it is body-shaped. */
   private def schemaOf[K <: CodecKind, A](codec: HttpCodec[K, A]): Option[Schema[A]] =

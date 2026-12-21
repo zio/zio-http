@@ -203,12 +203,15 @@ object EndpointCodecWalker {
     mediaTypes: Chunk[MediaType],
     value: A,
   ): Either[String, Body] =
-    try {
-      val bytes = schema.jsonCodec.encode(value)
-      Right(Body.fromArray(bytes, contentTypeFor(mediaTypes)))
-    } catch {
-      case scala.util.control.NonFatal(e) => Left(s"Cannot encode body: ${e.getMessage}")
-    }
+    if (EndpointMultipartCodec.shouldEncodeMultipart(schema, mediaTypes, None, value))
+      EndpointMultipartCodec.encodeBody(schema, value).left.map(message => s"Cannot encode body: $message")
+    else
+      try {
+        val bytes = schema.jsonCodec.encode(value)
+        Right(Body.fromArray(bytes, contentTypeFor(mediaTypes)))
+      } catch {
+        case scala.util.control.NonFatal(e) => Left(s"Cannot encode body: ${e.getMessage}")
+      }
 
   private implicit class FragmentsOps(private val self: Fragments) extends AnyVal {
     def merge(that: Fragments): Either[String, Fragments] =
