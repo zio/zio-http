@@ -1,7 +1,6 @@
 package zio.http
 
 import java.io.IOException
-import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
@@ -68,6 +67,7 @@ import scala.util.control.NonFatal
 final class PooledLoomH2Client private (
   config: ClientConfig,
   sslContextOverride: Option[SSLContext],
+  dnsResolver: ClientDnsResolver,
 ) extends Client {
 
   // Fail fast (MINOR-4): structured TLS material is loaded and parsed here so
@@ -302,18 +302,12 @@ final class PooledLoomH2Client private (
       case other   => throw new IllegalArgumentException(s"PooledLoomH2Client supports http/https only, got '$other'")
     }
 
-  private def connectPlain(host: String, port: Int): Socket = {
-    val socket = new Socket()
-    try {
-      socket.connect(new InetSocketAddress(host, port), clampMillis(config.effectiveConnectTimeout.toMillis))
-    } catch {
+  private def connectPlain(host: String, port: Int): Socket =
+    try ClientConnectSupport.connect(config, dnsResolver, host, port)
+    catch {
       case timeout: java.net.SocketTimeoutException =>
-        closeQuietly(socket)
         throw new TimeoutException(s"H2 connect to $host:$port timed out: ${timeout.getMessage}")
     }
-    socket.setSoTimeout(clampMillis(config.effectiveRequestTimeout.toMillis))
-    socket
-  }
 
   private def openPlain(host: String, port: Int): PooledH2Connection = {
     val socket = connectPlain(host, port)
@@ -331,15 +325,12 @@ final class PooledLoomH2Client private (
 
   private def openTls(host: String, port: Int): PooledH2Connection = {
     val context = ClientTlsSupport.resolveContext(config.tls, sslContextOverride)
-    val raw     = new Socket()
-    try {
-      raw.connect(new InetSocketAddress(host, port), clampMillis(config.effectiveConnectTimeout.toMillis))
-    } catch {
-      case timeout: java.net.SocketTimeoutException =>
-        closeQuietly(raw)
-        throw new TimeoutException(s"H2 connect to $host:$port timed out: ${timeout.getMessage}")
-    }
-    raw.setSoTimeout(clampMillis(config.effectiveRequestTimeout.toMillis))
+    val raw     =
+      try ClientConnectSupport.connect(config, dnsResolver, host, port)
+      catch {
+        case timeout: java.net.SocketTimeoutException =>
+          throw new TimeoutException(s"H2 connect to $host:$port timed out: ${timeout.getMessage}")
+      }
     val socket  = context.getSocketFactory.createSocket(raw, host, port, true).asInstanceOf[SSLSocket]
     try {
       socket.setSSLParameters(ClientTlsSupport.alpnParameters(config.alpn.alpnProtocols, config.tls, context))
@@ -583,7 +574,7 @@ object PooledLoomH2Client {
   final case class Stats(checkedOut: Int, idle: Int, queued: Int)
 
   def apply(config: ClientConfig): PooledLoomH2Client =
-    new PooledLoomH2Client(config, None)
+    new PooledLoomH2Client(config, None, ClientDnsResolver.system)
 
   /**
    * Test/ops seam mirroring [[LoomH2ClientDriver.apply]]: a caller-provided
@@ -591,7 +582,15 @@ object PooledLoomH2Client {
    * structured config.
    */
   def apply(config: ClientConfig, sslContext: SSLContext): PooledLoomH2Client =
-    new PooledLoomH2Client(config, Some(sslContext))
+    new PooledLoomH2Client(config, Some(sslContext), ClientDnsResolver.system)
+
+  /** Test/ops seam: inject a custom DNS resolver (defaults to system DNS). */
+  def apply(config: ClientConfig, resolver: ClientDnsResolver): PooledLoomH2Client =
+    new PooledLoomH2Client(config, None, resolver)
+
+  /** Test/ops seam: inject both a custom SSLContext and DNS resolver. */
+  def apply(config: ClientConfig, sslContext: SSLContext, resolver: ClientDnsResolver): PooledLoomH2Client =
+    new PooledLoomH2Client(config, Some(sslContext), resolver)
 
   /**
    * Response-body cap for the pooled (lazy-streaming) leg: counts bytes

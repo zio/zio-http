@@ -3,6 +3,9 @@ package zio.http
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.PasswordAuthentication
+import java.net.ProxySelector
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -326,9 +329,36 @@ object JavaH2Client {
       // legs; the JDK client must never follow on its own.
       .followRedirects(HttpClient.Redirect.NEVER)
       .sslContext(context)
+    config.proxy.foreach { proxy =>
+      // Explicit ProxySelector: never falls back to the system default or a
+      // direct connection. JDK handles CONNECT for https and absolute-form
+      // requests for plaintext HTTP/1.1 through this selector.
+      builder.proxy(ProxySelector.of(InetSocketAddress.createUnresolved(proxy.host, proxy.port)))
+      if (proxy.username.isDefined || proxy.password.isDefined)
+        builder.authenticator(proxyAuthenticator(proxy))
+    }
     val params  = ClientTlsSupport.alpnParameters(offerProtocols(config, version), config.tls, context)
     builder.sslParameters(params).build()
   }
+
+  /**
+   * Challenge-driven JDK proxy authentication: answers only PROXY 407
+   * challenges with the configured Basic credentials (server 401 is not
+   * answered with proxy credentials). Note the JDK disables Basic proxy auth
+   * for CONNECT tunnels unless `jdk.http.auth.tunneling.disabledSchemes` is
+   * cleared at JVM startup. Custom [[ProxyConfig.headers]] are a Loom CONNECT
+   * capability; the JDK builder has no CONNECT-header hook.
+   */
+  private def proxyAuthenticator(proxy: ProxyConfig): java.net.Authenticator =
+    new java.net.Authenticator {
+      override protected def getPasswordAuthentication(): PasswordAuthentication =
+        if (getRequestorType() == java.net.Authenticator.RequestorType.PROXY)
+          new PasswordAuthentication(
+            proxy.username.getOrElse(""),
+            proxy.password.getOrElse("").toCharArray,
+          )
+        else null
+    }
 
   /**
    * The ALPN offer actually placed on the wire: forced-h1.1 legs offer only
