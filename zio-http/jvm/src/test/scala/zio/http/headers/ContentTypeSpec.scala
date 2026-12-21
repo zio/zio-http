@@ -33,6 +33,13 @@ object ContentTypeSpec extends ZIOHttpSpec {
         ContentType.parse("something").isLeft,
       )
     },
+    test("parsing of the main type is case-insensitive") {
+      val boundary = zio.http.Boundary("abc")
+      assertTrue(
+        ContentType.parse("Multipart/Form-Data; boundary=abc").toOption ==
+          Some(ContentType(MediaType.multipart.`form-data`, Some(boundary))),
+      )
+    },
     test("parsing of valid ContentType values") {
       val charsetUtf8 = java.nio.charset.Charset.forName("utf-8")
       val boundary    = zio.http.Boundary("---------------------------974767299852498929531610575")

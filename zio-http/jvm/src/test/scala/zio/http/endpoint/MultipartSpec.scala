@@ -34,6 +34,16 @@ import zio.http.forms.Fixtures.formField
 @nowarn("msg=possible missing interpolator")
 @nowarn("msg=dead code")
 object MultipartSpec extends ZIOHttpSpec {
+  private def responseOf(routes: Routes[Any, Response], request: Request): ZIO[Scope, Nothing, Response] =
+    routes.runZIO(request).exit.flatMap {
+      case Exit.Success(response) => ZIO.succeed(response)
+      case Exit.Failure(cause)    =>
+        cause.failureOrCause match {
+          case Left(response) => ZIO.succeed(response)
+          case Right(cause)   => ZIO.failCause(cause)
+        }
+    }
+
   def spec = suite("MultipartSpec")(
     suite("multipart/form-data")(
       test("multiple outputs produce multipart response") {
@@ -228,6 +238,537 @@ object MultipartSpec extends ZIOHttpSpec {
           response.status == Status.Ok,
           body == "The Title/John Doe",
         )
+      },
+      test("single input gets decoded from a multipart/form-data body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          bytes    <- Random.nextBytes(1024)
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.binaryField("file", bytes, MediaType.application.`octet-stream`))
+          result   <- endpoint.toRoutes
+            .runZIO(Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)))
+            .exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asChunk.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          body == bytes,
+        )
+      },
+      test("single input gets decoded when only the header carries the multipart boundary") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          bytes    <- Random.nextBytes(1024)
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.binaryField("file", bytes, MediaType.application.`octet-stream`))
+          multipartBytes <- form.multipartBytes(boundary).runCollect
+          request = Request
+            .post(URL.decode("/test-form").toOption.get, Body.fromChunk(multipartBytes))
+            .addHeader(Header.ContentType(MediaType.multipart.`form-data`, Some(boundary)))
+          result   <- endpoint.toRoutes.runZIO(request).exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asChunk.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          body == bytes,
+        )
+      },
+      test("single input rejects a multipart body without a boundary") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          bytes    <- Random.nextBytes(1024)
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.binaryField("file", bytes, MediaType.application.`octet-stream`))
+          multipartBytes <- form.multipartBytes(boundary).runCollect
+          request = Request
+            .post(URL.decode("/test-form").toOption.get, Body.fromChunk(multipartBytes))
+            .addHeader(Header.ContentType(MediaType.multipart.`form-data`))
+          result   <- endpoint.toRoutes.runZIO(request).exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          body.contains("boundary"),
+        )
+      },
+      test("empty body with a multipart content type gets a bad request") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          boundary <- Boundary.randomUUID
+          request = Request
+            .post(URL.decode("/test-form").toOption.get, Body.empty)
+            .addHeader(Header.ContentType(MediaType.multipart.`form-data`, Some(boundary)))
+          response <- responseOf(endpoint.toRoutes, request)
+          body     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          body.contains("empty"),
+        )
+      },
+      test("single streaming input gets decoded from a multipart body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[Byte]("file")
+            .out[Long]
+            .implement(stream => stream.runCount)
+
+        for {
+          bytes    <- Random.nextBytes(1024)
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.binaryField("file", bytes, MediaType.application.`octet-stream`))
+          result   <- endpoint.toRoutes
+            .runZIO(Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)))
+            .exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          body == bytes.length.toString,
+        )
+      },
+      test("single streaming input is decoded lazily from a multipart body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[Byte]("file")
+            .out[Long]
+            .implement(stream => stream.take(4).runCount)
+
+        for {
+          bytes    <- Random.nextBytes(1024)
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.binaryField("file", bytes, MediaType.application.`octet-stream`))
+          multipartBytes <- form.multipartBytes(boundary).runCollect
+          fileStart = {
+            val haystack = multipartBytes.toArray
+            val needle   = bytes.take(8).toArray
+            (0 to haystack.length - needle.length).find { i =>
+              needle.indices.forall(j => haystack(i + j) == needle(j))
+            }.getOrElse(0)
+          }
+          prefix    = multipartBytes.take(fileStart + 16) ++ Chunk(0.toByte)
+          body      = Body
+            .fromStreamChunked(ZStream.fromChunk(prefix) ++ ZStream.never)
+            .contentType(Body.ContentType(MediaType.multipart.`form-data`, Some(boundary)))
+          result   <- endpoint.toRoutes
+            .runZIO(Request.post(URL.decode("/test-form").toOption.get, body))
+            .timeout(Duration.fromSeconds(5))
+            .exit
+          response <- result match {
+            case Exit.Success(Some(response)) => ZIO.succeed(response)
+            case Exit.Success(None)           =>
+              ZIO.fail(new RuntimeException("Multipart body was buffered instead of streamed"))
+            case Exit.Failure(cause)          => ZIO.failCause(cause)
+          }
+          out      <- response.body.asString.orDie
+        } yield assertTrue(response.status == Status.Ok, out == "4")
+      },
+      test("malformed multipart part gets a bad request") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[String]("title")
+            .out[String]
+            .implementPurely(identity)
+
+        val boundary = Boundary("test-boundary")
+        val raw      =
+          "--test-boundary\r\nContent-Disposition: form-data\r\n\r\nhello\r\n--test-boundary--\r\n"
+        val body     = Body
+          .fromString(raw)
+          .contentType(Body.ContentType(MediaType.multipart.`form-data`, Some(boundary)))
+
+        for {
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, body),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("name"),
+        )
+      },
+      test("malformed streaming multipart part gets a bad request") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[Byte]("file")
+            .out[Long]
+            .implement(stream => stream.runCount)
+
+        val boundary = Boundary("test-boundary")
+        val raw      =
+          "--test-boundary\r\nContent-Disposition: form-data\r\n\r\nhello\r\n--test-boundary--\r\n"
+        val body     = Body
+          .fromString(raw)
+          .contentType(Body.ContentType(MediaType.multipart.`form-data`, Some(boundary)))
+
+        for {
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, body),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("name"),
+        )
+      },
+      test("undecodable streaming multipart field gets a bad request") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[String]("book")
+            .out[Long]
+            .implement(stream => stream.runCount)
+
+        for {
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.textField("book", "{not-json", MediaType.application.json))
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("multipart"),
+        )
+      },
+      test("failed streaming multipart body reports the read failure") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[Byte]("file")
+            .out[Long]
+            .implement(stream => stream.runCount)
+
+        val boundary = Boundary("stream-boundary")
+        val raw      =
+          "--stream-boundary\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nhello"
+        val body     = Body
+          .fromStreamChunked(
+            ZStream.fromChunk(Chunk.fromArray(raw.getBytes)) ++
+              ZStream.fail(new RuntimeException("stream body read failed")),
+          )
+          .contentType(Body.ContentType(MediaType.multipart.`form-data`, Some(boundary)))
+
+        for {
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, body),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("stream body read failed"),
+        )
+      },
+      test("streaming multipart input rejects an unexpected field") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[Byte]("file")
+            .out[Long]
+            .implement(stream => stream.runCount)
+
+        for {
+          bytes    <- Random.nextBytes(16)
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.binaryField("other", bytes, MediaType.application.`octet-stream`))
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("other"),
+        )
+      },
+      test("streaming multipart input rejects a missing field") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .inStream[Byte]("file")
+            .out[Long]
+            .implement(stream => stream.runCount)
+
+        for {
+          boundary <- Boundary.randomUUID
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(
+              URL.decode("/test-form").toOption.get,
+              Body.fromMultipartForm(Form(Chunk.empty), boundary),
+            ),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("Missing multipart/form-data field"),
+        )
+      },
+      test("single input rejects an undecodable multipart field") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Book]("book")
+            .out[String]
+            .implementPurely(_.title)
+
+        for {
+          boundary <- Boundary.randomUUID
+          form = Form(FormField.textField("book", "{not-json", MediaType.application.json))
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("book"),
+        )
+      },
+      test("single input rejects an unexpected multipart field") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          bytes    <- Random.nextBytes(16)
+          boundary <- Boundary.randomUUID
+          form = Form(
+            FormField.binaryField("other", bytes, MediaType.application.`octet-stream`),
+          )
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("other"),
+        )
+      },
+      test("single input rejects an extra multipart field") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          bytes    <- Random.nextBytes(16)
+          boundary <- Boundary.randomUUID
+          form = Form(
+            FormField.binaryField("file", bytes, MediaType.application.`octet-stream`),
+            FormField.simpleField("extra", "value"),
+          )
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, Body.fromMultipartForm(form, boundary)),
+          )
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("extra"),
+        )
+      },
+      test("failed multipart body reports the body failure") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          body <- Body
+            .fromStreamChunked(ZStream.fail(new RuntimeException("body read failed")))
+            .materialize
+          request = Request
+            .post(URL.decode("/test-form").toOption.get, body)
+            .addHeader(Header.ContentType(MediaType.multipart.`form-data`))
+          response <- responseOf(endpoint.toRoutes, request)
+          text     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.BadRequest,
+          text.contains("body read failed"),
+        )
+      },
+      test("single input keeps a raw multipart/mixed body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Chunk[Byte]]
+            .implementPurely(bytes => bytes)
+
+        for {
+          boundary <- Boundary.randomUUID
+          bytes = Chunk.fromArray("raw multipart payload".getBytes)
+          body  = Body
+            .fromChunk(bytes)
+            .contentType(Body.ContentType(MediaType.multipart.`mixed`, Some(boundary)))
+          response <- responseOf(
+            endpoint.toRoutes,
+            Request.post(URL.decode("/test-form").toOption.get, body),
+          )
+          out      <- response.body.asChunk.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          out == bytes,
+        )
+      },
+      test("single input keeps a raw multipart/byteranges response body") {
+        val boundary = Boundary("byteranges-boundary")
+        val raw      =
+          "--byteranges-boundary\r\nContent-Type: text/plain\r\n\r\nabc\r\n--byteranges-boundary--\r\n"
+        val bytes    = Chunk.fromArray(raw.getBytes)
+        val response = Response(
+          body = Body.fromChunk(bytes).contentType(Body.ContentType(MediaType.multipart.`byteranges`, Some(boundary))),
+        )
+
+        for {
+          decoded <- HttpCodec.content[Chunk[Byte]].decodeResponse(response)
+        } yield assertTrue(decoded == bytes)
+      },
+      test("multiple inputs get decoded from a multipart/mixed body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[String]("title")
+            .in[String]("author")
+            .out[String]
+            .implementPurely { case (title, author) => s"$title/$author" }
+
+        for {
+          boundary <- Boundary.randomUUID
+          form = Form(
+            FormField.simpleField("title", "The Title"),
+            FormField.simpleField("author", "John Doe"),
+          )
+          bytes <- form.multipartBytes(boundary).runCollect
+          request = Request.post(
+            URL.decode("/test-form").toOption.get,
+            Body.fromChunk(bytes).contentType(Body.ContentType(MediaType.multipart.`mixed`, Some(boundary))),
+          )
+          result   <- endpoint.toRoutes.runZIO(request).exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          body == "\"The Title/John Doe\"",
+        )
+      },
+      test("single input gets decoded from a non-multipart body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[Chunk[Byte]]("file")
+            .out[Int]
+            .implementPurely(_.length)
+
+        val bytes = Chunk.fromArray("raw body".getBytes)
+
+        for {
+          result   <- endpoint.toRoutes
+            .runZIO(
+              Request.post(
+                URL.decode("/test-form").toOption.get,
+                Body.fromChunk(bytes).contentType(MediaType.application.`octet-stream`),
+              ),
+            )
+            .exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+          body     <- response.body.asString.orDie
+        } yield assertTrue(
+          response.status == Status.Ok,
+          body == bytes.length.toString,
+        )
+      },
+      test("multiple inputs reject a non-multipart body") {
+        val endpoint =
+          Endpoint(POST / "test-form")
+            .in[String]("title")
+            .in[String]("author")
+            .out[String]
+            .implementPurely { case (title, author) => s"$title/$author" }
+
+        for {
+          result   <- endpoint.toRoutes
+            .runZIO(
+              Request.post(
+                URL.decode("/test-form").toOption.get,
+                Body
+                  .fromString("""{"title":"The Title","author":"John Doe"}""")
+                  .contentType(MediaType.application.json),
+              ),
+            )
+            .exit
+          response <- result match {
+            case Exit.Success(value) => ZIO.succeed(value)
+            case Exit.Failure(cause) =>
+              cause.failureOrCause match {
+                case Left(response) => ZIO.succeed(response)
+                case Right(cause)   => ZIO.failCause(cause)
+              }
+          }
+        } yield assertTrue(response.status == Status.BadRequest)
       },
       test("multipart input/output roundtrip check") {
         check(Gen.chunkOfBounded(2, 8)(formField)) { rawFields =>
