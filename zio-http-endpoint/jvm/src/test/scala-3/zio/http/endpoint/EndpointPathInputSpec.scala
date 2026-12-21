@@ -23,7 +23,8 @@ import zio.blocks.endpoint.PathCodec._
 import zio.blocks.endpoint.RoutePattern.{MethodSyntax, RoutePatternOps}
 import zio.blocks.endpoint.{AuthType, CodecKind, Endpoint, HttpCodec, PathCodec, RoutePattern}
 import zio.blocks.schema.Schema
-import zio.http.{Header, Headers, Method, Path, Request, Status, URL, Version}
+import zio.http.{Header, Headers, LiveTestServer, Method, Path, Request, Response, Status, URL, Version}
+import zio.http.testkit.InProcessDispatcher
 
 /**
  * Route path variables (`PathInput`) are threaded from the route's
@@ -189,6 +190,25 @@ object EndpointPathInputSpec extends ZIOSpecDefault {
         response.status == Status.Ok,
         EndpointCodec.decodeResponse(partialInputEndpoint.output, response) == Right("11:hello"),
       )
+    },
+    test("int path capture round-trips through a real loopback HTTP client") {
+      zio.ZIO.attemptBlocking {
+        LiveTestServer.withServer(zio.http.Routes(intRoute), Context.empty) { server =>
+          val absoluteClient = new zio.http.Client {
+            def send(request: Request): Response = {
+              val url = server.baseUrl
+                .path(request.url.path)
+                .addQueryParams(request.url.queryParams)
+              server.client.send(request.url(url))
+            }
+          }
+          val called         = intEndpoint.call(absoluteClient, 42, ())
+          assertTrue(
+            server.port > 0,
+            called == 84,
+          )
+        }
+      }
     },
   )
 }
