@@ -115,7 +115,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: perf-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  # Include the caller workflow name: when snapshot.yml calls this workflow the
+  # called run shares the caller's github context, and without this prefix it
+  # would share the standalone gate's group and cancel it (and vice versa).
+  group: perf-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
