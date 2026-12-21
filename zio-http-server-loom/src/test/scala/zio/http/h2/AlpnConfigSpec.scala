@@ -17,6 +17,7 @@ import zio.http.{
   Connector,
   Handler,
   LoomServer,
+  NegotiationPolicy,
   Protocol,
   Response,
   Route,
@@ -38,9 +39,11 @@ import zio.http.{
  *     GET round-trip, 200) AND completes a TLS handshake advertising `http/1.1`
  *     with an http/1.1-only client - wire proof the ALPN list came from config.
  *
- * Note: `AlpnPolicy` is the *server-side* acceptance policy only. The server
- * stays H2-only (no HTTP/1.1 fallback handling); the policy controls TLS
- * rejection vs. acceptance. It is independent from any future client-side
+ * Note: `AlpnPolicy` is the *server-side* acceptance policy only. Mixed
+ * `h2`/`http/1.1` ALPN advertisement requires `NegotiationPolicy.TlsAlpn`
+ * (shared H1/H2 TLS dispatch: `h2` selects H2, `http/1.1` selects H1); the
+ * default `NegotiationPolicy.Single` serves only `h2` and rejects mixed ALPN
+ * lists at validation. `AlpnPolicy` is independent from any future client-side
  * `ClientAlpnPolicy`.
  */
 object AlpnConfigSpec extends ZIOSpecDefault {
@@ -224,7 +227,7 @@ tylLU8iZnM9E7+/GSVghdQ==
           alpnProtocols = List("h2", "http/1.1"),
           alpnPolicy = AlpnPolicy.NegotiateH2Preferred,
         )
-        withTlsServer(tlsCfg) { port =>
+        withTlsServer(tlsCfg, NegotiationPolicy.TlsAlpn) { port =>
           ZIO.attemptBlocking {
             val negotiated = handshakeOnly(port, Array("h2"))
             assertTrue(negotiated == "h2")
@@ -241,7 +244,7 @@ tylLU8iZnM9E7+/GSVghdQ==
           alpnProtocols = List("h2", "http/1.1"),
           alpnPolicy = AlpnPolicy.NegotiateH2Preferred,
         )
-        withTlsServer(tlsCfg) { port =>
+        withTlsServer(tlsCfg, NegotiationPolicy.TlsAlpn) { port =>
           ZIO.attemptBlocking {
             // Wire proof the ALPN list came from config: under the default
             // h2-only list this exact handshake fails (previous test), here
@@ -253,13 +256,22 @@ tylLU8iZnM9E7+/GSVghdQ==
       },
     ) @@ sequential
 
-  private def withTlsServer[R](tlsCfg: TlsConfig)(
+  private def withTlsServer[R](
+    tlsCfg: TlsConfig,
+    negotiation: NegotiationPolicy = NegotiationPolicy.Single,
+  )(
     use: Int => ZIO[R, Throwable, TestResult],
   ): ZIO[R & Scope, Throwable, TestResult] =
     ZIO
       .acquireRelease(
         ZIO.attempt {
-          LoomServer(Connector(bind = BindAddress.localhost(0), protocol = Protocol.H2(tlsCfg))).serve(
+          LoomServer(
+            Connector(
+              bind = BindAddress.localhost(0),
+              protocol = Protocol.H2(tlsCfg),
+              negotiation = negotiation,
+            ),
+          ).serve(
             Routes(Route(RoutePattern.GET, Handler.succeed(Response.text("alpn-config-ok")))),
             Context.empty,
           )

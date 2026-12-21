@@ -118,7 +118,15 @@ final class H1Transport[Ctx](
   defectHandler: DefectHandler,
 ) {
 
-  private val dispatch = new EngineDispatch(routes, context, defectHandler, connector.trustedProxy)
+  private val dispatch = new EngineDispatch(
+    routes,
+    context,
+    defectHandler,
+    connector.trustedProxy,
+    connector.responseCompression,
+    connector.requestDecompression,
+    connector.maxRequestBodySize,
+  )
 
   private val activeConnections = new AtomicLong(0L)
 
@@ -674,7 +682,8 @@ final class H1Transport[Ctx](
     writeBuffer: WriteBuffer,
     peer: PeerInfo,
     peerTrusted: Boolean,
-  ): Boolean =
+  ): Boolean = {
+    var responseStarted = false
     try {
       val method = outcome.head.method
       sendPendingContinue(outcome, output)
@@ -683,7 +692,13 @@ final class H1Transport[Ctx](
           if (close) {
             H1ResponseWriter.writeError(output, response.status.code, response.status.text)
             false
-          } else H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer, draining.get())
+          } else {
+            val rejectRequest =
+              Request(method, outcome.head.url, outcome.head.headers, Body.empty, outcome.head.version)
+            val compressed    = dispatch.applyResponseCompression(rejectRequest, response)
+            responseStarted = true
+            H1ResponseWriter.writeResponse(method, h1request, compressed, output, writeBuffer, draining.get())
+          }
         case HeadDecision.Serve(_, _)             =>
           val body     =
             if (h1request.body.isEmpty) {
@@ -707,24 +722,33 @@ final class H1Transport[Ctx](
               dispatch.instrumentResponse(request, "http/1.1", () => activeConnections.get())(
                 dispatch.dispatch(request, outcome.decision),
               )
+          responseStarted = true
           H1ResponseWriter.writeResponse(method, h1request, response, output, writeBuffer, draining.get())
       }
     } catch {
-      case NonFatal(e) =>
-        // Unexpected engine/conversion failure (handler defects are already
-        // mapped by EngineDispatch): the same error level and fields
-        // H2Transport logs per stream. The wire answer stays the detail-free
-        // 500; the method is a codec-validated token, never raw attacker bytes.
-        logger.error(
-          "H1 request error",
-          "method"        -> AttributeValue.StringValue(h1request.method),
-          "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
-          "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
-          "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
-        )
-        H1ResponseWriter.writeError(output, 500, "Internal Server Error")
-        false
+      case failure: RequestBodyException =>
+        if (responseStarted) false else respondStreamFailure(outcome.head.method, failure, output)
+      case NonFatal(e)                   =>
+        val bodyFailure = EngineDispatch.bodyFailure(e)
+        if (bodyFailure ne null) {
+          if (responseStarted) false else respondStreamFailure(outcome.head.method, bodyFailure, output)
+        } else {
+          // Unexpected engine/conversion failure (handler defects are already
+          // mapped by EngineDispatch): the same error level and fields
+          // H2Transport logs per stream. The wire answer stays the detail-free
+          // 500; the method is a codec-validated token, never raw attacker bytes.
+          logger.error(
+            "H1 request error",
+            "method"        -> AttributeValue.StringValue(h1request.method),
+            "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
+            "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
+            "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
+          )
+          if (!responseStarted) H1ResponseWriter.writeError(output, 500, "Internal Server Error")
+          false
+        }
     }
+  }
 
   /**
    * Serves one head-matched route whose request body is streamed. The handler
@@ -814,29 +838,39 @@ final class H1Transport[Ctx](
           if (close) {
             H1ResponseWriter.writeError(output, response.status.code, response.status.text)
             false
-          } else
+          } else {
+            val rejectRequest =
+              Request(method, outcome.head.url, outcome.head.headers, Body.empty, outcome.head.version)
+            val compressed    = dispatch.applyResponseCompression(rejectRequest, response)
+            responseStarted = true
             H1ResponseWriter.writeResponse(
               method,
               H1Transport.emptyRequest(method),
-              response,
+              compressed,
               output,
               writeBuffer,
               draining.get(),
             )
+          }
       }
     } catch {
       case failure: RequestBodyException =>
         if (responseStarted) false else respondStreamFailure(method, failure, output)
       case NonFatal(e)                   =>
-        logger.error(
-          "H1 request error",
-          "method"        -> AttributeValue.StringValue(outcome.h1head.method),
-          "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
-          "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
-          "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
-        )
-        if (!responseStarted) H1ResponseWriter.writeError(output, 500, "Internal Server Error")
-        false
+        val bodyFailure = EngineDispatch.bodyFailure(e)
+        if (bodyFailure ne null) {
+          if (responseStarted) false else respondStreamFailure(method, bodyFailure, output)
+        } else {
+          logger.error(
+            "H1 request error",
+            "method"        -> AttributeValue.StringValue(outcome.h1head.method),
+            "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
+            "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
+            "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
+          )
+          if (!responseStarted) H1ResponseWriter.writeError(output, 500, "Internal Server Error")
+          false
+        }
     } finally readBuffer.release(decoder.bufferedBytes)
   }
 

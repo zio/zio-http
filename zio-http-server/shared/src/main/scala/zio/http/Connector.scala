@@ -159,6 +159,27 @@ case class Connector(
    * Default 100 (see [[Connector.DefaultMaxHalfPrefaceConnections]]).
    */
   maxHalfPrefaceConnections: Int = 100,
+  /**
+   * Optional response-compression configuration for this connector.
+   *
+   * When `Some(config)`, eligible responses (honoring `Accept-Encoding`
+   * q-values, media-type and size rules, and skip conditions from
+   * [[Compression.middleware]]) are compressed on the shared protocol-neutral
+   * dispatch path. `None` leaves responses untouched. Default `None`.
+   */
+  responseCompression: Option[ResponseCompressionConfig] = None,
+  /**
+   * Request-body decompression policy for this connector.
+   *
+   * When `Strict` or `NonStrict`, `gzip`/`deflate` request bodies are decoded
+   * lazily before handler dispatch; `Strict` rejects unknown `Content-Encoding`
+   * with `415`. Decompressed output is capped at
+   * `min(policy.maxDecompressedSize, maxRequestBodySize, Route#bodyLimit)` for
+   * the matched route (the connector body limit always applies; a route limit
+   * can narrow it further). Default `Disabled`, which leaves request bodies
+   * untouched.
+   */
+  requestDecompression: RequestDecompression = RequestDecompression.Disabled,
 ) {
   if (maxRequestBodySize < 0L)
     throw new IllegalArgumentException("maxRequestBodySize must be non-negative")
@@ -244,7 +265,13 @@ case class Connector(
           case NegotiationPolicy.CleartextPreface => Right(ProtocolSet.h1h2c)
           case NegotiationPolicy.TlsAlpn          =>
             Left(ConnectorFailure.MissingTls("TlsAlpn policy requires a TLS endpoint"))
-          case NegotiationPolicy.Single           => Right(ProtocolSet.h1h2c)
+          case NegotiationPolicy.Single           =>
+            Left(
+              ConnectorFailure.PolicyMismatch(
+                "Protocol.H1H2C is a shared cleartext endpoint; set negotiation = " +
+                  "NegotiationPolicy.CleartextPreface (NegotiationPolicy.Single serves one protocol only)",
+              ),
+            )
         }
       case Protocol.H2(tls, _)   =>
         negotiation match {
@@ -277,7 +304,13 @@ case class Connector(
             }
           case NegotiationPolicy.CleartextPreface =>
             Left(ConnectorFailure.UnexpectedTls("Protocol.H1H2 is a TLS binding and cannot use CleartextPreface"))
-          case NegotiationPolicy.Single           => Right(ProtocolSet.h1h2)
+          case NegotiationPolicy.Single           =>
+            Left(
+              ConnectorFailure.PolicyMismatch(
+                "Protocol.H1H2 is a shared TLS endpoint; set negotiation = NegotiationPolicy.TlsAlpn " +
+                  "(NegotiationPolicy.Single serves one protocol only)",
+              ),
+            )
         }
     }
 
@@ -345,6 +378,15 @@ case class Connector(
                   "Protocol.H2 requires TlsConfig.alpnProtocols to include h2, but got " + tls.alpnProtocols,
                 ),
               )
+            else if (negotiation == NegotiationPolicy.Single && enabled != ProtocolSet.h2Only)
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "Protocol.H2 under NegotiationPolicy.Single serves only h2, but TlsConfig.alpnProtocols " +
+                    "advertises " + tls.alpnProtocols +
+                    "; use alpnProtocols = List(\"h2\") or set negotiation = NegotiationPolicy.TlsAlpn " +
+                    "for shared H1/H2 TLS",
+                ),
+              )
             else if (
               negotiation == NegotiationPolicy.TlsAlpn &&
               set.contains(AppProtocol.Http1) &&
@@ -410,6 +452,12 @@ object Connector {
   /** Default cap on connections concurrently parked in the preface sniff. */
   val DefaultMaxHalfPrefaceConnections: Int = 100
 
+  /** Default response-compression configuration: disabled. */
+  val DefaultResponseCompression: Option[ResponseCompressionConfig] = None
+
+  /** Default request-decompression policy: disabled. */
+  val DefaultRequestDecompression: RequestDecompression = RequestDecompression.Disabled
+
   implicit val schema: Schema[Connector] = Schema.derived[Connector]
 }
 
@@ -452,12 +500,26 @@ object Protocol {
 
   case class H2C(http2: Http2Config = Http2Config()) extends Protocol
 
-  /** Shared cleartext H1+H2C selected per connection by exact H2 preface. */
+  /**
+   * Shared cleartext H1+H2C selected per connection by exact H2 preface.
+   * Requires `negotiation = NegotiationPolicy.CleartextPreface`; the default
+   * `NegotiationPolicy.Single` rejects it at validation.
+   */
   case class H1H2C(http2: Http2Config = Http2Config()) extends Protocol
 
+  /**
+   * TLS HTTP/2. Under `NegotiationPolicy.Single` `tls.alpnProtocols` must
+   * advertise only `h2`; shared H1/H2 TLS uses `Protocol.H1H2` with
+   * `NegotiationPolicy.TlsAlpn` (or `Protocol.H2` with that policy and an H1+H2
+   * ALPN list).
+   */
   case class H2(tls: TlsConfig, http2: Http2Config = Http2Config()) extends Protocol
 
-  /** Shared TLS H1+H2 selected per connection by ALPN negotiation. */
+  /**
+   * Shared TLS H1+H2 selected per connection by ALPN negotiation. Requires
+   * `negotiation = NegotiationPolicy.TlsAlpn`; the default
+   * `NegotiationPolicy.Single` rejects it at validation.
+   */
   case class H1H2(tls: TlsConfig, http2: Http2Config = Http2Config()) extends Protocol
 
   case class H3(tls: TlsConfig, quic: QuicConfig = QuicConfig(), http3: Http3Config = Http3Config()) extends Protocol
