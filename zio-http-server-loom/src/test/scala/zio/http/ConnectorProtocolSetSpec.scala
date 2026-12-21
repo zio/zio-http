@@ -337,8 +337,55 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
           viaH2C.effectiveProtocolSet == Right(ProtocolSet.h1h2c),
           viaH2C.validate.isRight,
           single.validate.isLeft,
+          leftMessage(single.validate).contains("CleartextPreface"),
           tls.validate.isLeft,
         )
+      },
+      test("shared H1H2 and H1H2C default Single policy fails fast with typed clear guidance") {
+        val sharedTls                                        = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2(tlsShared),
+        )
+        val sharedCleartext                                  = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2C(),
+        )
+        def typedPolicyFailure(c: Connector): Option[String] =
+          c.validate match {
+            case Left(ConnectorFailure.PolicyMismatch(message)) => Some(message)
+            case _                                              => None
+          }
+        assertTrue(
+          sharedTls.negotiation == NegotiationPolicy.Single,
+          sharedCleartext.negotiation == NegotiationPolicy.Single,
+          typedPolicyFailure(sharedTls).exists(m => m.contains("H1H2") && m.contains("TlsAlpn")),
+          typedPolicyFailure(sharedCleartext).exists(m => m.contains("H1H2C") && m.contains("CleartextPreface")),
+        )
+      },
+      test("Protocol.H2 with mixed h2/http1 ALPN under Single is rejected typed; shared uses TlsAlpn") {
+        val mixed  = tlsCfg.copy(alpnProtocols = List("h2", "http/1.1"), alpnPolicy = AlpnPolicy.NegotiateH2Preferred)
+        val single = Connector(bind = BindAddress.localhost(0), protocol = Protocol.H2(mixed))
+        val exact  = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H2(tlsCfg),
+        )
+        val shared = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H2(mixed),
+          negotiation = NegotiationPolicy.TlsAlpn,
+        )
+        single.validate match {
+          case Left(ConnectorFailure.PolicyMismatch(message)) =>
+            assertTrue(
+              message.contains("Single"),
+              message.contains("TlsAlpn"),
+              exact.validate.isRight,
+              shared.validate.isRight,
+              shared.effectiveProtocolSet == Right(ProtocolSet.h1h2),
+            )
+          case _                                              =>
+            assertTrue(false)
+        }
       },
       test("preface knobs default and validate positivity") {
         val c        = Connector(bind = BindAddress.localhost(0))
@@ -483,6 +530,44 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
         val c    = Connector(bind = BindAddress.localhost(0), protocol = Protocol.H2(tlsCfg))
         val back = Connector.schema.fromDynamicValue(Connector.schema.toDynamicValue(c))
         assertTrue(back == Right(c))
+      },
+      test("connector compression configuration fields round-trip through Schema") {
+        val cases = List(
+          Connector(
+            bind = BindAddress.localhost(0),
+            protocol = Protocol.H2C(),
+            responseCompression = Some(
+              ResponseCompressionConfig(
+                level = 9,
+                minBodyBytes = 0L,
+                mimeTypes = Some(Set("text/*", "application/json")),
+              ),
+            ),
+            requestDecompression = RequestDecompression.Strict(4096L),
+          ),
+          Connector(
+            bind = BindAddress.localhost(0),
+            protocol = Protocol.H1C(),
+            responseCompression = None,
+            requestDecompression = RequestDecompression.NonStrict(2048L),
+          ),
+          Connector(
+            bind = BindAddress.localhost(0),
+            protocol = Protocol.H1H2C(),
+            responseCompression = Some(ResponseCompressionConfig.default),
+            requestDecompression = RequestDecompression.Disabled,
+          ),
+        )
+        assertTrue(
+          cases.forall { c =>
+            val back = Connector.schema.fromDynamicValue(Connector.schema.toDynamicValue(c))
+            back == Right(c)
+          },
+          Connector.default.responseCompression == Connector.DefaultResponseCompression,
+          Connector.default.responseCompression.isEmpty,
+          Connector.default.requestDecompression == Connector.DefaultRequestDecompression,
+          Connector.default.requestDecompression == RequestDecompression.Disabled,
+        )
       },
       test("legacy encoded record migrates to the current connector") {
         val current = Connector(bind = BindAddress.localhost(0), protocol = Protocol.H2C())

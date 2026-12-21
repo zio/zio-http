@@ -47,7 +47,15 @@ final class H2Transport[Ctx](
   connector: Connector,
   defectHandler: DefectHandler,
 ) {
-  private val dispatch = new EngineDispatch(routes, context, defectHandler, connector.trustedProxy)
+  private val dispatch = new EngineDispatch(
+    routes,
+    context,
+    defectHandler,
+    connector.trustedProxy,
+    connector.responseCompression,
+    connector.requestDecompression,
+    connector.maxRequestBodySize,
+  )
 
   private val activeConnections     = metric.upDownCounter("http.connections.active")
   private val activeConnectionCount = new AtomicLong(0L)
@@ -339,20 +347,19 @@ final class H2Transport[Ctx](
         // A cursor failure has already reset the stream; a failure raised by
         // the handler/awaitHeaders/prefetch path might not have, so ensure the
         // stream cannot stay half-open silently.
-        if (!stream.isClosed) {
-          val code = failure match {
-            case _: RequestBodyException.TooLarge  => H2Error.Code.FLOW_CONTROL_ERROR
-            case _: RequestBodyException.Aborted   => H2Error.Code.CANCEL
-            case _: RequestBodyException.Malformed => H2Error.Code.PROTOCOL_ERROR
-          }
-          resetStream(stream, connection, code)
-        }
+        resetForBodyFailure(stream, connection, failure)
       case ResponseAborted               =>
         () // Response HEADERS already on the wire and RST_STREAM already sent
       // (see StreamSender): an error response now would emit a second HEADERS
       // block and corrupt the peer's HPACK dynamic table. Fall through to the
       // `finally` (request-timer cancel, flow deregistration).
-      case e: Throwable =>
+      case e: Throwable if EngineDispatch.bodyFailure(e) ne null =>
+        // A transformed body (gzip/deflate decompression or response
+        // compression) may surface the public failure wrapped by the stream
+        // runtime; unwrap it so the stream resets with the same per-stream
+        // code and the connection survives.
+        resetForBodyFailure(stream, connection, EngineDispatch.bodyFailure(e))
+      case e: Throwable                                          =>
         if (bodyDone != null) bodyDone.set(true)
         if (bodyTimer != null) bodyTimer.cancel(true)
         logger.error(
@@ -881,6 +888,25 @@ final class H2Transport[Ctx](
    */
   private def probeStreamOpen(stream: MuxStream[Int, H2Frame, H2Frame]): Unit =
     if (stream.isClosed) throw ResponseAborted
+
+  /**
+   * Maps a public request-body failure to its per-stream reset code and resets
+   * the stream if it is still open. Used for direct cursor failures and for
+   * transformed-body failures surfaced while pulling a decompressed body.
+   */
+  private def resetForBodyFailure(
+    stream: MuxStream[Int, H2Frame, H2Frame],
+    connection: H2Connection,
+    failure: RequestBodyException,
+  ): Unit =
+    if (!stream.isClosed) {
+      val code = failure match {
+        case _: RequestBodyException.TooLarge  => H2Error.Code.FLOW_CONTROL_ERROR
+        case _: RequestBodyException.Aborted   => H2Error.Code.CANCEL
+        case _: RequestBodyException.Malformed => H2Error.Code.PROTOCOL_ERROR
+      }
+      resetStream(stream, connection, code)
+    }
 
   /**
    * Resets `stream` with `errorCode` through the single upstream send site
