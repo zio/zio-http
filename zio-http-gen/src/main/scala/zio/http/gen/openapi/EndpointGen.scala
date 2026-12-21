@@ -1,1386 +1,1131 @@
+/*
+ * Copyright 2026 the ZIO HTTP contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package zio.http.gen.openapi
 
-import scala.annotation.tailrec
-import scala.reflect.ClassTag
+import scala.collection.mutable
+import scala.util.control.NonFatal
 
-import zio.Chunk
+import zio.blocks.openapi._
+import zio.blocks.schema.json.Json
+import zio.http.{Method, Status}
 
-import zio.http.Method
-import zio.http.endpoint.openapi.OpenAPI.ReferenceOr
-import zio.http.endpoint.openapi.OpenAPI.SecurityScheme.SecurityRequirement
-import zio.http.endpoint.openapi.{JsonSchema, OpenAPI}
 import zio.http.gen.scala.Code._
 import zio.http.gen.scala.{Code, CodeGen}
 
 object EndpointGen {
 
-  private object Inline {
-    val RequestBodyType  = "RequestBody"
-    val ResponseBodyType = "ResponseBody"
-    val Null             = "Unit"
-  }
-
-  private val DataImports =
-    List(
-      Code.Import("zio.schema._"),
-    )
+  private val DataImports = List(
+    Code.Import("zio.blocks.schema.*"),
+  )
 
   private val RequestBodyRef = "#/components/requestBodies/(.*)".r
   private val ParameterRef   = "#/components/parameters/(.*)".r
   private val SchemaRef      = "#/components/schemas/(.*)".r
   private val ResponseRef    = "#/components/responses/(.*)".r
 
-  def fromOpenAPI(openAPI: OpenAPI, config: Config = Config.default): Code.Files =
-    EndpointGen(config).fromOpenAPI(openAPI)
-
-  implicit class MapCompatOps[K, V](m: Map[K, V]) {
-    // scala 2.12 collection does not support updatedWith natively, so we're adding this as an extension.
-    def updatedWith(k: K)(f: Option[V] => Option[V]): Map[K, V] =
-      f(m.get(k)) match {
-        case Some(v) => m.updated(k, v)
-        case None    => m - k
-      }
-  }
-}
-
-final case class EndpointGen(config: Config) {
-  import EndpointGen._
-
-  private var anonymousTypes: Map[String, Code.Object] = Map.empty[String, Code.Object]
-
-  object OneOfAllReferencesAsSimpleNames {
-    // if all oneOf schemas are references,
-    // we should render the oneOf as a sealed trait,
-    // and make all objects case classes extending that sealed trait.
-    def unapply(schema: JsonSchema.OneOfSchema): Option[List[String]] =
-      schema.oneOf.foldRight(Option(List.empty[String])) {
-        case (JsonSchema.RefSchema(SchemaRef(simpleName)), simpleNames) =>
-          simpleNames.map(simpleName :: _)
-        case _                                                          => None
-      }
-  }
-
-  object AllOfSchemaExistsReferencesAsSimpleNames {
-    // if all subtypes of a shared trait has same set of allOf schemas,
-    // then we can render a sealed trait whose abstract methods are the fields shared by all subtypes.
-    def unapply(schema: JsonSchema.AllOfSchema): Some[List[String]] = Some(
-      schema.allOf.foldRight(List.empty[String]) {
-        case (JsonSchema.RefSchema(SchemaRef(simpleName)), simpleNames) =>
-          simpleName :: simpleNames
-        case (_, simpleNames)                                           => simpleNames
-      },
-    )
-  }
-
-  private def extractComponents(openAPI: OpenAPI): List[Code.File] = {
-
-    // maps and inverse bookkeeping for later.
-    // We'll collect all components relations,
-    // and use it to amend generated code file.
-    var traitToSubtypes            = Map.empty[String, Set[String]]
-    var subtypeToTraits            = Map.empty[String, Set[String]]
-    var caseClassToSharedFields    = Map.empty[String, Set[String]]
-    var nameToSchemaAndAnnotations = Map.empty[String, (JsonSchema, Chunk[JsonSchema.MetaData])]
-    var aliasedPrimitives          = Map.empty[String, ScalaType]
-
-    openAPI.components.toList.foreach { components =>
-      components.schemas.foreach { case (OpenAPI.Key(name), refOrSchema) =>
-        var annotations: Chunk[JsonSchema.MetaData] = Chunk.empty
-        val schema                                  = refOrSchema match {
-          case ReferenceOr.Or(schema: JsonSchema) =>
-            annotations = schema.annotations
-            schema.withoutAnnotations
-          case ReferenceOr.Reference(ref, _, _)   =>
-            val schema = resolveSchemaRef(openAPI, ref)
-            annotations = schema.annotations
-            schema.withoutAnnotations
-        }
-
-        schema match {
-          case OneOfAllReferencesAsSimpleNames(refNames)          =>
-            traitToSubtypes = traitToSubtypes.updatedWith(name) {
-              case Some(subtypes) => Some(subtypes ++ refNames)
-              case None           => Some(refNames.toSet)
-            }
-            refNames.foreach { refName =>
-              subtypeToTraits = subtypeToTraits.updatedWith(refName) {
-                case Some(traits) => Some(traits + name)
-                case None         => Some(Set(name))
-              }
-            }
-          case AllOfSchemaExistsReferencesAsSimpleNames(refNames) =>
-            if (config.commonFieldsOnSuperType && refNames.nonEmpty) {
-              caseClassToSharedFields = caseClassToSharedFields.updatedWith(name) {
-                case Some(fields) => Some(fields ++ refNames)
-                case None         => Some(refNames.toSet)
-              }
-            }
-          case _                                                  =>
-            // primitives that are aliased should be registered for a special Newtype treatment,
-            // or if opted out, then replaced with their un-aliased form.
-            if (schema.isPrimitive) {
-              if (config.generateSafeTypeAliases)
-                aliasedPrimitives = aliasedPrimitives.updated(name, Code.TypeRef(name + ".Type"))
-              else
-                schemaToField(schema, openAPI, name, Chunk.empty).foreach {
-                  case Code.Field(_, fieldType: Code.Primitive, _) =>
-                    aliasedPrimitives = aliasedPrimitives.updated(name, fieldType)
-                  case _                                           => // do nothing, we only modify aliased primitives
-                }
-            }
-        }
-        nameToSchemaAndAnnotations = nameToSchemaAndAnnotations.updated(name, schema -> annotations)
+  /** Parses an OpenAPI JSON document using zio-blocks' OpenAPI codec. */
+  def parse(json: String): Either[String, OpenAPI] =
+    Json.parse(json).left.map(_.getMessage).flatMap { parsed =>
+      try Right(OpenAPICodec.openAPICodec.decodeValue(parsed))
+      catch {
+        case NonFatal(error) => Left(Option(error.getMessage).getOrElse(error.toString))
       }
     }
 
-    // generate code per component by name
-    // the generated code will emit file per component,
-    // even when sum type (sealed trait) is used,
-    // which in this case, the sealed trait companion contains incomplete case classes (these do not extend anything),
-    // but we have the complete case classes in separate files.
-    // so the map will be used to replace inner incomplete enum case classes with complete stand alone files.
-    val componentNameToCodeFile: Map[String, Code.File] = nameToSchemaAndAnnotations.view.map {
-      case (name, (schema, annotations)) =>
-        val abstractMembersOfTrait: List[JsonSchema.Object] =
-          traitToSubtypes
-            .get(name)
-            .fold(List.empty[JsonSchema.Object]) { subtypes =>
-              if (subtypes.isEmpty) Nil
-              else
-                subtypes.view
-                  .map(caseClassToSharedFields.getOrElse(_, Set.empty))
-                  .reduce(_ intersect _)
-                  .map(nameToSchemaAndAnnotations)
-                  .collect { case (o: JsonSchema.Object, _) => o }
-                  .toList
-            }
+  /** Parses OpenAPI JSON and generates Scala source files. */
+  def fromOpenAPI(json: String): Either[String, Code.Files] =
+    fromOpenAPI(json, Config.default)
 
-        val mixins = subtypeToTraits.get(name).fold(List.empty[String])(_.toList)
+  /** Parses OpenAPI JSON and generates Scala source files. */
+  def fromOpenAPI(json: String, config: Config): Either[String, Code.Files] =
+    parse(json).flatMap { api =>
+      try Right(fromOpenAPI(api, config))
+      catch {
+        case NonFatal(error) => Left(Option(error.getMessage).getOrElse(error.toString))
+      }
+    }
 
-        name -> schemaToCode(schema, openAPI, name, annotations, mixins, abstractMembersOfTrait)
-    }.collect { case (name, Some(file)) => name -> file }.toMap
+  /**
+   * Generates Scala source files from an already parsed zio-blocks OpenAPI
+   * document.
+   */
+  def fromOpenAPI(openAPI: OpenAPI, config: Config = Config.default): Code.Files =
+    new Generator(openAPI, config).generate()
 
-    // for every case class that extends a sealed trait,
-    // we don't need a separate code file, as it will be included in the sealed trait companion.
-    // this var stores the bookkeeping of such case classes, and is later used to omit the redundant code files.
-    var replacedCasesToOmitAsTopComponents = Set.empty[String]
-    val allComponents: List[Code.File]     = componentNameToCodeFile.view.map { case (name, codeFile) =>
-      traitToSubtypes
-        .get(name)
-        .fold(codeFile) { subtypes =>
-          codeFile.copy(enums = codeFile.enums.map { anEnum =>
-            val (shouldBeReplaced, shouldBePreserved) = anEnum.cases.partition(cc => subtypes.contains(cc.name))
-            if (shouldBeReplaced.isEmpty) anEnum
-            else
-              anEnum.copy(cases = shouldBePreserved ++ shouldBeReplaced.flatMap { cc =>
-                replacedCasesToOmitAsTopComponents = replacedCasesToOmitAsTopComponents + cc.name
-                val replacementCaseClasses = componentNameToCodeFile(cc.name).caseClasses
-                anEnum.discriminator match {
-                  case Some(discriminatorProp) =>
-                    replacementCaseClasses.map { caseClass =>
-                      caseClass.copy(fields = caseClass.fields.filterNot(_.name == s"`$discriminatorProp`"))
-                    }
-                  case None                    =>
-                    replacementCaseClasses
-                }
-              })
-          })
+  /** Renders the generated files keyed by relative path. */
+  def generateString(
+    openAPI: OpenAPI,
+    config: Config = Config.default,
+    basePackage: String = "test",
+  ): Map[String, String] =
+    CodeGen.renderedFiles(fromOpenAPI(openAPI, config), basePackage)
+
+  /**
+   * Parses OpenAPI JSON and renders the generated files keyed by relative path.
+   */
+  def generateString(json: String): Either[String, Map[String, String]] =
+    generateString(json, Config.default, "test")
+
+  /**
+   * Parses OpenAPI JSON and renders the generated files keyed by relative path.
+   */
+  def generateString(
+    json: String,
+    config: Config,
+    basePackage: String,
+  ): Either[String, Map[String, String]] =
+    fromOpenAPI(json, config).map(CodeGen.renderedFiles(_, basePackage))
+
+  private sealed trait SchemaShape
+  private object SchemaShape {
+    final case class Primitive(kind: PrimKind)                                    extends SchemaShape
+    final case class ArrayOf(items: SchemaShape, unique: Boolean)                 extends SchemaShape
+    final case class MapOf(value: SchemaShape)                                    extends SchemaShape
+    final case class Obj(
+      properties: List[(String, SchemaShape, Boolean)],
+      additional: Option[SchemaShape],
+    ) extends SchemaShape
+    final case class Ref(name: String)                                            extends SchemaShape
+    final case class Enumeration(values: List[String])                            extends SchemaShape
+    final case class Union(alts: List[SchemaShape], mapping: Map[String, String]) extends SchemaShape
+    final case class AllOf(parts: List[SchemaShape])                              extends SchemaShape
+    case object AnyShape                                                          extends SchemaShape
+  }
+
+  private sealed trait PrimKind
+  private object PrimKind {
+    case object PString                         extends PrimKind
+    case object PInt                            extends PrimKind
+    case object PLong                           extends PrimKind
+    case object PDouble                         extends PrimKind
+    case object PFloat                          extends PrimKind
+    case object PBoolean                        extends PrimKind
+    case object PUUID                           extends PrimKind
+    case object PDate                           extends PrimKind
+    case object PDateTime                       extends PrimKind
+    case object PTime                           extends PrimKind
+    case object PDuration                       extends PrimKind
+    case object PUnit                           extends PrimKind
+    final case class PCustom(scalaType: String) extends PrimKind
+  }
+
+  private final class Generator(openAPI: OpenAPI, config: Config) {
+
+    config.stringFormatTypes.foreach { case (format, scalaType) =>
+      if (format.trim.isEmpty || scalaType.trim.isEmpty)
+        throw new IllegalArgumentException(
+          s"Invalid stringFormatTypes entry: format and Scala type must be non-empty (got '$format' -> '$scalaType')",
+        )
+    }
+
+    private val componentSchemas: Map[String, ReferenceOr[SchemaObject]] =
+      openAPI.components.map(_.schemas.toList.toMap).getOrElse(Map.empty)
+
+    private val componentRawCache       = mutable.Map.empty[String, Json]
+    private val resolvedComponentCache  = mutable.Map.empty[String, SchemaShape]
+    private val aliasTargets            = mutable.Map.empty[String, String]
+    private val consumedByUnion         = mutable.Map.empty[String, String]
+    private val namedComponentCache     = mutable.Map.empty[String, Boolean]
+    private val generatedComponentNames = mutable.Map.empty[String, String]
+
+    def generate(): Code.Files = {
+      indexComponents()
+      val componentFiles = generateComponents()
+      val pathFiles      = generatePaths()
+      Code.Files(componentFiles ++ pathFiles)
+    }
+
+    // -------------------------------------------------------------------------
+    // Component indexing
+    // -------------------------------------------------------------------------
+
+    private def indexComponents(): Unit = {
+      componentSchemas.keys.toList.sorted.foreach { name =>
+        componentRaw(name).foreach { raw =>
+          val shape = analyze(raw)
+          shape match {
+            case SchemaShape.Ref(target)                              =>
+              aliasTargets.update(name, target)
+              namedComponentCache.update(name, namedComponent(target, Set(name)))
+            case SchemaShape.Union(alts, _) if alts.exists(isComplex) =>
+              namedComponentCache.update(name, true)
+              alts.foreach {
+                case SchemaShape.Ref(target) =>
+                  if (!consumedByUnion.contains(target) && target != name) consumedByUnion.update(target, name)
+                case _                       => ()
+              }
+            case _: SchemaShape.Obj                                   => namedComponentCache.update(name, true)
+            case _: SchemaShape.Enumeration                           => namedComponentCache.update(name, true)
+            case SchemaShape.AllOf(parts)                             =>
+              namedComponentCache.update(name, flattenAllOf(parts, Set(name)).isInstanceOf[SchemaShape.Obj])
+            case _                                                    => namedComponentCache.update(name, false)
+          }
         }
-    }.toList
+      }
+    }
 
-    val noDuplicateFiles = allComponents.filterNot { cf =>
-      cf.enums.isEmpty && cf.objects.isEmpty && cf.caseClasses.nonEmpty && cf.caseClasses.forall(cc =>
-        replacedCasesToOmitAsTopComponents(cc.name),
+    private def namedComponent(name: String, visited: Set[String]): Boolean = {
+      if (visited.contains(name)) false
+      else
+        componentRaw(name).exists { raw =>
+          analyze(raw) match {
+            case SchemaShape.Ref(target)    => namedComponent(target, visited + name)
+            case _: SchemaShape.Obj         => true
+            case _: SchemaShape.Enumeration => true
+            case SchemaShape.Union(alts, _) =>
+              alts.exists {
+                case _: SchemaShape.Obj         => true
+                case SchemaShape.Ref(target)    => namedComponent(target, visited + name)
+                case _: SchemaShape.Enumeration => true
+                case _                          => false
+              }
+            case SchemaShape.AllOf(_)       => true
+            case _                          => false
+          }
+        }
+    }
+
+    private def isComplex(shape: SchemaShape): Boolean = shape match {
+      case _: SchemaShape.Obj         => true
+      case _: SchemaShape.Enumeration => true
+      case SchemaShape.Ref(name)      => namedComponent(name, Set.empty)
+      case SchemaShape.Union(alts, _) => alts.exists(isComplex)
+      case SchemaShape.AllOf(_)       => true
+      case _                          => false
+    }
+
+    private def componentRaw(name: String): Option[Json] =
+      componentRawCache.get(name).orElse {
+        componentSchemas.get(name).flatMap {
+          case ReferenceOr.Value(schema)  =>
+            val json = schema.toJson
+            componentRawCache.update(name, json)
+            Some(json)
+          case ReferenceOr.Ref(reference) =>
+            reference.`$ref` match {
+              case SchemaRef(target) if target != name =>
+                componentRaw(target).map { raw =>
+                  componentRawCache.update(name, raw)
+                  raw
+                }
+              case _                                   =>
+                throw new IllegalArgumentException(s"Unsupported schema reference: ${reference.`$ref`}")
+            }
+        }
+      }
+
+    private def resolveAlias(name: String, visited: Set[String]): String =
+      if (visited.contains(name)) name
+      else
+        aliasTargets.get(name) match {
+          case Some(target) => resolveAlias(target, visited + name)
+          case None         => name
+        }
+
+    private def componentTypeName(name: String): String =
+      generatedComponentNames.getOrElseUpdate(name, sanitizeTypeName(name))
+
+    // -------------------------------------------------------------------------
+    // Schema analysis
+    // -------------------------------------------------------------------------
+
+    private def analyze(json: Json): SchemaShape = json match {
+      case obj: Json.Object                 => analyzeObject(obj)
+      case bool: Json.Boolean if bool.value => SchemaShape.AnyShape
+      case _                                => SchemaShape.AnyShape
+    }
+
+    private def analyzeObject(obj: Json.Object): SchemaShape = {
+      val fields = obj.value.toList.toMap
+
+      def stringField(key: String): Option[String] = fields.get(key).collect { case Json.String(v) => v }
+      def boolField(key: String): Boolean          = fields.get(key).exists {
+        case Json.Boolean(v) => v
+        case _               => false
+      }
+
+      stringField("$ref") match {
+        case Some(ref) =>
+          ref match {
+            case SchemaRef(name) => SchemaShape.Ref(name)
+            case other => throw new IllegalArgumentException(s"Only internal schema refs are supported: $other")
+          }
+        case None      =>
+          val unionAlts  = fields.get("oneOf").orElse(fields.get("anyOf")).collect { case arr: Json.Array =>
+            arr.value.toList.map(analyze)
+          }
+          val typeName   = fields.get("type") match {
+            case Some(Json.String(t))  => Some(t)
+            case Some(arr: Json.Array) => arr.value.collectFirst { case Json.String(s) if s != "null" => s }
+            case _                     => None
+          }
+          val additional = fields.get("additionalProperties") match {
+            case Some(ap: Json.Object)    => Some(analyze(ap))
+            case Some(Json.Boolean(true)) => Some(SchemaShape.AnyShape)
+            case _                        => None
+          }
+          unionAlts match {
+            case Some(alts) =>
+              val mapping = fields.get("discriminator") match {
+                case Some(d: Json.Object) =>
+                  d.value.collectFirst { case ("mapping", m: Json.Object) =>
+                    m.value.collect { case (k, Json.String(v)) =>
+                      k -> v.split('/').lastOption.getOrElse(v)
+                    }.toMap
+                  }.getOrElse(Map.empty)
+                case _                    => Map.empty
+              }
+              SchemaShape.Union(alts, mapping)
+            case None       =>
+              fields.get("allOf") match {
+                case Some(arr: Json.Array) =>
+                  SchemaShape.AllOf(arr.value.toList.map(analyze))
+                case _                     =>
+                  fields.get("enum") match {
+                    case Some(arr: Json.Array) if arr.value.exists(_.isInstanceOf[Json.String]) =>
+                      SchemaShape.Enumeration(arr.value.collect { case Json.String(s) => s }.toList)
+                    case _                                                                      =>
+                      fields.get("properties") match {
+                        case Some(props: Json.Object) =>
+                          val reqNames   = fields
+                            .get("required")
+                            .collect { case arr: Json.Array =>
+                              arr.value.collect { case Json.String(s) => s }.toSet
+                            }
+                            .getOrElse(Set.empty)
+                          val properties = props.value.toList.map { case (propName, propSchema) =>
+                            (propName, analyze(propSchema), reqNames.contains(propName))
+                          }
+                          SchemaShape.Obj(properties, additional)
+                        case _                        =>
+                          typeName match {
+                            case Some("array")   =>
+                              val items  = fields.get("items").map(analyze).getOrElse(SchemaShape.AnyShape)
+                              val unique = boolField("uniqueItems")
+                              SchemaShape.ArrayOf(items, unique)
+                            case Some("object")  =>
+                              additional match {
+                                case Some(value) => SchemaShape.MapOf(value)
+                                case None        => SchemaShape.Obj(Nil, None)
+                              }
+                            case Some("string")  =>
+                              SchemaShape.Primitive(primitiveString(stringField("format")))
+                            case Some("integer") =>
+                              val format = stringField("format")
+                              SchemaShape.Primitive(if (format.contains("int64")) PrimKind.PLong else PrimKind.PInt)
+                            case Some("number")  =>
+                              val format = stringField("format")
+                              SchemaShape.Primitive(if (format.contains("float")) PrimKind.PFloat else PrimKind.PDouble)
+                            case Some("boolean") => SchemaShape.Primitive(PrimKind.PBoolean)
+                            case Some("null")    => SchemaShape.Primitive(PrimKind.PUnit)
+                            case _               =>
+                              if (fields.contains("items"))
+                                SchemaShape.ArrayOf(
+                                  fields.get("items").map(analyze).getOrElse(SchemaShape.AnyShape),
+                                  boolField("uniqueItems"),
+                                )
+                              else
+                                additional match {
+                                  case Some(value) if !fields.contains("properties") => SchemaShape.MapOf(value)
+                                  case _                                             => SchemaShape.AnyShape
+                                }
+                          }
+                      }
+                  }
+              }
+          }
+      }
+    }
+
+    private def primitiveString(format: Option[String]): PrimKind = format match {
+      case Some(f) if config.stringFormatTypes.contains(f) => PrimKind.PCustom(config.stringFormatTypes(f).trim)
+      case Some("uuid")                                    => PrimKind.PUUID
+      case Some("date")                                    => PrimKind.PDate
+      case Some("date-time")                               => PrimKind.PDateTime
+      case Some("time")                                    => PrimKind.PTime
+      case Some("duration")                                => PrimKind.PDuration
+      case _                                               => PrimKind.PString
+    }
+
+    private def flattenAllOf(parts: List[SchemaShape], visited: Set[String]): SchemaShape = {
+      val flattened  = parts.flatMap {
+        case SchemaShape.Ref(name) if !visited.contains(name) =>
+          componentRaw(name).map(raw => flattenAllOf(List(analyze(raw)), visited + name)).toList
+        case SchemaShape.AllOf(nested)                        => List(flattenAllOf(nested, visited))
+        case other                                            => List(other)
+      }
+      val objects    = flattened.collect { case o: SchemaShape.Obj => o }
+      val additional = objects.flatMap(_.additional).headOption.orElse {
+        flattened.collectFirst { case SchemaShape.MapOf(v) => v }
+      }
+      val properties = objects
+        .flatMap(_.properties)
+        .foldLeft((Set.empty[String], List.empty[(String, SchemaShape, Boolean)])) {
+          case ((seen, acc), (name, _, _)) if seen.contains(name) => (seen, acc)
+          case ((seen, acc), prop @ (name, _, _))                 => (seen + name, acc :+ prop)
+        }
+        ._2
+      SchemaShape.Obj(properties, additional)
+    }
+
+    // -------------------------------------------------------------------------
+    // Component generation
+    // -------------------------------------------------------------------------
+
+    private def generateComponents(): List[Code.File] =
+      componentSchemas.keys.toList.sorted.flatMap { name =>
+        if (consumedByUnion.contains(name)) None
+        else if (aliasTargets.contains(name)) None
+        else {
+          val raw = componentRaw(name)
+          raw.flatMap { schema =>
+            val shape    = analyze(schema) match {
+              case SchemaShape.AllOf(parts) => flattenAllOf(parts, Set(name))
+              case other                    => other
+            }
+            val typeName = componentTypeName(name)
+            val ctx      = new EmitContext(Set.empty)
+            shape match {
+              case obj: SchemaShape.Obj                                     =>
+                toScalaType(typeName, obj, ctx, emitNamed = true)
+                Some(
+                  Code.File(
+                    path = List("component", s"$typeName.scala"),
+                    pkgPath = List("component"),
+                    imports = DataImports,
+                    objects = Nil,
+                    caseClasses = ctx.caseClasses.toList,
+                    enums = ctx.enums.toList,
+                  ),
+                )
+              case SchemaShape.Enumeration(values)                          =>
+                val enumCode = enumerationToEnum(typeName, values, ctx)
+                Some(
+                  Code.File(
+                    path = List("component", s"$typeName.scala"),
+                    pkgPath = List("component"),
+                    imports = DataImports,
+                    objects = Nil,
+                    caseClasses = Nil,
+                    enums = List(enumCode),
+                  ),
+                )
+              case union: SchemaShape.Union if union.alts.exists(isComplex) =>
+                toScalaType(typeName, union, ctx, emitNamed = true)
+                Some(
+                  Code.File(
+                    path = List("component", s"$typeName.scala"),
+                    pkgPath = List("component"),
+                    imports = DataImports,
+                    objects = Nil,
+                    caseClasses = Nil,
+                    enums = ctx.enums.toList,
+                  ),
+                )
+              case _                                                        =>
+                None
+            }
+          }
+        }
+      }
+
+    private def enumerationToEnum(name: String, values: List[String], ctx: EmitContext): Code.Enum = {
+      val used  = mutable.Set.empty[String]
+      val cases = values.map { value =>
+        val base   = sanitizeTypeName(value) match {
+          case "" => "Value"
+          case x  => x
+        }
+        var unique = base
+        var i      = 2
+        while (used.contains(unique)) {
+          unique = base + i
+          i += 1
+        }
+        used += unique
+        Code.CaseClass(unique, Nil, None, List(name))
+      }
+      Code.Enum(
+        name = name,
+        cases = cases,
+        caseNames = values,
+        discriminator = None,
+        noDiscriminator = true,
+        schema = true,
       )
     }
 
-    // After filtering out duplicate files, we can make sure  that in all the files left, all fields has proper types.
-    // The `mapType` function is used to alter any relevant part of each code file
-    noDuplicateFiles.map { cf =>
-      cf.copy(
-        objects = cf.objects.map(mapType(_.name, subtypeToTraits, aliasedPrimitives)),
-        caseClasses = cf.caseClasses.map(mapType(_.name, subtypeToTraits, aliasedPrimitives)),
-        enums = cf.enums.map(enm =>
-          mapType[Code.Enum](_.name, subtypeToTraits, aliasedPrimitives)(enm).copy(
-            abstractMembers = enm.abstractMembers.map(mapField(subtypeToTraits, aliasedPrimitives, enm.name)),
-          ),
+    private final class EmitContext(initialNames: Set[String]) {
+      val caseClasses                     = mutable.ListBuffer.empty[Code.CaseClass]
+      val enums                           = mutable.ListBuffer.empty[Code.Enum]
+      private val usedNames               = mutable.Set.from(initialNames)
+      def freshName(base: String): String = {
+        val clean     = sanitizeTypeName(base) match {
+          case "" => "Generated"
+          case x  => x
+        }
+        var candidate = clean
+        var idx       = 2
+        while (usedNames.contains(candidate)) {
+          candidate = clean + idx
+          idx += 1
+        }
+        usedNames += candidate
+        candidate
+      }
+    }
+
+    private def toScalaType(
+      hint: String,
+      shape: SchemaShape,
+      ctx: EmitContext,
+      emitNamed: Boolean,
+      visiting: Set[String] = Set.empty,
+    ): Code.ScalaType = shape match {
+      case SchemaShape.Primitive(kind) =>
+        primitiveType(kind)
+
+      case SchemaShape.ArrayOf(items, unique) =>
+        val itemType = toScalaType(hint + "Item", items, ctx, emitNamed = false, visiting)
+        if (unique) itemType.set(nonEmpty = false) else itemType.seq(nonEmpty = false)
+
+      case SchemaShape.MapOf(value) =>
+        val valueType = toScalaType(hint + "Value", value, ctx, emitNamed = false, visiting)
+        Code.Collection.Map(valueType, None)
+
+      case SchemaShape.Ref(rawName) =>
+        val name = resolveAlias(rawName, Set.empty)
+        if (namedComponentCache.getOrElse(name, namedComponent(name, visiting))) {
+          val typeName = componentTypeName(name)
+          consumedByUnion.get(name) match {
+            case Some(unionName) => Code.TypeRef(s"${componentTypeName(unionName)}.$typeName")
+            case None            => Code.TypeRef(typeName)
+          }
+        } else if (visiting.contains(name)) Code.TypeRef(componentTypeName(name))
+        else {
+          componentRaw(name) match {
+            case Some(raw) =>
+              toScalaType(componentTypeName(name), analyze(raw), ctx, emitNamed = false, visiting + name)
+            case None      => Code.ScalaType.JsonAST
+          }
+        }
+
+      case SchemaShape.Enumeration(values) =>
+        if (emitNamed) {
+          val enumName = ctx.freshName(hint)
+          ctx.enums += enumerationToEnum(enumName, values, ctx)
+          Code.TypeRef(enumName)
+        } else {
+          val enumName = ctx.freshName(hint)
+          ctx.enums += enumerationToEnum(enumName, values, ctx)
+          Code.TypeRef(enumName)
+        }
+
+      case SchemaShape.Obj(properties, additional) =>
+        if (emitNamed) {
+          val caseName = ctx.freshName(hint)
+          val fields   = properties.map { case (propName, propShape, required) =>
+            val fieldHint = caseName + sanitizeTypeName(propName)
+            val baseType  = toScalaType(fieldHint, propShape, ctx, emitNamed = false, visiting)
+            val fieldType = if (required) baseType else baseType.opt
+            Code.Field(propName, fieldType, config.fieldNamesNormalization)
+          }
+          ctx.caseClasses += Code.CaseClass(
+            name = caseName,
+            fields = fields,
+            companionObject = Some(Code.Object.schemaCompanion(caseName)),
+            mixins = Nil,
+          )
+          Code.TypeRef(caseName)
+        } else {
+          val caseName = ctx.freshName(hint)
+          val fields   = properties.map { case (propName, propShape, required) =>
+            val fieldHint = caseName + sanitizeTypeName(propName)
+            val baseType  = toScalaType(fieldHint, propShape, ctx, emitNamed = false, visiting)
+            val fieldType = if (required) baseType else baseType.opt
+            Code.Field(propName, fieldType, config.fieldNamesNormalization)
+          }
+          ctx.caseClasses += Code.CaseClass(
+            name = caseName,
+            fields = fields,
+            companionObject = Some(Code.Object.schemaCompanion(caseName)),
+            mixins = Nil,
+          )
+          Code.TypeRef(caseName)
+        }
+
+      case SchemaShape.Union(alts, mapping) =>
+        if (alts.exists(isComplex)) {
+          val unionName  = if (emitNamed) hint else ctx.freshName(hint)
+          val used       = mutable.Set.empty[String]
+          val caseBuffer = mutable.ListBuffer.empty[(Code.CaseClass, Option[String])]
+          alts.zipWithIndex.foreach { case (alt, index) =>
+            alt match {
+              case SchemaShape.Ref(rawName) =>
+                val name = resolveAlias(rawName, Set.empty)
+                componentRaw(name).foreach { raw =>
+                  analyze(raw) match {
+                    case obj: SchemaShape.Obj =>
+                      val baseName = componentTypeName(name)
+                      var caseName = baseName
+                      var n        = 2
+                      while (used.contains(caseName)) {
+                        caseName = baseName + n
+                        n += 1
+                      }
+                      used += caseName
+                      val mapped   = mapping.collectFirst { case (k, v) if v == name => k }
+                      val fields   = obj.properties.map { case (propName, propShape, required) =>
+                        val fieldHint = unionName + caseName + sanitizeTypeName(propName)
+                        val baseType  = toScalaType(fieldHint, propShape, ctx, emitNamed = false, visiting)
+                        Code.Field(
+                          propName,
+                          if (required) baseType else baseType.opt,
+                          config.fieldNamesNormalization,
+                        )
+                      }
+                      caseBuffer += (
+                        Code.CaseClass(
+                          caseName,
+                          fields,
+                          Some(Code.Object.schemaCompanion(caseName)),
+                          List(unionName),
+                        ) -> mapped
+                      )
+                    case _                    => ()
+                  }
+                }
+              case obj: SchemaShape.Obj     =>
+                val baseName = sanitizeTypeName(unionName + s"Variant${index + 1}")
+                var caseName = baseName
+                var n        = 2
+                while (used.contains(caseName)) {
+                  caseName = baseName + n
+                  n += 1
+                }
+                used += caseName
+                val fields   = obj.properties.map { case (propName, propShape, required) =>
+                  val fieldHint = unionName + caseName + sanitizeTypeName(propName)
+                  val baseType  = toScalaType(fieldHint, propShape, ctx, emitNamed = false, visiting)
+                  Code.Field(propName, if (required) baseType else baseType.opt, config.fieldNamesNormalization)
+                }
+                caseBuffer += (
+                  Code.CaseClass(caseName, fields, Some(Code.Object.schemaCompanion(caseName)), List(unionName)) ->
+                    None
+                )
+              case _                        => ()
+            }
+          }
+          val cases      = caseBuffer.map(_._1).toList
+          val mapped     = caseBuffer.map(_._2).toList
+          val caseNames  =
+            if (mapped.nonEmpty && mapped.forall(_.isDefined)) mapped.flatten else Nil
+          ctx.enums += Code.Enum(
+            name = unionName,
+            cases = cases,
+            caseNames = caseNames,
+            discriminator = None,
+            noDiscriminator = caseNames.isEmpty,
+            schema = true,
+          )
+          Code.TypeRef(unionName)
+        } else {
+          alts match {
+            case Nil          => Code.ScalaType.JsonAST
+            case head :: tail =>
+              tail.foldLeft(toScalaType(hint, head, ctx, emitNamed = false, visiting)) { (acc, alt) =>
+                Code.ScalaType.Or(acc, toScalaType(hint, alt, ctx, emitNamed = false, visiting))
+              }
+          }
+        }
+
+      case SchemaShape.AllOf(parts) =>
+        toScalaType(hint, flattenAllOf(parts, Set.empty), ctx, emitNamed, visiting)
+
+      case SchemaShape.AnyShape =>
+        Code.ScalaType.JsonAST
+    }
+
+    private def primitiveType(kind: PrimKind): Code.ScalaType = kind match {
+      case PrimKind.PString            => Code.Primitive.ScalaString
+      case PrimKind.PInt               => Code.Primitive.ScalaInt
+      case PrimKind.PLong              => Code.Primitive.ScalaLong
+      case PrimKind.PDouble            => Code.Primitive.ScalaDouble
+      case PrimKind.PFloat             => Code.Primitive.ScalaFloat
+      case PrimKind.PBoolean           => Code.Primitive.ScalaBoolean
+      case PrimKind.PUUID              => Code.Primitive.ScalaUUID
+      case PrimKind.PDate              => Code.Primitive.ScalaLocalDate
+      case PrimKind.PDateTime          => Code.Primitive.ScalaInstant
+      case PrimKind.PTime              => Code.Primitive.ScalaTime
+      case PrimKind.PDuration          => Code.Primitive.ScalaDuration
+      case PrimKind.PUnit              => Code.ScalaType.Unit
+      case PrimKind.PCustom(scalaType) => Code.TypeRef(scalaType)
+    }
+
+    private def codecTypeFor(rawSchema: Json, fallback: CodecType = CodecType.String): CodecType = {
+      def go(shape: SchemaShape, visited: Set[String]): CodecType = shape match {
+        case SchemaShape.Primitive(kind)        =>
+          kind match {
+            case PrimKind.PInt       => CodecType.Int
+            case PrimKind.PLong      => CodecType.Long
+            case PrimKind.PBoolean   => CodecType.Boolean
+            case PrimKind.PUUID      => CodecType.UUID
+            case PrimKind.PDate      => CodecType.LocalDate
+            case PrimKind.PDateTime  => CodecType.Instant
+            case PrimKind.PTime      => CodecType.LocalTime
+            case PrimKind.PDuration  => CodecType.Duration
+            case PrimKind.PCustom(t) =>
+              t.trim match {
+                case "String" | "java.lang.String"       => CodecType.String
+                case "Int" | "scala.Int"                 => CodecType.Int
+                case "Long" | "scala.Long"               => CodecType.Long
+                case "Boolean" | "scala.Boolean"         => CodecType.Boolean
+                case "UUID" | "java.util.UUID"           => CodecType.UUID
+                case "Instant" | "java.time.Instant"     => CodecType.Instant
+                case "LocalDate" | "java.time.LocalDate" => CodecType.LocalDate
+                case "LocalTime" | "java.time.LocalTime" => CodecType.LocalTime
+                case "Duration" | "java.time.Duration"   => CodecType.Duration
+                case _                                   => CodecType.String
+              }
+            case _                   => CodecType.String
+          }
+        case SchemaShape.Ref(name)              =>
+          val resolved = resolveAlias(name, Set.empty)
+          if (visited.contains(resolved)) CodecType.String
+          else
+            componentRaw(resolved) match {
+              case Some(raw) => go(analyze(raw), visited + resolved)
+              case None      => CodecType.String
+            }
+        case SchemaShape.ArrayOf(items, unique) =>
+          val inner = go(items, visited)
+          if (unique) CodecType.SetOf(inner, nonEmpty = false) else CodecType.SeqOf(inner, nonEmpty = false)
+        case SchemaShape.Enumeration(_)         => CodecType.String
+        case _                                  => fallback
+      }
+      go(analyze(rawSchema), Set.empty)
+    }
+
+    // -------------------------------------------------------------------------
+    // Path / endpoint generation
+    // -------------------------------------------------------------------------
+
+    private def generatePaths(): List[Code.File] = {
+      val paths = openAPI.paths.map(_.paths.toList).getOrElse(Nil).sortBy(_._1)
+      paths.flatMap { case (pathStr, pathItem) =>
+        generatePathFile(pathStr, pathItem)
+      }
+    }
+
+    private def generatePathFile(path: String, pathItem: PathItem): Option[Code.File] = {
+      val cleanSegments        = path
+        .stripPrefix("/")
+        .split('/')
+        .toList
+        .filter(_.nonEmpty)
+      val segments             =
+        if (cleanSegments.isEmpty) Nil
+        else if (cleanSegments.length == 1) cleanSegments
+        else cleanSegments
+      val (pkgPath, className) =
+        if (segments.isEmpty) (Nil, "Root")
+        else {
+          val lastRaw = segments.last
+          val last    = sanitizePathSegment(lastRaw.stripPrefix("{").stripSuffix("}"))
+          val pkg     = segments.init.map(seg => sanitizePathSegment(seg.stripPrefix("{").stripSuffix("}")))
+          (pkg, capitalize(last))
+        }
+
+      val pathParams = collectParameters(pathItem.parameters.toList ++ Nil)
+
+      val operations: List[(Method, Operation)] = List(
+        pathItem.get.map(Method.GET -> _),
+        pathItem.post.map(Method.POST -> _),
+        pathItem.put.map(Method.PUT -> _),
+        pathItem.delete.map(Method.DELETE -> _),
+        pathItem.patch.map(Method.PATCH -> _),
+        pathItem.head.map(Method.HEAD -> _),
+        pathItem.options.map(Method.OPTIONS -> _),
+        pathItem.trace.map(Method.TRACE -> _),
+      ).flatten.sortBy(_._1.toString)
+
+      if (operations.isEmpty) return None
+
+      val anonCtx      = new EmitContext(Set(className))
+      val extraImports = mutable.ListBuffer.empty[Code.Import]
+      val endpoints    = operations.map { case (method, op) =>
+        val params                  = mergeParameters(pathParams, collectParameters(op.parameters.toList))
+        val (endpointCode, imports) = generateEndpoint(path, segments, method, op, params, pathItem, anonCtx)
+        extraImports ++= imports
+        Code.Field(operationFieldName(op, method, Set.empty), config.fieldNamesNormalization) -> endpointCode
+      }
+
+      // Ensure duplicate operation names do not overwrite each other.
+      val uniqueEndpoints = {
+        val used = mutable.Set.empty[String]
+        endpoints.map { case (field, endpoint) =>
+          var candidate = field
+          var idx       = 2
+          while (used.contains(candidate.name)) {
+            candidate = Code.Field(field.name.stripPrefix("`").stripSuffix("`") + idx, config.fieldNamesNormalization)
+            idx += 1
+          }
+          used += candidate.name
+          candidate -> endpoint
+        }.toMap
+      }
+
+      val obj = Code.Object(
+        name = className,
+        extensions = Nil,
+        schema = None,
+        endpoints = uniqueEndpoints,
+        objects = Nil,
+        caseClasses = anonCtx.caseClasses.toList,
+        enums = anonCtx.enums.toList,
+      )
+
+      Some(
+        Code.File(
+          path = pkgPath :+ s"$className.scala",
+          pkgPath = pkgPath,
+          imports = (Code.Import.FromBase("component._") :: extraImports.toList).distinct,
+          objects = List(obj),
+          caseClasses = Nil,
+          enums = Nil,
         ),
       )
     }
-  }
 
-  /**
-   * The types may not be valid in case we reference a concrete subtype of a
-   * sealed trait, as the subtype is defined as an inner class encapsulated
-   * inside the trait's companion. Therefore, we can alter the type to include
-   * the enclosing trait/object's name. The following function will be used to
-   * alter the type of all fields needed. The `mapCaseClasses` helper takes a
-   * function that alters a case class, and lifts it such that we can apply it
-   * to any structure, and it'll take care to recurse when needed.
-   *
-   * Another issue we fix here, is when we have aliased primitives. In that case
-   * we need to append `.Type` to the aliased primitive type.
-   *
-   * @param getEncapsulatingName
-   *   used to get the name of the code structure we operate on
-   *   (Object/CaseClass/Enum)
-   * @param subtypeToTraits
-   *   mappings of subtypes to their mixins - if theres only one, we assume
-   *   subtype is nested.
-   * @param codeStructureToAlter
-   *   the structure to modify
-   * @return
-   *   the modified structure
-   */
-  def mapType[T <: Code.ScalaType](
-    getEncapsulatingName: T => String,
-    subtypeToTraits: Map[String, Set[String]],
-    aliasedPrimitives: Map[String, Code.ScalaType],
-  )(
-    codeStructureToAlter: T,
-  ): T =
-    mapCaseClasses { cc =>
-      cc.copy(fields = cc.fields.foldRight(List.empty[Code.Field]) { case (field, tail) =>
-        mapField(subtypeToTraits, aliasedPrimitives, getEncapsulatingName(codeStructureToAlter))(field) :: tail
-      })
-    }(codeStructureToAlter)
-
-  def mapField(
-    subtypeToTraits: Map[String, Set[String]],
-    aliasedPrimitives: Map[String, ScalaType],
-    encapsulatingName: => String,
-  ): Code.Field => Code.Field = (f: Code.Field) =>
-    f.copy(fieldType = mapTypeRef(f.fieldType) { case originalType @ Code.TypeRef(tName) =>
-      // We use the subtypeToTraits map to check if the type is a concrete subtype of a sealed trait.
-      // As of the time of writing this code, there should be only a single trait.
-      // In case future code generalizes to allow multiple mixins, this code should be updated.
-      //
-      // If no mixins are found, we try to check maybe we deal with an aliased primitive,
-      // which in this case we should use the provided alias (with ".Type" appended).
-      //
-      // If no alias, and no mixins, we return the original type.
-      subtypeToTraits
-        .get(tName)
-        .fold(aliasedPrimitives.getOrElse(tName, originalType)) { set =>
-          // If the type parameter has exactly 1 super type trait,
-          // and that trait's name is different from our enclosing object's name,
-          // then we should alter the type to include the object's name.
-          if (set.size != 1 || set.head == encapsulatingName) originalType
-          else Code.TypeRef(set.head + "." + tName)
-        }
-    })
-
-  /**
-   * Given the type parameter of a field, we may want to alter it, e.g. by
-   * prepending the enclosing trait/object's name. This function will
-   * recursively alter the type of a field. Recursion is needed for types that
-   * contain a type parameter. e.g. transforming: {{{Chunk[Option[Zebra]]}}} to
-   * {{{Chunk[Option[Animal.Zebra]]}}}
-   *
-   * @param sType
-   *   the original type we want to alter
-   * @param f
-   *   a function that may alter the type, None means no altering is needed.
-   * @return
-   *   The altered type, or gives back the input if no modification was needed.
-   */
-  def mapTypeRef(sType: Code.ScalaType)(f: Code.TypeRef => Code.ScalaType): Code.ScalaType =
-    sType match {
-      case tref: Code.TypeRef              => f(tref)
-      case Collection.Seq(inner, nonEmpty) => Collection.Seq(mapTypeRef(inner)(f), nonEmpty)
-      case Collection.Set(inner, nonEmpty) => Collection.Set(mapTypeRef(inner)(f), nonEmpty)
-      case Collection.Map(inner, keysType) => Collection.Map(mapTypeRef(inner)(f), keysType)
-      case Collection.Opt(inner)           => Collection.Opt(mapTypeRef(inner)(f))
-      case _                               => sType
+    private def sanitizePathSegment(segment: String): String = {
+      val cleaned = segment.replaceAll("[^A-Za-z0-9_]", "_")
+      if (cleaned.isEmpty) "root" else cleaned
     }
 
-  /**
-   * Given a function to alter a case class, this function will apply it to any
-   * structure recursively.
-   *
-   * @param f
-   *   function to transform a [[zio.http.gen.scala.Code.CaseClass]]
-   * @param code
-   *   the structure to apply transformation of case classes on
-   * @return
-   *   the transformed structure
-   */
-  def mapCaseClasses[T <: Code.ScalaType](f: Code.CaseClass => Code.CaseClass)(code: T): T =
-    (code match {
-      case obj: Code.Object   =>
-        obj.copy(
-          caseClasses = obj.caseClasses.map(mapCaseClasses(f)),
-          objects = obj.objects.map(mapCaseClasses(f)),
-        )
-      case cc: Code.CaseClass => f(cc)
-      case sum: Code.Enum     => sum.copy(cases = sum.cases.map(mapCaseClasses(f)))
-      case _                  => code
-    }).asInstanceOf[T]
+    private def capitalize(value: String): String =
+      if (value.isEmpty) value else s"${value.head.toUpper}${value.tail}"
 
-  def fromOpenAPI(openAPI: OpenAPI): Code.Files =
-    Code.Files {
-      val componentsCode = extractComponents(openAPI)
-      val files          = openAPI.paths.map { case (path, pathItem) =>
-        val pathSegments = path.name.tail.split('/').toList
-        val packageName  = pathSegments.init.mkString(".").replace("{", "").replace("}", "")
-        val className    = pathSegments.last.replace("{", "").replace("}", "").capitalize
-        val params       = List(
-          pathItem.delete,
-          pathItem.get,
-          pathItem.head,
-          pathItem.options,
-          pathItem.post,
-          pathItem.put,
-          pathItem.patch,
-          pathItem.trace,
-        ).flatten
-          .flatMap(_.parameters)
-          .map {
-            case OpenAPI.ReferenceOr.Or(param: OpenAPI.Parameter)       =>
-              param
-            case OpenAPI.ReferenceOr.Reference(ParameterRef(key), _, _) =>
-              resolveParameterRef(openAPI, key)
-            case other => throw new Exception(s"Unexpected parameter definition: $other")
-          }
-          .map(p => p.name -> p)
-          .toMap
-        val segments     = pathSegments.map {
-          case s if s.startsWith("{") && s.endsWith("}") =>
-            val name  = s.tail.init
-            val param = params.getOrElse(
-              name,
-              throw new Exception(
-                s"Path parameter $name not found in parameters: ${params.keys.mkString(", ")}",
-              ),
-            )
-            parameterToPathCodec(openAPI, param)
-          case s                                         => Code.PathSegmentCode(s, Code.CodecType.Literal)
-        }
-
-        val (imports, endpoints) =
-          List(
-            pathItem.delete.map(op => fieldName(op, "delete") -> endpoint(segments, op, openAPI, Method.DELETE)),
-            pathItem.get.map(op => fieldName(op, "get") -> endpoint(segments, op, openAPI, Method.GET)),
-            pathItem.head.map(op => fieldName(op, "head") -> endpoint(segments, op, openAPI, Method.HEAD)),
-            pathItem.options.map(op => fieldName(op, "options") -> endpoint(segments, op, openAPI, Method.OPTIONS)),
-            pathItem.post.map(op => fieldName(op, "post") -> endpoint(segments, op, openAPI, Method.POST)),
-            pathItem.put.map(op => fieldName(op, "put") -> endpoint(segments, op, openAPI, Method.PUT)),
-            pathItem.patch.map(op => fieldName(op, "patch") -> endpoint(segments, op, openAPI, Method.PATCH)),
-            pathItem.trace.map(op => fieldName(op, "trace") -> endpoint(segments, op, openAPI, Method.TRACE)),
-          ).flatten.map { case (name, (imports, endpoint)) =>
-            (imports, name -> endpoint)
-          }.unzip
-        Code.File(
-          packageName.split('.').toList :+ s"$className.scala",
-          pkgPath = packageName.split('.').toList,
-          imports = (Code.Import.FromBase("component._") :: imports.flatten).distinct,
-          objects = List(
-            Code.Object(
-              name = className,
-              extensions = Nil,
-              schema = None,
-              endpoints = endpoints.toMap,
-              objects = anonymousTypes.values.toList,
-              caseClasses = Nil,
-              enums = Nil,
-            ),
-          ),
-          caseClasses = Nil,
-          enums = Nil,
-        )
-      }
-      files.toList ++ componentsCode
+    private def sanitizeTypeName(raw: String): String = {
+      val words    = raw.split("[^A-Za-z0-9]+").toList.filter(_.nonEmpty)
+      val combined = words.map(w => s"${w.head.toUpper}${w.tail}").mkString
+      val result   = if (combined.isEmpty) "Generated" else combined
+      if (result.head.isDigit) "_" + result else result
     }
 
-  private def fieldName(op: OpenAPI.Operation, fallback: String) =
-    Code.Field(op.operationId.getOrElse(fallback), config.fieldNamesNormalization)
-
-  private def endpoint(
-    segments: List[Code.PathSegmentCode],
-    op: OpenAPI.Operation,
-    openAPI: OpenAPI,
-    method: Method,
-  ): (List[Code.Import], Code.EndpointCode) = {
-
-    val params              = op.parameters.map {
-      case OpenAPI.ReferenceOr.Or(param: OpenAPI.Parameter)       => param
-      case OpenAPI.ReferenceOr.Reference(ParameterRef(key), _, _) => resolveParameterRef(openAPI, key)
-      case other => throw new Exception(s"Unexpected parameter definition: $other")
+    private def operationFieldName(op: Operation, method: Method, used: Set[String]): String = {
+      val base  = op.operationId
+        .map(_.trim)
+        .filter(_.nonEmpty)
+        .getOrElse(method.toString.toLowerCase)
+      val valid = Code.Field.mkValidTermName(base)
+      if (used.contains(valid)) Code.Field.mkValidTermName(base + "_" + method.toString.toLowerCase) else valid
     }
-    // TODO: Resolve query and header parameters from components
-    val queryParams         = params.collect {
-      case p if p.in == "query" =>
-        p.schema.get match {
-          case ReferenceOr.Or(value)            =>
-            schemaToQueryParamCodec(
-              value,
-              openAPI,
-              p.name,
-            )
-          // references are only possible in case of aliased primitives
-          case ReferenceOr.Reference(ref, _, _) =>
-            val baref  = ref.replaceFirst("^#/components/schemas/", "")
-            val schema = resolveSchemaRef(openAPI, baref)
-            val qCodec = schemaToQueryParamCodec(schema, openAPI, p.name)
-            if (!config.generateSafeTypeAliases) qCodec
-            else qCodec.copy(queryType = CodecType.Aliased(qCodec.queryType, baref))
-        }
+
+    private def collectParameters(params: List[ReferenceOr[Parameter]]): List[Parameter] =
+      params.map(resolveParameter)
+
+    private def mergeParameters(base: List[Parameter], op: List[Parameter]): List[Parameter] = {
+      val map = mutable.LinkedHashMap.empty[(String, ParameterLocation), Parameter]
+      (base ++ op).foreach(p => map.update((p.name, p.in), p))
+      map.values.toList
     }
-    val headers             = params.collect { case p if p.in == "header" => Code.HeaderCode(p.name) }.toList
-    val (inImports, inType) =
-      op.requestBody.flatMap {
-        case OpenAPI.ReferenceOr.Reference(RequestBodyRef(key), _, _) => Some(Nil -> key)
-        case OpenAPI.ReferenceOr.Or(body: OpenAPI.RequestBody)        =>
-          body.content
-            .get("application/json")
-            .map { mt =>
-              mt.schema match {
-                case ReferenceOr.Or(s)                                   =>
-                  s.withoutAnnotations match {
-                    case JsonSchema.Null                                     =>
-                      Nil -> Inline.Null
-                    case JsonSchema.RefSchema(SchemaRef(ref))                =>
-                      Nil -> ref
-                    case schema if schema.isPrimitive || schema.isCollection =>
-                      CodeGen.render("")(schemaToField(schema, openAPI, "unused", Chunk.empty).get.fieldType)
-                    case schema                                              =>
-                      val code = schemaToCode(schema, openAPI, Inline.RequestBodyType, Chunk.empty)
-                        .getOrElse(
-                          throw new Exception(s"Could not generate code for request body $schema"),
-                        )
-                      anonymousTypes += method.toString ->
-                        Code.Object(
-                          name = method.toString,
-                          extensions = Nil,
-                          schema = None,
-                          endpoints = Map.empty,
-                          objects = code.objects,
-                          caseClasses = code.caseClasses,
-                          enums = code.enums,
-                        )
-                      code.imports                      -> s"$method.${Inline.RequestBodyType}"
-                  }
-                case OpenAPI.ReferenceOr.Reference(SchemaRef(ref), _, _) => Nil -> ref
-                case other => throw new Exception(s"Unexpected request body schema: $other")
-              }
+
+    private def resolveParameter(param: ReferenceOr[Parameter]): Parameter = param match {
+      case ReferenceOr.Value(value) => value
+      case ReferenceOr.Ref(ref)     =>
+        ref.`$ref` match {
+          case ParameterRef(key) =>
+            openAPI.components.flatMap(_.parameters.get(key)) match {
+              case Some(next) => resolveParameter(next)
+              case None       => throw new IllegalArgumentException(s"Parameter reference not found: ${ref.`$ref`}")
             }
-        case other => throw new Exception(s"Unexpected request body definition: $other")
-      }.getOrElse(Nil -> "Unit")
-
-    val (outImports: Iterable[List[Code.Import]], outCodes: Iterable[Code.OutCode]) =
-      // TODO: ignore default for now. Not sure how to handle it
-      op.responses.toSeq.collect {
-        case (OpenAPI.StatusOrDefault.StatusValue(status), OpenAPI.ReferenceOr.Reference(ResponseRef(key), _, _)) =>
-          val response        = resolveResponseRef(openAPI, key)
-          val (imports, code) =
-            response.content
-              .get("application/json")
-              .map { mt =>
-                mt.schema match {
-                  case ReferenceOr.Or(s)                                   =>
-                    s.withoutAnnotations match {
-                      case JsonSchema.Null                                     => Nil -> Inline.Null
-                      case JsonSchema.RefSchema(SchemaRef(ref))                => Nil -> ref
-                      case schema if schema.isPrimitive || schema.isCollection =>
-                        CodeGen.render("")(schemaToField(schema, openAPI, "unused", Chunk.empty).get.fieldType)
-                      case schema                                              =>
-                        val code = schemaToCode(schema, openAPI, Inline.ResponseBodyType, Chunk.empty)
-                          .getOrElse(
-                            throw new Exception(s"Could not generate code for request body $schema"),
-                          )
-                        val obj  = Code.Object(
-                          name = method.toString,
-                          extensions = Nil,
-                          schema = None,
-                          endpoints = Map.empty,
-                          objects = code.objects,
-                          caseClasses = code.caseClasses,
-                          enums = code.enums,
-                        )
-                        anonymousTypes += method.toString -> anonymousTypes.get(method.toString).fold(obj) { obj =>
-                          obj.copy(
-                            objects = obj.objects ++ code.objects,
-                            caseClasses = obj.caseClasses ++ code.caseClasses,
-                            enums = obj.enums ++ code.enums,
-                          )
-                        }
-                        Nil                               -> s"$method.${Inline.ResponseBodyType}"
-                    }
-                  case OpenAPI.ReferenceOr.Reference(SchemaRef(ref), _, _) => Nil -> ref
-                  case other => throw new Exception(s"Unexpected response body schema: $other")
-                }
-              }
-              .getOrElse(Nil -> "Unit")
-          imports ->
-            Code.OutCode(
-              outType = code,
-              status = status,
-              mediaType = Some("application/json"),
-              doc = None,
-              streaming = false,
-            )
-        case (OpenAPI.StatusOrDefault.StatusValue(status), OpenAPI.ReferenceOr.Or(response: OpenAPI.Response))    =>
-          val (imports, code) =
-            response.content
-              .get("application/json")
-              .map { mt =>
-                mt.schema match {
-                  case ReferenceOr.Or(s)                                   =>
-                    s.withoutAnnotations match {
-                      case JsonSchema.Null                                     => Nil -> Inline.Null
-                      case JsonSchema.RefSchema(SchemaRef(ref))                => Nil -> ref
-                      case schema if schema.isPrimitive || schema.isCollection =>
-                        CodeGen.render("")(schemaToField(schema, openAPI, "unused", Chunk.empty).get.fieldType)
-                      case schema                                              =>
-                        val code = schemaToCode(schema, openAPI, Inline.ResponseBodyType, Chunk.empty)
-                          .getOrElse(
-                            throw new Exception(s"Could not generate code for request body $schema"),
-                          )
-                        val obj  = Code.Object(
-                          name = method.toString,
-                          extensions = Nil,
-                          schema = None,
-                          endpoints = Map.empty,
-                          objects = code.objects,
-                          caseClasses = code.caseClasses,
-                          enums = code.enums,
-                        )
-                        anonymousTypes += method.toString -> anonymousTypes.get(method.toString).fold(obj) { obj =>
-                          obj.copy(
-                            objects = obj.objects ++ code.objects,
-                            caseClasses = obj.caseClasses ++ code.caseClasses,
-                            enums = obj.enums ++ code.enums,
-                          )
-                        }
-                        Nil                               -> s"$method.${Inline.ResponseBodyType}"
-                    }
-                  case OpenAPI.ReferenceOr.Reference(SchemaRef(ref), _, _) => Nil -> ref
-                  case other => throw new Exception(s"Unexpected response body schema: $other")
-                }
-              }
-              .getOrElse(Nil -> "Unit")
-          imports -> Code.OutCode(
-            outType = code,
-            status = status,
-            mediaType = Some("application/json"),
-            doc = None,
-            streaming = false,
-          )
-      }.unzip
-
-    val imports            = inImports ++ outImports.flatten
-    val allowedAuthSchemes = Set("bearer", "basic", "digest")
-    val auth               = op.security.collect { case SecurityRequirement(reqs) =>
-      reqs.keys.find(key => allowedAuthSchemes.contains(key.toLowerCase))
-    }.flatten.headOption.map(Code.AuthTypeCode(_))
-    val code               = Code.EndpointCode(
-      method = method,
-      pathPatternCode = Code.PathPatternCode(segments),
-      queryParamsCode = queryParams,
-      headersCode = Code.HeadersCode(headers),
-      inCode = Code.InCode(inType),
-      outCodes = outCodes.filterNot(_.status.isError).toList,
-      errorsCode = outCodes.filter(_.status.isError).toList,
-      authTypeCode = auth,
-    )
-    imports -> code
-  }
-
-  private def parameterToPathCodec(openAPI: OpenAPI, param: OpenAPI.Parameter): Code.PathSegmentCode = {
-    param.schema match {
-      case Some(OpenAPI.ReferenceOr.Or(schema: JsonSchema)) =>
-        schemaToPathCodec(schema, openAPI, param.name)
-      case Some(OpenAPI.ReferenceOr.Reference(ref, _, _))   =>
-        if (ref.startsWith("#/components/schemas/")) {
-          val baref  = ref.replaceFirst("^#/components/schemas/", "")
-          val schema = resolveSchemaRef(openAPI, baref)
-          val pCodec = schemaToPathCodec(schema, openAPI, param.name)
-          if (!config.generateSafeTypeAliases) pCodec
-          else pCodec.copy(segmentType = CodecType.Aliased(pCodec.segmentType, baref))
-        } else {
-          val schema = resolveSchemaRef(openAPI, ref)
-          val pCodec = schemaToPathCodec(schema, openAPI, param.name)
-          pCodec
+          case other => throw new IllegalArgumentException(s"Only internal parameter refs are supported: $other")
         }
-      case None                                             =>
-        // Not sure if open api allows path parameters without schema.
-        // But string seems a good default
-        schemaToPathCodec(JsonSchema.String(), openAPI, param.name)
-    }
-  }
-
-  @tailrec
-  private def resolveParameterRef(openAPI: OpenAPI, key: String): OpenAPI.Parameter =
-    openAPI.components match {
-      case Some(components) =>
-        val param = components.parameters.getOrElse(
-          OpenAPI.Key.fromString(key).get,
-          throw new Exception(s"Only references to internal parameters are supported. Not found: $key"),
-        )
-        param match {
-          case ReferenceOr.Reference(ref, _, _) => resolveParameterRef(openAPI, ref)
-          case ReferenceOr.Or(param)            => param
-        }
-      case None             =>
-        throw new Exception(s"Found reference to parameter $key, but no components section found.")
     }
 
-  @tailrec
-  private def resolveSchemaRef(openAPI: OpenAPI, key: String): JsonSchema =
-    openAPI.components match {
-      case Some(components) =>
-        val schema = components.schemas.getOrElse(
-          OpenAPI.Key.fromString(key).get,
-          throw new Exception(s"Only references to internal schemas are supported. Not found: $key"),
-        )
-        schema match {
-          case ReferenceOr.Reference(ref, _, _) => resolveSchemaRef(openAPI, ref)
-          case ReferenceOr.Or(schema)           => schema
-        }
-      case None             =>
-        throw new Exception(s"Found reference to schema $key, but no components section found.")
-    }
-
-  @tailrec
-  private def resolveRequestBodyRef(openAPI: OpenAPI, key: String): OpenAPI.RequestBody =
-    openAPI.components match {
-      case Some(components) =>
-        val schema = components.requestBodies.getOrElse(
-          OpenAPI.Key.fromString(key).get,
-          throw new Exception(s"Only references to internal schemas are supported. Not found: $key"),
-        )
-        schema match {
-          case ReferenceOr.Reference(ref, _, _) => resolveRequestBodyRef(openAPI, ref)
-          case ReferenceOr.Or(schema)           => schema
-        }
-      case None             =>
-        throw new Exception(s"Found reference to schema $key, but no components section found.")
-    }
-
-  @tailrec
-  private def resolveResponseRef(openAPI: OpenAPI, key: String): OpenAPI.Response =
-    openAPI.components match {
-      case Some(components) =>
-        val schema = components.responses.getOrElse(
-          OpenAPI.Key.fromString(key).get,
-          throw new Exception(s"Only references to internal schemas are supported. Not found: $key"),
-        )
-        schema match {
-          case ReferenceOr.Reference(ref, _, _) => resolveResponseRef(openAPI, ref)
-          case ReferenceOr.Or(schema)           => schema
-        }
-      case None             =>
-        throw new Exception(s"Found reference to schema $key, but no components section found.")
-    }
-
-  /**
-   * Used for aliased types to resolve into the wrapped primitive underlying
-   * type.
-   * @return
-   *   if primitive, a list of potential imports (e.g: for UUID, we need to
-   *   import java.util.UUID), and the primitive type name.
-   */
-  private def schemaToType(openAPI: OpenAPI, name: String, schema: JsonSchema): Option[(List[Code.Import], String)] =
-    if (schema.isPrimitive) {
-      val field = schemaToField(schema, openAPI, name, Chunk.empty).get // .get is safe, always defined for primitives
-      Some(CodeGen.render("")(field.fieldType))
-    } else None
-
-  @tailrec
-  private def schemaToPathCodec(schema: JsonSchema, openAPI: OpenAPI, name: String): Code.PathSegmentCode =
-    schema match {
-      case JsonSchema.AnnotatedSchema(s, _) => schemaToPathCodec(s, openAPI, name)
-      case JsonSchema.RefSchema(ref)        => schemaToPathCodec(resolveSchemaRef(openAPI, ref), openAPI, name)
-      case s: JsonSchema.Integer            => Code.PathSegmentCode(name = name, segmentType = integerCodec(s.format))
-      case s: JsonSchema.String             => Code.PathSegmentCode(name = name, segmentType = stringCodec(s.format))
-      case JsonSchema.Boolean               => Code.PathSegmentCode(name = name, segmentType = Code.CodecType.Boolean)
-      case JsonSchema.OneOfSchema(_)        => throw new Exception("Alternative path variables are not supported")
-      case JsonSchema.AllOfSchema(_)        => throw new Exception("Path variables must have exactly one schema")
-      case JsonSchema.AnyOfSchema(_)        => throw new Exception("Path variables must have exactly one schema")
-      case JsonSchema.ArrayType(_, _, _)    => throw new Exception("Array path variables are not supported")
-      case JsonSchema.Object(_, _, _)       => throw new Exception("Object path variables are not supported")
-      case JsonSchema.Enum(_)               => throw new Exception("Enum path variables are not supported")
-      case JsonSchema.Null                  => throw new Exception("Null path variables are not supported")
-      case JsonSchema.AnyJson               => throw new Exception("AnyJson path variables are not supported")
-      case _: JsonSchema.Number             => throw new Exception("Floating point path variables are not supported")
-    }
-
-  private def schemaToQueryParamCodec(
-    schema: JsonSchema,
-    openAPI: OpenAPI,
-    name: String,
-  ): Code.QueryParamCode = schemaToQueryParamCodecHelper(schema, openAPI, name)
-
-  @tailrec
-  private def schemaToQueryParamCodecHelper(
-    schema: JsonSchema,
-    openAPI: OpenAPI,
-    name: String,
-  ): Code.QueryParamCode = schema match {
-    case JsonSchema.AnnotatedSchema(s, _) => schemaToQueryParamCodecHelper(s, openAPI, name)
-    case JsonSchema.RefSchema(ref) => schemaToQueryParamCodecHelper(resolveSchemaRef(openAPI, ref), openAPI, name)
-    case JsonSchema.Boolean        => Code.QueryParamCode(name = name, queryType = Code.CodecType.Boolean)
-    case s: JsonSchema.Integer     => Code.QueryParamCode(name = name, queryType = integerCodec(s.format))
-    case s: JsonSchema.String      => Code.QueryParamCode(name = name, queryType = stringCodec(s.format))
-    case _: JsonSchema.Number      => throw new Exception("Floating point query parameters are not supported")
-    case JsonSchema.OneOfSchema(_) => throw new Exception("Alternative query parameters are not supported")
-    case JsonSchema.AllOfSchema(_) => throw new Exception("Query parameters must have exactly one schema")
-    case JsonSchema.AnyOfSchema(_) => throw new Exception("Query parameters must have exactly one schema")
-    case JsonSchema.ArrayType(items, minItems, uniqueItems) =>
-      val nonEmpty       = minItems.exists(_ > 0)
-      val elementType    = items
-        .map(itemSchema => schemaToQueryParamCodec(itemSchema, openAPI, name).queryType)
-        .getOrElse(Code.CodecType.String)
-      val collectionType =
-        if (uniqueItems) Code.CodecType.SetOf(elementType, nonEmpty)
-        else Code.CodecType.SeqOf(elementType, nonEmpty)
-      Code.QueryParamCode(name = name, queryType = collectionType)
-    case JsonSchema.Object(_, _, _) => throw new Exception("Object query parameters are not supported")
-    case JsonSchema.Enum(_) => throw new Exception("Enum query parameters are not supported")
-    case JsonSchema.Null    => throw new Exception("Null query parameters are not supported")
-    case JsonSchema.AnyJson => throw new Exception("AnyJson query parameters are not supported")
-  }
-
-  private def fieldsOfObject(openAPI: OpenAPI, annotations: Chunk[JsonSchema.MetaData])(
-    obj: JsonSchema.Object,
-  ): List[Code.Field] = {
-    val discriminatorPropertyName =
-      annotations.collectFirst { case JsonSchema.MetaData.Discriminator(d) => d.propertyName }
-    obj.properties.filterNot { case (name, _) => discriminatorPropertyName.contains(name) }.map { case (name, schema) =>
-      val field = schemaToField(schema, openAPI, name, annotations)
-        .getOrElse(
-          throw new Exception(s"Could not generate code for field $name of object $name"),
-        )
-        .asInstanceOf[Code.Field]
-      if (obj.required.contains(name)) field else field.copy(fieldType = field.fieldType.opt)
-    }.toList
-  }
-
-  /**
-   * @param openAPI
-   * @param name
-   * @param wrapped
-   *   primitive type to be aliased as `name`
-   * @return
-   *   Code.File that have the following structure (e.g. for name="Name", and
-   *   wrapped = String):
-   *   {{{
-   *           package base.components
-   *
-   *           import zio.prelude.Newtype
-   *           import zio.schema.Schema
-   *
-   *           object Name extends Newtype[String] {
-   *             implicit val schema: Schema[Name.Type] = Schema.primitive[String].transform(wrap, unwrap)
-   *           }
-   *   }}}
-   */
-  def aliasedSchemaToCode(openAPI: OpenAPI, name: String, wrapped: JsonSchema): Option[Code.File] = {
-    if (!config.generateSafeTypeAliases) None
-    else
-      schemaToType(openAPI, name, wrapped).map { case (imports, wrappedType) =>
-        Code.File(
-          List("component", name.capitalize + ".scala"),
-          pkgPath = List("component"),
-          imports = Code.Import("zio.prelude.Newtype") :: Code.Import("zio.schema.Schema") :: imports,
-          objects = List(
-            Code.Object(
-              name = name,
-              extensions = List(s"Newtype[${wrappedType}]"),
-              schema = Some(Code.Object.SchemaCode.AliasedNewtype(wrappedType)),
-              endpoints = Map.empty,
-              objects = Nil,
-              caseClasses = Nil,
-              enums = Nil,
-            ),
-          ),
-          caseClasses = Nil,
-          enums = Nil,
-        )
-      }
-  }
-
-  def schemaToCode(
-    schema: JsonSchema,
-    openAPI: OpenAPI,
-    name: String,
-    annotations: Chunk[JsonSchema.MetaData],
-    mixins: List[String] = Nil,
-    abstractMembers: List[JsonSchema.Object] = Nil,
-  ): Option[Code.File] = {
-    schema match {
-      case JsonSchema.AnnotatedSchema(s, _)          =>
-        schemaToCode(s.withoutAnnotations, openAPI, name, schema.annotations)
-      case JsonSchema.RefSchema(RequestBodyRef(ref)) =>
-        val (schemaName, schema) = resolveRequestBodyRef(openAPI, ref).content
-          .get("application/json")
-          .map { mt =>
-            mt.schema match {
-              case ReferenceOr.Or(s: JsonSchema)                       => name -> s
-              case OpenAPI.ReferenceOr.Reference(SchemaRef(ref), _, _) =>
-                ref.capitalize -> resolveSchemaRef(openAPI, ref)
-              case other                                               =>
-                throw new Exception(s"Unexpected reference schema: $other")
+    private def resolveRequestBody(body: ReferenceOr[RequestBody]): RequestBody = body match {
+      case ReferenceOr.Value(value) => value
+      case ReferenceOr.Ref(ref)     =>
+        ref.`$ref` match {
+          case RequestBodyRef(key) =>
+            openAPI.components.flatMap(_.requestBodies.get(key)) match {
+              case Some(next) => resolveRequestBody(next)
+              case None       => throw new IllegalArgumentException(s"Request body reference not found: ${ref.`$ref`}")
             }
-          }
-          .getOrElse(throw new Exception(s"Could not find content type application/json for request body $ref"))
-        schemaToCode(schema, openAPI, schemaName, annotations)
+          case other => throw new IllegalArgumentException(s"Only internal request body refs are supported: $other")
+        }
+    }
 
-      case JsonSchema.RefSchema(SchemaRef(ref)) =>
-        val schema = resolveSchemaRef(openAPI, ref)
-        schemaToCode(schema, openAPI, ref.capitalize, annotations)
-
-      case JsonSchema.RefSchema(ResponseRef(ref)) =>
-        val (schemaName, schema) = resolveResponseRef(openAPI, ref).content
-          .get("application/json")
-          .map { mt =>
-            mt.schema match {
-              case ReferenceOr.Or(s: JsonSchema)                       => name -> s
-              case OpenAPI.ReferenceOr.Reference(SchemaRef(ref), _, _) =>
-                ref.capitalize -> resolveSchemaRef(openAPI, ref)
-              case other                                               =>
-                throw new Exception(s"Unexpected reference schema: $other")
+    private def resolveResponse(response: ReferenceOr[Response]): Response = response match {
+      case ReferenceOr.Value(value) => value
+      case ReferenceOr.Ref(ref)     =>
+        ref.`$ref` match {
+          case ResponseRef(key) =>
+            openAPI.components.flatMap(_.responses.get(key)) match {
+              case Some(next) => resolveResponse(next)
+              case None       => throw new IllegalArgumentException(s"Response reference not found: ${ref.`$ref`}")
             }
-          }
-          .getOrElse(throw new Exception(s"Could not find content type application/json for response $ref"))
-        schemaToCode(schema, openAPI, schemaName, annotations)
-
-      case JsonSchema.RefSchema(ref)            => throw new Exception(s"Unexpected reference schema: $ref")
-      case JsonSchema.Integer(_, _, _, _, _, _) => aliasedSchemaToCode(openAPI, name, schema)
-      case JsonSchema.String(_, _, _, _)        => aliasedSchemaToCode(openAPI, name, schema) /*
-         * this could maybe be improved to generate a string type with validation.
-         * in case of a Newtype alias, we can put validations inside the newtype object,
-         * and use `transformOrFail` with real validations instead of just a plain
-         * `transform` that simply `wrap` / `unwrap` the provided value.
-         */
-      case JsonSchema.Boolean                   => aliasedSchemaToCode(openAPI, name, schema)
-      case JsonSchema.OneOfSchema(schemas) if schemas.exists(_.isPrimitive)    =>
-        throw new Exception("OneOf schemas with primitive types are not supported")
-      case JsonSchema.OneOfSchema(schemas)                                     =>
-        val discriminatorInfo                       =
-          annotations.collectFirst { case JsonSchema.MetaData.Discriminator(discriminator) => discriminator }
-        val discriminator: Option[String]           = discriminatorInfo.map(_.propertyName)
-        val caseNameMapping: Map[String, String]    = discriminatorInfo.map(_.mapping).getOrElse(Map.empty).map {
-          case (k, v) => v -> k
+          case other => throw new IllegalArgumentException(s"Only internal response refs are supported: $other")
         }
-        var caseNames: List[String]                 = Nil
-        val caseClasses                             = schemas
-          .map(_.withoutAnnotations)
-          .flatMap {
-            case schema @ JsonSchema.Object(properties, _, _) if singleFieldTypeTag(schema) =>
-              val (name, schema) = properties.head
-              caseNames :+= name
-              schemaToCode(schema, openAPI, name, annotations)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for field $name of object $name"),
-                )
-                .caseClasses
-            case schema @ JsonSchema.RefSchema(ref @ SchemaRef(name))                       =>
-              caseNameMapping.get(ref).foreach(caseNames :+= _)
-              schemaToCode(schema, openAPI, name, annotations)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for subtype $name of oneOf schema $schema"),
-                )
-                .caseClasses
-            case schema @ JsonSchema.Object(_, _, _)                                        =>
-              schemaToCode(schema, openAPI, name, annotations)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for subtype $name of oneOf schema $schema"),
-                )
-                .caseClasses
-            case other                                                                      =>
-              throw new Exception(s"Unexpected subtype $other for oneOf schema $schema")
-          }
-          .toList
-        val noDiscriminator                         = caseNames.isEmpty
-        val unvalidatedFields: List[Code.Field]     = abstractMembers.flatMap(fieldsOfObject(openAPI, annotations))
-        val abstractMembersFields: List[Code.Field] = validateFields(unvalidatedFields).map(_.copy(annotations = Nil))
-        Some(
-          Code.File(
-            List("component", name.capitalize + ".scala"),
-            pkgPath = List("component"),
-            imports = DataImports ++
-              (if (noDiscriminator || caseNames.nonEmpty) List(Code.Import("zio.schema.annotation._")) else Nil),
-            objects = Nil,
-            caseClasses = Nil,
-            enums = List(
-              Code.Enum(
-                name = name,
-                cases = caseClasses,
-                caseNames = caseNames,
-                discriminator = discriminator,
-                noDiscriminator = noDiscriminator,
-                schema = true,
-                abstractMembers = abstractMembersFields,
-              ),
-            ),
-          ),
-        )
-      case JsonSchema.AllOfSchema(schemas)                                     =>
-        val genericFieldIndex = Iterator.from(0)
-        val unvalidatedFields = schemas.toList.map(_.withoutAnnotations).flatMap {
-          case schema @ JsonSchema.Object(_, _, _)            =>
-            schemaToCode(schema, openAPI, name, annotations)
-              .getOrElse(
-                throw new Exception(s"Could not generate code for field $name of object $name"),
-              )
-              .caseClasses
-              .headOption
-              .fold(List.empty[Code.Field])(_.fields)
-          case schema @ JsonSchema.RefSchema(SchemaRef(name)) =>
-            schemaToCode(schema, openAPI, name, annotations)
-              .getOrElse(
-                throw new Exception(s"Could not generate code for subtype $name of allOf schema $schema"),
-              )
-              .caseClasses
-              .headOption
-              .fold(List.empty[Code.Field])(_.fields)
-          case schema if schema.isPrimitive                   =>
-            val name = s"field${genericFieldIndex.next()}"
-            schemaToField(schema, openAPI, name, annotations).toList
-          case other                                          =>
-            throw new Exception(s"Unexpected subtype $other for allOf schema $schema")
-        }
-        val fields            = validateFields(unvalidatedFields)
-        Some(
-          Code.File(
-            List("component", name.capitalize + ".scala"),
-            pkgPath = List("component"),
-            imports = DataImports,
-            objects = Nil,
-            caseClasses = List(
-              Code.CaseClass(
-                name,
-                fields,
-                companionObject = Some(Code.Object.schemaCompanion(name)),
-                mixins = mixins,
-              ),
-            ),
-            enums = Nil,
-          ),
-        )
-      case JsonSchema.AnyOfSchema(schemas) if schemas.exists(_.isPrimitive)    =>
-        throw new Exception("AnyOf schemas with primitive types are not supported")
-      case JsonSchema.AnyOfSchema(schemas)                                     =>
-        val discriminatorInfo                    =
-          annotations.collectFirst { case JsonSchema.MetaData.Discriminator(discriminator) => discriminator }
-        val discriminator: Option[String]        = discriminatorInfo.map(_.propertyName)
-        val caseNameMapping: Map[String, String] = discriminatorInfo.map(_.mapping).getOrElse(Map.empty).map {
-          case (k, v) => v -> k
-        }
-        var caseNames: List[String]              = Nil
-        val caseClasses                          = schemas
-          .map(_.withoutAnnotations)
-          .flatMap {
-            case schema @ JsonSchema.Object(properties, _, _) if singleFieldTypeTag(schema) =>
-              val (name, schema) = properties.head
-              caseNames :+= name
-              schemaToCode(schema, openAPI, name, annotations)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for field $name of object $name"),
-                )
-                .caseClasses
-            case schema @ JsonSchema.RefSchema(ref @ SchemaRef(name))                       =>
-              caseNameMapping.get(ref).foreach(caseNames :+= _)
-              schemaToCode(schema, openAPI, name, annotations)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for subtype $name of anyOf schema $schema"),
-                )
-                .caseClasses
-            case schema @ JsonSchema.Object(_, _, _)                                        =>
-              schemaToCode(schema, openAPI, name, annotations)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for subtype $name of anyOf schema $schema"),
-                )
-                .caseClasses
-            case other                                                                      =>
-              throw new Exception(s"Unexpected subtype $other for anyOf schema $schema")
-          }
-          .toList
-        val noDiscriminator                      = caseNames.isEmpty
-        Some(
-          Code.File(
-            List("component", name.capitalize + ".scala"),
-            pkgPath = List("component"),
-            imports = DataImports ++
-              (if (noDiscriminator || caseNames.nonEmpty) List(Code.Import("zio.schema.annotation._")) else Nil),
-            objects = Nil,
-            caseClasses = Nil,
-            enums = List(
-              Code.Enum(
-                name = name,
-                cases = caseClasses,
-                caseNames = caseNames,
-                discriminator = discriminator,
-                noDiscriminator = noDiscriminator,
-                schema = true,
-              ),
-            ),
-          ),
-        )
-      case JsonSchema.Number(_, _, _, _, _, _) => aliasedSchemaToCode(openAPI, name, schema)
-      // should we provide support for (Newtype) aliasing arrays of primitives?
-      case JsonSchema.ArrayType(None, _, _)                                    => None
-      case JsonSchema.ArrayType(Some(schema), _, _)                            =>
-        schemaToCode(schema, openAPI, name, annotations)
-      case obj: JsonSchema.Object if obj.isInvalid                             =>
-        throw new Exception("Object with properties and additionalProperties is not supported")
-      case obj @ JsonSchema.Object(properties, _, _) if obj.isClosedDictionary =>
-        val unvalidatedFields = fieldsOfObject(openAPI, annotations)(obj)
-        val fields            = validateFields(unvalidatedFields)
-        val nested            =
-          properties.map { case (name, schema) => name -> schema.withoutAnnotations }.collect {
-            case (name, schema)
-                if !schema.isInstanceOf[JsonSchema.RefSchema]
-                  && !(schema == JsonSchema.AnyJson)
-                  && !schema.isPrimitive
-                  && !schema.isCollection =>
-              schemaToCode(schema, openAPI, name.capitalize, Chunk.empty)
-                .getOrElse(
-                  throw new Exception(s"Could not generate code for field $name of object $name"),
-                )
-          }
-        val nestedObjects     = nested.flatMap(_.objects)
-        val nestedCaseClasses = nested.flatMap(_.caseClasses)
-        Some(
-          Code.File(
-            List("component", name.capitalize + ".scala"),
-            pkgPath = List("component"),
-            imports = DataImports,
-            objects = nestedObjects.toList,
-            caseClasses = List(
-              Code.CaseClass(
-                name,
-                fields,
-                companionObject = Some(Code.Object.schemaCompanion(name)),
-                mixins = mixins,
-              ),
-            ) ++ nestedCaseClasses,
-            enums = Nil,
-          ),
-        )
-      case JsonSchema.Object(_, _, _)                                          =>
-        // if obt.isOpenDictionary
-        throw new IllegalArgumentException("Top-level maps are not supported")
-      case JsonSchema.Enum(enums)                                              =>
-        Some(
-          Code.File(
-            List("component", name.capitalize + ".scala"),
-            pkgPath = List("component"),
-            imports = DataImports,
-            objects = Nil,
-            caseClasses = Nil,
-            enums = List(
-              Code.Enum(
-                name,
-                enums.flatMap {
-                  case JsonSchema.EnumValue.Str(e) => Some(Code.CaseClass(e, mixins))
-                  case JsonSchema.EnumValue.Null   =>
-                    None // can be ignored here, but field of this type should be optional
-                  case other => throw new Exception(s"OpenAPI Enums of value $other, are currently unsupported")
-                }.toList,
-              ),
-            ),
-          ),
-        )
-      case JsonSchema.Null => throw new Exception("Null query parameters are not supported")
-      case JsonSchema.AnyJson                                                  => None
     }
-  }
 
-  private def reconcileFieldTypes(sameName: String, fields: Seq[Code.Field]): Code.Field = {
-    val reconciledFieldType = fields.view.map(_.fieldType).reduce[Code.ScalaType] {
-      case (maybeBoth, areTheSame) if maybeBoth == areTheSame                 => areTheSame
-      case (Collection.Opt(maybeInner), isTheSame) if maybeInner == isTheSame => isTheSame
-      case (maybe, Collection.Opt(innerIsTheSame)) if maybe == innerIsTheSame => innerIsTheSame
-      case (a, b)                                                             =>
-        throw new Exception(
-          s"Fields with the same name $sameName have different types that cannot be reconciled: $a != $b",
-        )
-    }
-    // smart constructor will double-encode invalid scala term names,
-    // so we use copy instead of creating a new instance.
-    // name is the same for all, as we `.groupBy(_.name)`
-    // and .head is safe (or else `reduce` would have thrown),
-    // since groupBy returns a non-empty list for each key.
-    fields.head.copy(fieldType = reconciledFieldType)
-  }
+    private def generateEndpoint(
+      path: String,
+      pathSegmentsText: List[String],
+      method: Method,
+      op: Operation,
+      params: List[Parameter],
+      pathItem: PathItem,
+      ctx: EmitContext,
+    ): (EndpointCode, List[Code.Import]) = {
+      val imports = mutable.ListBuffer.empty[Code.Import]
 
-  private def validateFields(fields: List[Code.Field]): List[Code.Field] =
-    fields
-      .groupBy(_.name)
-      .map { case (name, fields) => reconcileFieldTypes(name, fields) }
-      .toList
-      .sortBy(cf => fields.iterator.map(_.name).indexOf(cf.name)) // preserve original order of fields
+      val allPathParams = mergeParameters(collectParameters(pathItem.parameters.toList), params)
+      val pathParamMap  =
+        allPathParams.filter(_.in == ParameterLocation.Path).map(p => p.name -> p).toMap
 
-  private def singleFieldTypeTag(schema: JsonSchema.Object) =
-    schema.properties.size == 1 &&
-      schema.properties.head._2.isInstanceOf[JsonSchema.RefSchema] &&
-      schema.additionalProperties == Left(false) &&
-      schema.required == Chunk(schema.properties.head._1)
-
-  private def annotationImports: List[Import] = List(
-    Code.Import.Absolute("zio.schema.annotation.validate"),
-    Code.Import.Absolute("zio.schema.validation.Validation"),
-  )
-
-  def addStringValidations(minLength: Option[Int], maxLength: Option[Int]): List[Annotation] = {
-    (maxLength, minLength) match {
-      case (Some(max), Some(min)) =>
-        Annotation(
-          s"@validate[String](Validation.maxLength($max) && Validation.minLength($min))",
-          annotationImports,
-        ) :: Nil
-      case (Some(max), None)      =>
-        Annotation(s"@validate[String](Validation.maxLength($max))", annotationImports) :: Nil
-      case (None, Some(min))      =>
-        Annotation(s"@validate[String](Validation.minLength($min))", annotationImports) :: Nil
-      case (None, None)           =>
-        Nil
-    }
-  }
-
-  def addNumericValidations[T: ClassTag](minOpt: Option[T], maxOpt: Option[T]): List[Annotation] = {
-    def typeName: String = implicitly[ClassTag[T]].toString
-
-    (minOpt, maxOpt) match {
-      case (Some(min), Some(max)) =>
-        Annotation(
-          s"@validate[${typeName}](Validation.greaterThan($min) && Validation.lessThan($max))",
-          annotationImports,
-        ) :: Nil
-      case (Some(min), None)      =>
-        Annotation(s"@validate[${typeName}](Validation.greaterThan($min))", annotationImports) :: Nil
-      case (None, Some(max))      =>
-        Annotation(s"@validate[${typeName}](Validation.lessThan($max))", annotationImports) :: Nil
-      case (None, None)           =>
-        Nil
-    }
-  }
-
-  private def safeCastLongToInt(l: Long): Int = {
-    val i = l.intValue()
-    require(l == i, s"Long[$l] does not fit in an Int: failed to cast")
-    i
-  }
-
-  private def safeCastDoubleToFloat(d: Double): Float = {
-    val f = d.floatValue()
-    require(d == f, s"Double[$d] does not fit in a Float: failed to cast")
-    f
-  }
-
-  def schemaToField(
-    schema: JsonSchema,
-    openAPI: OpenAPI,
-    name: String,
-    annotations: Chunk[JsonSchema.MetaData],
-  ): Option[Code.Field] = {
-    schema match {
-      case JsonSchema.AnnotatedSchema(s, _)     =>
-        schemaToField(s.withoutAnnotations, openAPI, name, schema.annotations)
-      case JsonSchema.RefSchema(SchemaRef(ref)) =>
-        Some(Code.Field(name, Code.TypeRef(ref.capitalize), config.fieldNamesNormalization))
-      case JsonSchema.RefSchema(ref)            =>
-        throw new Exception(s" Not found: $ref. Only references to internal schemas are supported.")
-      case JsonSchema.Integer(
-            JsonSchema.IntegerFormat.Int32,
-            minimum,
-            exclusiveMinimum,
-            maximum,
-            exclusiveMaximum,
-            _,
-          ) =>
-        val exclusiveMin =
-          if (exclusiveMinimum.isDefined && exclusiveMinimum.get == Left(true)) minimum
-          else if (exclusiveMinimum.isDefined && exclusiveMinimum.get.isRight) exclusiveMinimum.get.toOption
-          else minimum.map(_ - 1)
-        val exclusiveMax =
-          if (exclusiveMaximum.isDefined && exclusiveMaximum.get == Left(true)) maximum
-          else if (exclusiveMaximum.isDefined && exclusiveMaximum.get.isRight) exclusiveMaximum.get.toOption
-          else maximum.map(_ + 1)
-
-        val annotations = addNumericValidations[Int](
-          exclusiveMin.collect { case l if l >= Int.MinValue => safeCastLongToInt(l) },
-          exclusiveMax.collect { case l if l <= Int.MaxValue => safeCastLongToInt(l) },
-        )
-
-        Some(Code.Field(name, Code.Primitive.ScalaInt, annotations, config.fieldNamesNormalization))
-      case JsonSchema.Integer(
-            JsonSchema.IntegerFormat.Int64,
-            minimum,
-            exclusiveMinimum,
-            maximum,
-            exclusiveMaximum,
-            _,
-          ) =>
-        val exclusiveMin =
-          if (exclusiveMinimum.isDefined && exclusiveMinimum.get == Left(true)) minimum
-          else if (exclusiveMinimum.isDefined && exclusiveMinimum.get.isRight) exclusiveMinimum.get.toOption
-          else minimum.map(_ - 1)
-        val exclusiveMax =
-          if (exclusiveMaximum.isDefined && exclusiveMaximum.get == Left(true)) maximum
-          else if (exclusiveMaximum.isDefined && exclusiveMaximum.get.isRight) exclusiveMaximum.get.toOption
-          else maximum.map(_ + 1)
-
-        val annotations = addNumericValidations[Long](exclusiveMin, exclusiveMax)
-        Some(Code.Field(name, Code.Primitive.ScalaLong, annotations, config.fieldNamesNormalization))
-      case JsonSchema.Integer(
-            JsonSchema.IntegerFormat.Timestamp,
-            minimum,
-            exclusiveMinimum,
-            maximum,
-            exclusiveMaximum,
-            _,
-          ) =>
-        val exclusiveMin =
-          if (exclusiveMinimum.isDefined && exclusiveMinimum.get == Left(true)) minimum
-          else if (exclusiveMinimum.isDefined && exclusiveMinimum.get.isRight) exclusiveMinimum.get.toOption
-          else minimum.map(_ - 1)
-        val exclusiveMax =
-          if (exclusiveMaximum.isDefined && exclusiveMaximum.get == Left(true)) maximum
-          else if (exclusiveMaximum.isDefined && exclusiveMaximum.get.isRight) exclusiveMaximum.get.toOption
-          else maximum.map(_ + 1)
-        val annotations  = addNumericValidations[Long](exclusiveMin, exclusiveMax)
-        Some(Code.Field(name, Code.Primitive.ScalaLong, annotations, config.fieldNamesNormalization))
-
-      case JsonSchema.String(Some(format), _, _, _) if config.stringFormatTypes.contains(format.value)                =>
-        Some(Code.Field(name, Code.TypeRef(config.stringFormatTypes(format.value)), config.fieldNamesNormalization))
-      case JsonSchema.String(Some(JsonSchema.StringFormat.UUID), _, maxLength, minLength)                             =>
-        val annotations = addStringValidations(minLength, maxLength)
-        Some(Code.Field(name, Code.Primitive.ScalaUUID, annotations, config.fieldNamesNormalization))
-      case JsonSchema.String(Some(JsonSchema.StringFormat.Date), _, _, _)                                             =>
-        Some(Code.Field(name, Code.Primitive.ScalaLocalDate, config.fieldNamesNormalization))
-      case JsonSchema.String(Some(JsonSchema.StringFormat.DateTime), _, _, _)                                         =>
-        Some(Code.Field(name, Code.Primitive.ScalaInstant, config.fieldNamesNormalization))
-      case JsonSchema.String(Some(JsonSchema.StringFormat.Time), _, _, _)                                             =>
-        Some(Code.Field(name, Code.Primitive.ScalaTime, config.fieldNamesNormalization))
-      case JsonSchema.String(Some(JsonSchema.StringFormat.Duration), _, _, _)                                         =>
-        Some(Code.Field(name, Code.Primitive.ScalaDuration, config.fieldNamesNormalization))
-      case JsonSchema.String(_, _, maxLength, minLength)                                                              =>
-        val annotations = addStringValidations(minLength, maxLength)
-        Some(Code.Field(name, Code.Primitive.ScalaString, annotations, config.fieldNamesNormalization))
-      case JsonSchema.Boolean                                                                                         =>
-        Some(Code.Field(name, Code.Primitive.ScalaBoolean, config.fieldNamesNormalization))
-      case JsonSchema.OneOfSchema(schemas)                                                                            =>
-        val tpe =
-          schemas
-            .map(_.withoutAnnotations)
-            .flatMap(schemaToField(_, openAPI, "unused", annotations))
-            .map(_.fieldType)
-            .reduceLeft(Code.ScalaType.Or.apply)
-        Some(Code.Field(name, tpe, config.fieldNamesNormalization))
-      case JsonSchema.AllOfSchema(_)                                                                                  =>
-        throw new Exception("Inline allOf schemas are not supported for fields")
-      case JsonSchema.AnyOfSchema(schemas)                                                                            =>
-        val tpe =
-          schemas
-            .map(_.withoutAnnotations)
-            .flatMap(schemaToField(_, openAPI, "unused", annotations))
-            .map(_.fieldType)
-            .reduceLeft(Code.ScalaType.Or.apply)
-        Some(Code.Field(name, tpe, config.fieldNamesNormalization))
-      case JsonSchema.Number(JsonSchema.NumberFormat.Double, minimum, exclusiveMinimum, maximum, exclusiveMaximum, _) =>
-        val exclusiveMin =
-          if (exclusiveMinimum.isDefined && exclusiveMinimum.get == Left(true)) minimum
-          else if (exclusiveMinimum.isDefined && exclusiveMinimum.get.isRight) exclusiveMinimum.get.toOption
-          else minimum.map(_ - 1)
-        val exclusiveMax =
-          if (exclusiveMaximum.isDefined && exclusiveMaximum.get == Left(true)) maximum
-          else if (exclusiveMaximum.isDefined && exclusiveMaximum.get.isRight) exclusiveMaximum.get.toOption
-          else maximum.map(_ + 1)
-
-        val annotations = addNumericValidations[Double](exclusiveMin, exclusiveMax)
-        Some(Code.Field(name, Code.Primitive.ScalaDouble, annotations, config.fieldNamesNormalization))
-      case JsonSchema.Number(JsonSchema.NumberFormat.Float, minimum, exclusiveMinimum, maximum, exclusiveMaximum, _)  =>
-        val exclusiveMin =
-          if (exclusiveMinimum.isDefined && exclusiveMinimum.get == Left(true)) minimum
-          else if (exclusiveMinimum.isDefined && exclusiveMinimum.get.isRight) exclusiveMinimum.get.toOption
-          else minimum.map(_ - 1)
-        val exclusiveMax =
-          if (exclusiveMaximum.isDefined && exclusiveMaximum.get == Left(true)) maximum
-          else if (exclusiveMaximum.isDefined && exclusiveMaximum.get.isRight) exclusiveMaximum.get.toOption
-          else maximum.map(_ + 1)
-
-        val annotations = addNumericValidations[Float](
-          exclusiveMin.collect { case l if l >= Float.MinValue => safeCastDoubleToFloat(l) },
-          exclusiveMax.collect { case l if l <= Float.MaxValue => safeCastDoubleToFloat(l) },
-        )
-        Some(Code.Field(name, Code.Primitive.ScalaFloat, annotations, config.fieldNamesNormalization))
-      case JsonSchema.ArrayType(items, minItems, uniqueItems)                                                         =>
-        val nonEmpty = minItems.exists(_ > 1)
-        val tpe      = items
-          .flatMap(schemaToField(_, openAPI, name, annotations))
-          .map(f => if (uniqueItems) f.fieldType.set(nonEmpty) else f.fieldType.seq(nonEmpty))
-          .orElse(
-            Some {
-              if (uniqueItems) Code.Primitive.ScalaString.set(nonEmpty) else Code.Primitive.ScalaString.seq(nonEmpty)
-            },
-          )
-        tpe.map(Code.Field(name, _, config.fieldNamesNormalization))
-      case JsonSchema.Object(properties, additionalProperties, _)
-          if properties.nonEmpty && additionalProperties.isRight =>
-        // Can't be an object and a map at the same time
-        throw new Exception("Object with properties and additionalProperties is not supported")
-      case JsonSchema.Object(properties, additionalProperties, _)
-          if properties.isEmpty && additionalProperties.isRight =>
-        val (vSchema, kSchemaOpt) = {
-          val vs                = additionalProperties.toOption.get
-          val (ks, annotations) = JsonSchema.Object.extractKeySchemaFromAnnotations(vs)
-          vs.withoutAnnotations.annotate(annotations) -> ks
-        }
-
-        Some(
-          Code.Field(
+      val segmentCodes = pathSegmentsText.map { segment =>
+        if (segment.startsWith("{") && segment.endsWith("}")) {
+          val name  = segment.tail.init
+          val param = pathParamMap.getOrElse(
             name,
-            Code.Collection.Map(
-              schemaToField(vSchema, openAPI, name, annotations).get.fieldType,
-              kSchemaOpt.collect {
-                case ss: JsonSchema.String     =>
-                  schemaToField(ss, openAPI, name, annotations).get.fieldType
-                case JsonSchema.RefSchema(ref) =>
-                  val baref = ref.replaceFirst("^#/components/schemas/", "")
-                  resolveSchemaRef(openAPI, baref) match {
-                    case ks: JsonSchema.String =>
-                      if (config.generateSafeTypeAliases) TypeRef(baref + ".Type")
-                      else schemaToField(ks, openAPI, name, annotations).get.fieldType
-                    case nonStringSchema       =>
-                      throw new IllegalArgumentException(
-                        s"x-string-key-schema must reference a string schema, but got: ${nonStringSchema.toJson}",
-                      )
-                  }
-                case nonStringSchema           =>
-                  throw new IllegalArgumentException(
-                    s"x-string-key-schema must be a string schema, but got: ${nonStringSchema.toJson}",
-                  )
-              },
-            ),
-            config.fieldNamesNormalization,
-          ),
-        )
-      case JsonSchema.Object(_, _, _)                                                                                 =>
-        Some(Code.Field(name, Code.TypeRef(name.capitalize), config.fieldNamesNormalization))
-      case JsonSchema.Enum(_)                                                                                         =>
-        Some(Code.Field(name, Code.TypeRef(name.capitalize), config.fieldNamesNormalization))
-      case JsonSchema.Null                                                                                            =>
-        Some(Code.Field(name, Code.ScalaType.Unit, config.fieldNamesNormalization))
-      case JsonSchema.AnyJson                                                                                         =>
-        Some(Code.Field(name, Code.ScalaType.JsonAST, config.fieldNamesNormalization))
+            throw new IllegalArgumentException(s"Path parameter '$name' in '$path' has no parameter definition"),
+          )
+          val raw   = paramSchemaJson(param, name)
+          Code.PathSegmentCode(name, codecTypeFor(raw, CodecType.String))
+        } else {
+          Code.PathSegmentCode(segment, CodecType.Literal)
+        }
+      }
+
+      val queryParams = params
+        .filter(_.in == ParameterLocation.Query)
+        .sortBy(_.name)
+        .map { param =>
+          val raw   = paramSchemaJson(param, param.name)
+          val codec = codecTypeFor(raw, CodecType.String)
+          Code.QueryParamCode(param.name, codec)
+        }
+        .toSet
+
+      val headers = params.filter(_.in == ParameterLocation.Header).sortBy(_.name).map { param =>
+        Code.HeaderCode(param.name)
+      }
+
+      val requestBodyResult = op.requestBody match {
+        case None          => ("Unit", None)
+        case Some(bodyRef) =>
+          val body      = resolveRequestBody(bodyRef)
+          val mt        = pickMediaType(body.content.toList.map(_._1))
+          val mtSchema  = mt.flatMap(m => body.content.get(m))
+          val schemaOpt = mtSchema.flatMap(_.schema)
+          schemaOpt match {
+            case None       => ("Unit", mt)
+            case Some(sRef) =>
+              val (tpe, tImports) = schemaRefToEndpointType("RequestBody", sRef, ctx)
+              imports ++= tImports
+              (tpe, mt)
+          }
+      }
+      val inType            = requestBodyResult._1
+      val inMediaType       = requestBodyResult._2
+
+      val outCodes   = mutable.ListBuffer.empty[OutCode]
+      val errorCodes = mutable.ListBuffer.empty[OutCode]
+      op.responses.responses.toList.sortBy(_._1).foreach { case (codeStr, responseRef) =>
+        if (codeStr == "default") ()
+        else
+          codeStr.toIntOption match {
+            case Some(code) =>
+              val response            = resolveResponse(responseRef)
+              val mt                  = pickMediaType(response.content.toList.map(_._1))
+              val schemaOpt           = mt.flatMap(m => response.content.get(m)).flatMap(_.schema)
+              val (outType, tImports) = schemaOpt match {
+                case None       => ("Unit", Nil)
+                case Some(sRef) =>
+                  val hint = s"Response${code}"
+                  schemaRefToEndpointType(hint, sRef, ctx)
+              }
+              imports ++= tImports
+              val out                 = OutCode(
+                outType = outType,
+                status = Status.fromInt(code),
+                mediaType = mt,
+                doc = None,
+                streaming = false,
+              )
+              if (code >= 400) errorCodes += out else outCodes += out
+            case None       =>
+              if (codeStr.matches("[1-5][Xx][Xx]"))
+                throw new IllegalArgumentException(
+                  s"OpenAPI range response key '$codeStr' is not supported; declare explicit numeric status codes",
+                )
+              else
+                throw new IllegalArgumentException(
+                  s"Unsupported OpenAPI response key '$codeStr'; expected a numeric status code or 'default'",
+                )
+          }
+      }
+
+      // OpenAPI's `default` response has no direct zio-blocks Endpoint status
+      // codec. Align it with the runtime's default error status (`400 Bad
+      // Request`, see EndpointCodec.encodeErrorResponse) instead of an
+      // arbitrary 500.
+      op.responses.default.foreach { defaultRef =>
+        val response            = resolveResponse(defaultRef)
+        val mt                  = pickMediaType(response.content.toList.map(_._1))
+        val schemaOpt           = mt.flatMap(m => response.content.get(m)).flatMap(_.schema)
+        val (outType, tImports) = schemaOpt match {
+          case None       => ("Unit", Nil)
+          case Some(sRef) => schemaRefToEndpointType("ResponseDefault", sRef, ctx)
+        }
+        imports ++= tImports
+        errorCodes += OutCode(outType, Status.BadRequest, mt, None, streaming = false)
+      }
+
+      val auth = determineAuth(op)
+
+      val docText = op.description
+        .orElse(op.summary)
+        .map(_.toString.trim)
+        .filter(_.nonEmpty)
+
+      val code = EndpointCode(
+        method = method,
+        pathPatternCode = PathPatternCode(segmentCodes),
+        queryParamsCode = queryParams,
+        headersCode = HeadersCode(headers),
+        inCode = InCode(
+          inType = inType,
+          name = None,
+          doc = op.description.map(_.toString.trim).filter(_.nonEmpty),
+          streaming = false,
+          mediaType = inMediaType,
+        ),
+        outCodes = outCodes.toList.sortBy(_.status.code),
+        errorsCode = errorCodes.toList.sortBy(_.status.code),
+        authTypeCode = auth,
+        doc = docText,
+      )
+      (code, imports.toList)
     }
-  }
 
-  private def integerCodec(format: JsonSchema.IntegerFormat): Code.CodecType = format match {
-    case JsonSchema.IntegerFormat.Int32     => Code.CodecType.Int
-    case JsonSchema.IntegerFormat.Int64     => Code.CodecType.Long
-    case JsonSchema.IntegerFormat.Timestamp => Code.CodecType.Long
-  }
+    private val emptyJsonObject: Json = Json.Object(zio.blocks.chunk.Chunk.empty)
 
-  private def stringCodec(format: Option[JsonSchema.StringFormat]): Code.CodecType = format match {
-    case Some(JsonSchema.StringFormat.Date)     => Code.CodecType.LocalDate
-    case Some(JsonSchema.StringFormat.DateTime) => Code.CodecType.Instant
-    case Some(JsonSchema.StringFormat.Duration) => Code.CodecType.Duration
-    case Some(JsonSchema.StringFormat.Time)     => Code.CodecType.LocalTime
-    case Some(JsonSchema.StringFormat.UUID)     => Code.CodecType.UUID
-    case _                                      => Code.CodecType.String
+    private def paramSchemaJson(param: Parameter, name: String): Json =
+      param.schema match {
+        case Some(ReferenceOr.Value(schema)) => schema.toJson
+        case Some(ReferenceOr.Ref(ref))      =>
+          ref.`$ref` match {
+            case SchemaRef(target) =>
+              componentRaw(target).getOrElse(emptyJsonObject)
+            case _                 => emptyJsonObject
+          }
+        case None                            =>
+          param.content.toList.sortBy(_._1).headOption.flatMap(_._2.schema) match {
+            case Some(ReferenceOr.Value(schema)) => schema.toJson
+            case _                               => emptyJsonObject
+          }
+      }
+
+    private def schemaRefToEndpointType(
+      hint: String,
+      schema: ReferenceOr[SchemaObject],
+      ctx: EmitContext,
+    ): (String, List[Code.Import]) = {
+      val raw      = schema match {
+        case ReferenceOr.Value(s) => s.toJson
+        case ReferenceOr.Ref(r)   =>
+          r.`$ref` match {
+            case SchemaRef(name) =>
+              componentRaw(name).getOrElse(
+                throw new IllegalArgumentException(s"Unsupported schema reference: ${r.`$ref`}"),
+              )
+            case other => throw new IllegalArgumentException(s"Only internal schema refs are supported: $other")
+          }
+      }
+      val typeName = schema match {
+        case ReferenceOr.Ref(r) if r.`$ref`.startsWith("#/components/schemas/") =>
+          val name = resolveAlias(r.`$ref`.stripPrefix("#/components/schemas/"), Set.empty)
+          if (namedComponentCache.getOrElse(name, namedComponent(name, Set.empty))) {
+            Some(componentTypeName(name))
+          } else None
+        case _                                                                  => None
+      }
+      typeName match {
+        case Some(name) => (name, Nil)
+        case None       =>
+          val scalaType            = toScalaType(hint, analyze(raw), ctx, emitNamed = false)
+          val (tImports, rendered) = CodeGen.render("")(scalaType)
+          (rendered, tImports)
+      }
+    }
+
+    private def pickMediaType(keys: List[String]): Option[String] = {
+      if (keys.isEmpty) None
+      else {
+        val sorted = keys.sorted
+        sorted
+          .find(k => k.equalsIgnoreCase("application/json"))
+          .orElse(sorted.find(k => k.toLowerCase.endsWith("+json")))
+          .orElse(sorted.find(_.toLowerCase.contains("json")))
+          .orElse(sorted.headOption)
+      }
+    }
+
+    private def determineAuth(op: Operation): Option[AuthTypeCode] = {
+      val requirements =
+        if (op.security.nonEmpty) op.security.toList
+        else openAPI.security.toList
+
+      requirements.iterator
+        .flatMap(_.requirements.toList.map(_._1).sorted.iterator)
+        .flatMap(schemeName => schemeToAuth(schemeName))
+        .nextOption()
+    }
+
+    private def schemeToAuth(name: String): Option[AuthTypeCode] = {
+      val schemeOpt = openAPI.components
+        .flatMap(_.securitySchemes.get(name))
+        .map {
+          case ReferenceOr.Value(value) => Some(value)
+          case ReferenceOr.Ref(ref)     =>
+            ref.`$ref` match {
+              case SchemaRef(target) =>
+                openAPI.components.flatMap(_.securitySchemes.get(target)).map {
+                  case ReferenceOr.Value(v) => v
+                  case _                    => null
+                }
+              case _                 => None
+            }
+        }
+        .flatten
+
+      schemeOpt.flatMap {
+        case SecurityScheme.HTTP(scheme, _, _, _)                        =>
+          scheme.toLowerCase match {
+            case "bearer" => Some(AuthTypeCode("Bearer"))
+            case "basic"  => Some(AuthTypeCode("Basic"))
+            case "digest" => Some(AuthTypeCode("Digest"))
+            case _        => None
+          }
+        case SecurityScheme.APIKey(keyName, APIKeyLocation.Header, _, _) =>
+          Some(AuthTypeCode(s"Custom:$keyName"))
+        case _                                                           => None
+      }
+    }
   }
 }

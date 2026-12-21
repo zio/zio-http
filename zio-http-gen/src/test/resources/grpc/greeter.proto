@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package example.greeter;
+
+import "google/protobuf/timestamp.proto";
+
+// A greeting request.
+message HelloRequest {
+  string name = 1;
+  int32 count = 2;
+  repeated string tags = 3;
+  optional string nickname = 4;
+  map<string, int32> scores = 5;
+  google.protobuf.Timestamp sent_at = 6;
+
+  message Context {
+    string trace_id = 1;
+  }
+
+  Context context = 7;
+
+  enum Priority {
+    PRIORITY_UNSPECIFIED = 0;
+    PRIORITY_HIGH = 1;
+  }
+
+  Priority priority = 8;
+}
+
+message HelloReply {
+  string message = 1;
+  HelloRequest.Context context = 2;
+}
+
+enum Mood {
+  MOOD_UNSPECIFIED = 0;
+  MOOD_HAPPY = 1;
+  MOOD_CALM = 2;
+}
+
+service Greeter {
+  rpc SayHello (HelloRequest) returns (HelloReply);
+}

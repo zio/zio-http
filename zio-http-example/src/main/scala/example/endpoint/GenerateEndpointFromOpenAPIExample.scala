@@ -63,6 +63,5 @@ object GenerateEndpointFromOpenAPIExample extends App {
     EndpointGen.fromOpenAPI(userOpenAPI.toOption.get),
     basePath = Paths.get("./users/src/main/scala"),
     basePackage = "org.example",
-    scalafmtPath = None,
   )
 }

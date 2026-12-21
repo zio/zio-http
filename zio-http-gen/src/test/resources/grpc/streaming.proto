@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package example.streaming;
+
+message Hello {
+  string text = 1;
+}
+
+service ChatService {
+  rpc Chat (stream Hello) returns (stream Hello);
+}

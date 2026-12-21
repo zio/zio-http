@@ -1,1500 +1,298 @@
+/*
+ * Copyright 2026 the ZIO HTTP contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package zio.http.gen.openapi
 
-import java.nio.file._
+import scala.io.Source
 
-import zio._
+import zio.Scope
 import zio.test._
 
-import zio.http.Method.GET
-import zio.http._
-import zio.http.codec.HttpCodec.Metadata
-import zio.http.codec.HttpCodecType.Query
-import zio.http.codec._
-import zio.http.endpoint._
-import zio.http.endpoint.openapi.JsonSchema.SchemaStyle.{Compact, Inline}
-import zio.http.endpoint.openapi.{OpenAPI, OpenAPIGen}
-import zio.http.gen.model._
-import zio.http.gen.scala.Code
-import zio.http.gen.scala.Code.Collection.Opt
+import zio.http.gen.openapi.Config.NormalizeFields
+import zio.http.gen.scala.CodeGen
 
 object EndpointGenSpec extends ZIOSpecDefault {
+
+  private def resource(path: String): String = {
+    val stream = getClass.getResourceAsStream(path)
+    require(stream != null, s"Missing resource $path")
+    try Source.fromInputStream(stream, "UTF-8").mkString
+    finally stream.close()
+  }
+
+  private def render(json: String, config: Config = Config.default): Map[String, String] =
+    EndpointGen.fromOpenAPI(json, config) match {
+      case Right(files) => CodeGen.renderedFiles(files, "test")
+      case Left(error)  => throw new RuntimeException(error)
+    }
+
   override def spec: Spec[TestEnvironment with Scope, Any] =
-    suite("EndpointGenSpec")(
-      suite("file gen spec")(
-        test("right package and file name") {
-          val openAPI   = OpenAPI.empty.path(
-            OpenAPI.Path.fromString("/api/v1/users").get,
-            OpenAPI.PathItem.empty.addGet(
-              OpenAPI.Operation(
-                summary = None,
-                externalDocs = None,
-                operationId = None,
-                requestBody = None,
-                description = None,
-              ),
-            ),
-          )
-          val scala     = EndpointGen.fromOpenAPI(openAPI)
-          val filePath  = Paths.get("/api/v1", "Users.scala")
-          val pkgPath   = List("api", "v1")
-          val firstFile = scala.files.head
-          assertTrue(firstFile.pkgPath == pkgPath, firstFile.path.mkString("/", "/", "") == filePath.toString)
-        },
-        test("right package and file name with path parameters") {
-          val endpoint  = Endpoint(Method.GET / "api" / "v1" / "users" / int("userId"))
-          val openAPI   = OpenAPIGen.fromEndpoints(endpoint)
-          val scala     = EndpointGen.fromOpenAPI(openAPI)
-          val filePath  = Paths.get("/api/v1/users", "UserId.scala")
-          val pkgPath   = List("api", "v1", "users")
-          val firstFile = scala.files.head
-          assertTrue(firstFile.pkgPath == pkgPath, firstFile.path.mkString("/", "/", "") == filePath.toString)
-        },
-      ),
-      suite("endpoint gen spec")(
-        test("empty request and response") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users")
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            Nil,
-            Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with auth") {
-          val endpoint =
-            Endpoint(Method.GET / "api" / "v1" / "users").auth(AuthType.Bearer)
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = List(Code.OutCode("Unit", Status.NotFound, Some("application/json"), None, false)),
-                    authTypeCode = Some(Code.AuthTypeCode("Bearer")),
-                  ),
-                ),
-              ),
-            ),
-            Nil,
-            Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with int path parameter") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users" / int("userId"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(
-                        Code.PathSegmentCode("api"),
-                        Code.PathSegmentCode("v1"),
-                        Code.PathSegmentCode("users"),
-                        Code.PathSegmentCode("userId", Code.CodecType.Int),
-                      ),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with string path parameter") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users" / string("userId"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("get") ->
-                    Code.EndpointCode(
-                      Method.GET,
-                      Code.PathPatternCode(segments =
-                        List(
-                          Code.PathSegmentCode("api"),
-                          Code.PathSegmentCode("v1"),
-                          Code.PathSegmentCode("users"),
-                          Code.PathSegmentCode("userId", Code.CodecType.String),
-                        ),
-                      ),
-                      queryParamsCode = Set.empty,
-                      headersCode = Code.HeadersCode.empty,
-                      inCode = Code.InCode("Unit"),
-                      outCodes = Nil,
-                      errorsCode = Nil,
-                      authTypeCode = None,
-                    ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with long path parameter") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users" / long("userId"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("get") ->
-                    Code.EndpointCode(
-                      Method.GET,
-                      Code.PathPatternCode(segments =
-                        List(
-                          Code.PathSegmentCode("api"),
-                          Code.PathSegmentCode("v1"),
-                          Code.PathSegmentCode("users"),
-                          Code.PathSegmentCode("userId", Code.CodecType.Long),
-                        ),
-                      ),
-                      queryParamsCode = Set.empty,
-                      headersCode = Code.HeadersCode.empty,
-                      inCode = Code.InCode("Unit"),
-                      outCodes = Nil,
-                      errorsCode = Nil,
-                      authTypeCode = None,
-                    ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with uuid path parameter") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users" / uuid("userId"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("get") ->
-                    Code.EndpointCode(
-                      Method.GET,
-                      Code.PathPatternCode(segments =
-                        List(
-                          Code.PathSegmentCode("api"),
-                          Code.PathSegmentCode("v1"),
-                          Code.PathSegmentCode("users"),
-                          Code.PathSegmentCode("userId", Code.CodecType.UUID),
-                        ),
-                      ),
-                      queryParamsCode = Set.empty,
-                      headersCode = Code.HeadersCode.empty,
-                      inCode = Code.InCode("Unit"),
-                      outCodes = Nil,
-                      errorsCode = Nil,
-                      authTypeCode = None,
-                    ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with boolean path parameter") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users" / boolean("userId"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("get") ->
-                    Code.EndpointCode(
-                      Method.GET,
-                      Code.PathPatternCode(segments =
-                        List(
-                          Code.PathSegmentCode("api"),
-                          Code.PathSegmentCode("v1"),
-                          Code.PathSegmentCode("users"),
-                          Code.PathSegmentCode("userId", Code.CodecType.Boolean),
-                        ),
-                      ),
-                      queryParamsCode = Set.empty,
-                      headersCode = Code.HeadersCode.empty,
-                      inCode = Code.InCode("Unit"),
-                      outCodes = Nil,
-                      errorsCode = Nil,
-                      authTypeCode = None,
-                    ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with accept header") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").header(HeaderCodec.accept)
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode(List(Code.HeaderCode("accept"))),
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with accept and content-type headers") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users")
-            .header(HeaderCodec.accept)
-            .header(HeaderCodec.contentType)
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode(List(Code.HeaderCode("accept"), Code.HeaderCode("content-type"))),
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with accept and content-type headers and query parameters") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users")
-            .header(HeaderCodec.accept)
-            .header(HeaderCodec.contentType)
-            .query(HttpCodec.query[Int]("limit"))
-            .query(HttpCodec.query[String]("name"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set(
-                      Code.QueryParamCode("limit", Code.CodecType.Int),
-                      Code.QueryParamCode("name", Code.CodecType.String),
-                    ),
-                    headersCode = Code.HeadersCode(List(Code.HeaderCode("accept"), Code.HeaderCode("content-type"))),
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test(
-          "empty request and response with accept and content-type headers and query parameters and path parameters",
-        ) {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users" / int("userId"))
-            .header(HeaderCodec.accept)
-            .header(HeaderCodec.contentType)
-            .query(HttpCodec.query[Int]("limit"))
-            .query(HttpCodec.query[String]("name"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(
-                        Code.PathSegmentCode("api"),
-                        Code.PathSegmentCode("v1"),
-                        Code.PathSegmentCode("users"),
-                        Code.PathSegmentCode("userId", Code.CodecType.Int),
-                      ),
-                    ),
-                    queryParamsCode = Set(
-                      Code.QueryParamCode("limit", Code.CodecType.Int),
-                      Code.QueryParamCode("name", Code.CodecType.String),
-                    ),
-                    headersCode = Code.HeadersCode(List(Code.HeaderCode("accept"), Code.HeaderCode("content-type"))),
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with array query parameters") {
-          val openapiJson = """{
-            "openapi": "3.0.3",
-            "info": { "title": "Test", "version": "1.0" },
-            "paths": {
-              "/api/v1/users": {
-                "get": {
-                  "parameters": [
-                    {
-                      "name": "tags",
-                      "in": "query",
-                      "schema": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                      }
-                    },
-                    {
-                      "name": "ids",
-                      "in": "query",
-                      "schema": {
-                        "type": "array",
-                        "items": { "type": "integer", "format": "int32" }
-                      }
-                    }
-                  ],
-                  "responses": { "200": { "description": "Success" } }
-                }
-              }
-            }
-          }"""
-          val openAPI     = OpenAPI.fromJson(openapiJson).toOption.get
-          val scala       = EndpointGen.fromOpenAPI(openAPI)
-          val expected    = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set(
-                      Code.QueryParamCode("tags", Code.CodecType.SeqOf(Code.CodecType.String, nonEmpty = false)),
-                      Code.QueryParamCode("ids", Code.CodecType.SeqOf(Code.CodecType.Int, nonEmpty = false)),
-                    ),
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = List(Code.OutCode.json("Unit", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("empty request and response with non-empty array query parameters") {
-          val openapiJson = """{
-            "openapi": "3.0.3",
-            "info": { "title": "Test", "version": "1.0" },
-            "paths": {
-              "/api/v1/users": {
-                "get": {
-                  "parameters": [
-                    {
-                      "name": "tags",
-                      "in": "query",
-                      "schema": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1
-                      }
-                    }
-                  ],
-                  "responses": { "200": { "description": "Success" } }
-                }
-              }
-            }
-          }"""
-          val openAPI     = OpenAPI.fromJson(openapiJson).toOption.get
-          val scala       = EndpointGen.fromOpenAPI(openAPI)
-          val expected    = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set(
-                      Code.QueryParamCode("tags", Code.CodecType.SeqOf(Code.CodecType.String, nonEmpty = true)),
-                    ),
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = List(Code.OutCode.json("Unit", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("request body and empty response") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users").in[User]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("User"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("request body and empty response with int path parameter") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users" / int("userId")).in[User]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(
-                        Code.PathSegmentCode("api"),
-                        Code.PathSegmentCode("v1"),
-                        Code.PathSegmentCode("users"),
-                        Code.PathSegmentCode("userId", Code.CodecType.Int),
-                      ),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("User"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("request body and empty response with path parameter and query parameters") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users" / int("userId"))
-            .in[User]
-            .query(HttpCodec.query[Int]("limit"))
-            .query(HttpCodec.query[String]("name"))
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(
-                        Code.PathSegmentCode("api"),
-                        Code.PathSegmentCode("v1"),
-                        Code.PathSegmentCode("users"),
-                        Code.PathSegmentCode("userId", Code.CodecType.Int),
-                      ),
-                    ),
-                    queryParamsCode = Set(
-                      Code.QueryParamCode("limit", Code.CodecType.Int),
-                      Code.QueryParamCode("name", Code.CodecType.String),
-                    ),
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("User"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("request body and empty response with path parameter and query parameters and headers") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users" / int("userId"))
-            .in[User]
-            .query(HttpCodec.query[Int]("limit"))
-            .query(HttpCodec.query[String]("name"))
-            .header(HeaderCodec.accept)
-            .header(HeaderCodec.contentType)
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "users", "UserId.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "UserId",
-                Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(
-                        Code.PathSegmentCode("api"),
-                        Code.PathSegmentCode("v1"),
-                        Code.PathSegmentCode("users"),
-                        Code.PathSegmentCode("userId", Code.CodecType.Int),
-                      ),
-                    ),
-                    queryParamsCode = Set(
-                      Code.QueryParamCode("limit", Code.CodecType.Int),
-                      Code.QueryParamCode("name", Code.CodecType.String),
-                    ),
-                    headersCode = Code.HeadersCode(List(Code.HeaderCode("accept"), Code.HeaderCode("content-type"))),
-                    inCode = Code.InCode("User"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("response and empty request") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[User]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          println(openAPI.toJsonPretty)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = List(Code.OutCode.json("User", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("seq request") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").in[Chunk[User]]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._"), Code.Import("zio.Chunk")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Chunk[User]"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("seq response") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[Chunk[User]]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._"), Code.Import("zio.Chunk")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = List(Code.OutCode.json("Chunk[User]", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("endpoints with overlapping prefix") {
-          val endpoint1 = Endpoint(Method.GET / "api" / "v1" / "users")
-          val endpoint2 = Endpoint(Method.GET / "api" / "v1" / "users" / "info")
-          val openAPI   = OpenAPIGen.fromEndpoints(endpoint1, endpoint2)
-          val scala     = EndpointGen.fromOpenAPI(openAPI)
-          val expected1 = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          val expected2 = Code.File(
-            List("api", "v1", "users", "Info.scala"),
-            pkgPath = List("api", "v1", "users"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Info",
-                Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(
-                        Code.PathSegmentCode("api"),
-                        Code.PathSegmentCode("v1"),
-                        Code.PathSegmentCode("users"),
-                        Code.PathSegmentCode("info"),
-                      ),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.toSet == Set(expected1, expected2))
-        },
-      ),
-      suite("data gen spec")(
-        test("generates case class, companion object and schema") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[User]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("component", "User.scala"),
-            pkgPath = List("component"),
-            imports = List(Code.Import(name = "zio.schema._")),
-            objects = List.empty,
-            caseClasses = List(
-              Code.CaseClass(
-                "User",
-                fields = List(
-                  Code.Field("id", Code.Primitive.ScalaInt),
-                  Code.Field("name", Code.Primitive.ScalaString),
-                ),
-                companionObject = Some(Code.Object.schemaCompanion("User")),
-                mixins = Nil,
-              ),
-            ),
-            Nil,
-          )
-          assertTrue(scala.files.tail.head == expected)
-        },
-        test("generates simple enum and schema") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[Direction]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("component", "Direction.scala"),
-            pkgPath = List("component"),
-            imports = List(Code.Import(name = "zio.schema._")),
-            objects = List.empty,
-            caseClasses = List.empty,
-            enums = List(
-              Code.Enum(
-                "Direction",
-                List(
-                  Code.CaseClass("North", Nil),
-                  Code.CaseClass("South", Nil),
-                  Code.CaseClass("East", Nil),
-                  Code.CaseClass("West", Nil),
-                ),
-                schema = true,
-              ),
-            ),
-          )
-          assertTrue(scala.files.tail.head == expected)
-        },
-        test("generates enum with values and schema") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[Payment]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("component", "Payment.scala"),
-            pkgPath = List("component"),
-            imports = List(
-              Code.Import(name = "zio.schema._"),
-              Code.Import(name = "zio.schema.annotation._"),
-            ),
-            objects = List.empty,
-            caseClasses = List.empty,
-            enums = List(
-              Code.Enum(
-                name = "Payment",
-                cases = List(
-                  Code.CaseClass(
-                    "Card",
-                    fields = List(
-                      Code.Field("number", Code.Primitive.ScalaString),
-                      Code.Field("cvv", Code.Primitive.ScalaString),
-                    ),
-                    companionObject = Some(Code.Object.schemaCompanion("Card")),
-                    mixins = Nil,
-                  ),
-                  Code.CaseClass(
-                    "Cash",
-                    fields = List(
-                      Code.Field("amount", Code.Primitive.ScalaInt),
-                    ),
-                    companionObject = Some(Code.Object.schemaCompanion("Cash")),
-                    mixins = Nil,
-                  ),
-                ),
-                caseNames = List("Card", "cash"),
-                schema = true,
-              ),
-            ),
-          )
-          assertTrue(scala.files.last == expected)
-        },
-        test("generates enum with values and schema with named discriminator") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[PaymentNamedDiscriminator]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("component", "PaymentNamedDiscriminator.scala"),
-            pkgPath = List("component"),
-            imports = List(
-              Code.Import(name = "zio.schema._"),
-              Code.Import(name = "zio.schema.annotation._"),
-            ),
-            objects = List.empty,
-            caseClasses = List.empty,
-            enums = List(
-              Code.Enum(
-                name = "PaymentNamedDiscriminator",
-                cases = List(
-                  Code.CaseClass(
-                    "Card",
-                    fields = List(
-                      Code.Field("number", Code.Primitive.ScalaString),
-                      Code.Field("cvv", Code.Primitive.ScalaString),
-                    ),
-                    companionObject = Some(Code.Object.schemaCompanion("Card")),
-                    mixins = List("PaymentNamedDiscriminator"),
-                  ),
-                  Code.CaseClass(
-                    "Cash",
-                    fields = List(
-                      Code.Field("amount", Code.Primitive.ScalaInt),
-                    ),
-                    companionObject = Some(Code.Object.schemaCompanion("Cash")),
-                    mixins = List("PaymentNamedDiscriminator"),
-                  ),
-                ),
-                caseNames = List("Card", "cash"),
-                discriminator = Some("type"),
-                noDiscriminator = false,
-                schema = true,
-              ),
-            ),
-          )
-          assertTrue(scala.files.last == expected)
-        },
-        test("generates enum with values and schema with no discriminator") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[PaymentNoDiscriminator]
-          val openAPI  = OpenAPIGen.fromEndpoints(endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("component", "PaymentNoDiscriminator.scala"),
-            pkgPath = List("component"),
-            imports = List(
-              Code.Import(name = "zio.schema._"),
-              Code.Import(name = "zio.schema.annotation._"),
-            ),
-            objects = List.empty,
-            caseClasses = List.empty,
-            enums = List(
-              Code.Enum(
-                name = "PaymentNoDiscriminator",
-                cases = List(
-                  Code.CaseClass(
-                    "Card",
-                    fields = List(
-                      Code.Field("number", Code.Primitive.ScalaString),
-                      Code.Field("cvv", Code.Primitive.ScalaString),
-                    ),
-                    companionObject = Some(Code.Object.schemaCompanion("Card")),
-                    mixins = List("PaymentNoDiscriminator"),
-                  ),
-                  Code.CaseClass(
-                    "Cash",
-                    fields = List(
-                      Code.Field("amount", Code.Primitive.ScalaInt),
-                    ),
-                    companionObject = Some(Code.Object.schemaCompanion("Cash")),
-                    mixins = List("PaymentNoDiscriminator"),
-                  ),
-                ),
-                caseNames = Nil,
-                discriminator = None,
-                noDiscriminator = true,
-                schema = true,
-              ),
-            ),
-          )
-          assertTrue(scala.files.last == expected)
-        },
-        test("generates case class for request with inlined schema") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users").in[User]
-          val openAPI  = OpenAPIGen.fromEndpoints("", "", Inline, endpoint).copy(components = None)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val fields   = List(
-            Code.Field("id", Code.Primitive.ScalaInt),
-            Code.Field("name", Code.Primitive.ScalaString),
-          )
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._"), Code.Import.Absolute("zio.schema._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                extensions = Nil,
-                schema = None,
-                endpoints = Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("POST.RequestBody"),
-                    outCodes = Nil,
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-                objects = List(
-                  Code.Object(
-                    "POST",
-                    extensions = Nil,
-                    schema = None,
-                    endpoints = Map.empty,
-                    objects = Nil,
-                    caseClasses = List(
-                      Code.CaseClass(
-                        "RequestBody",
-                        fields = fields,
-                        companionObject = Some(Code.Object.schemaCompanion("RequestBody")),
-                        mixins = Nil,
-                      ),
-                    ),
-                    enums = Nil,
-                  ),
-                ),
-                caseClasses = Nil,
-                enums = Nil,
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
+    suite("openapi.EndpointGen")(
+      test("parses invalid JSON and report a decode error") {
+        val badJson   = EndpointGen.fromOpenAPI("{ definitely not json")
+        val badDecode = EndpointGen.fromOpenAPI("""{"openapi":"3.1.0"}""")
+        assertTrue(
+          badJson.isLeft,
+          badJson.swap.toOption.get.nonEmpty,
+          badDecode.isLeft,
+          badDecode.swap.toOption.get.nonEmpty,
+        )
+      },
+      test("generates v4 blocks endpoints and component schemas from the petstore fixture") {
+        val rendered = render(resource("/openapi/petstore_mini.json"))
 
-          assertTrue(scala.files.head == expected)
-        },
-        test("generates case class for response with inlined schema") {
-          val endpoint = Endpoint(Method.GET / "api" / "v1" / "users").out[User]
-          val openAPI  = OpenAPIGen.fromEndpoints("", "", Inline, endpoint).copy(components = None)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val fields   = List(
-            Code.Field("id", Code.Primitive.ScalaInt),
-            Code.Field("name", Code.Primitive.ScalaString),
-          )
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                extensions = Nil,
-                schema = None,
-                endpoints = Map(
-                  Code.Field("get") -> Code.EndpointCode(
-                    Method.GET,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Unit"),
-                    outCodes = List(Code.OutCode.json("GET.ResponseBody", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-                objects = List(
-                  Code.Object(
-                    "GET",
-                    extensions = Nil,
-                    schema = None,
-                    endpoints = Map.empty,
-                    objects = Nil,
-                    caseClasses = List(
-                      Code.CaseClass(
-                        "ResponseBody",
-                        fields = fields,
-                        companionObject = Some(Code.Object.schemaCompanion("ResponseBody")),
-                        mixins = Nil,
-                      ),
-                    ),
-                    enums = Nil,
-                  ),
-                ),
-                caseClasses = Nil,
-                enums = Nil,
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
+        val expectedKeys = Set(
+          "api/v1/pets/PetId.scala",
+          "api/v1/Pets.scala",
+          "component/ApiError.scala",
+          "component/CreatePet.scala",
+          "component/Pet.scala",
+          "component/PetStatus.scala",
+        )
 
-          assertTrue(scala.files.head == expected)
-        },
-        test("generates case class for request and response with inlined schema") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users").in[User].out[User]
-          val openAPI  = OpenAPIGen.fromEndpoints("", "", Inline, endpoint).copy(components = None)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val fields   = List(
-            Code.Field("id", Code.Primitive.ScalaInt),
-            Code.Field("name", Code.Primitive.ScalaString),
-          )
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._"), Code.Import.Absolute("zio.schema._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                extensions = Nil,
-                schema = None,
-                endpoints = Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("POST.RequestBody"),
-                    outCodes = List(Code.OutCode.json("POST.ResponseBody", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-                objects = List(
-                  Code.Object(
-                    "POST",
-                    extensions = Nil,
-                    schema = None,
-                    endpoints = Map.empty,
-                    objects = Nil,
-                    caseClasses = List(
-                      Code.CaseClass(
-                        "RequestBody",
-                        fields = fields,
-                        companionObject = Some(Code.Object.schemaCompanion("RequestBody")),
-                        mixins = Nil,
-                      ),
-                      Code.CaseClass(
-                        "ResponseBody",
-                        fields = fields,
-                        companionObject = Some(Code.Object.schemaCompanion("ResponseBody")),
-                        mixins = Nil,
-                      ),
-                    ),
-                    enums = Nil,
-                  ),
-                ),
-                caseClasses = Nil,
-                enums = Nil,
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
+        val pet    = rendered("component/Pet.scala")
+        val petId  = rendered("api/v1/pets/PetId.scala")
+        val pets   = rendered("api/v1/Pets.scala")
+        val status = rendered("component/PetStatus.scala")
 
-          assertTrue(scala.files.head == expected)
-        },
-        test("generates case class for response with compact schema") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "data").out[Chunk[Data]](status = Status.Ok)
-          assertTrue(OpenAPIGen.fromEndpoints("", "", Compact, endpoint).components.get.schemas.size == 4)
-        },
-        test("generates openapi without empty request body when there are optional query params") {
-          val name: HttpCodec[Query, String]     =
-            HttpCodec.query[String]("name").annotate(Metadata.Documented(Doc.p("the name"))).examples("name" -> "bla")
-          val age: HttpCodec[Query, Option[Int]] =
-            HttpCodec.query[Int]("age").annotate(Metadata.Documented(Doc.p("the age"))).examples("age" -> 80).optional
-          val endpoint                           =
-            Endpoint(GET / "example").query(name ++ age).out[Unit](Status.Ok).outError[String](Status.BadRequest) ?? Doc
-              .p("Example GET endpoint")
-          val result                             = OpenAPIGen.fromEndpoints("", "", Compact, endpoint)
-          val path                               = OpenAPI.Path.fromString("/example").get
-          val pathItemGetMethod                  = result.paths(path).get.get
-          assertTrue(pathItemGetMethod.requestBody.isEmpty)
-        },
-        test("generates case class with seq field for request") {
-          val endpoint = Endpoint(Method.POST / "api" / "v1" / "users").in[UserNameArray].out[User]
-          val openAPI  = OpenAPIGen.fromEndpoints("", "", endpoint)
-          val scala    = EndpointGen.fromOpenAPI(openAPI)
-          val expected = Code.File(
-            List("api", "v1", "Users.scala"),
-            pkgPath = List("api", "v1"),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Users",
-                extensions = Nil,
-                schema = None,
-                endpoints = Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments =
-                      List(Code.PathSegmentCode("api"), Code.PathSegmentCode("v1"), Code.PathSegmentCode("users")),
-                    ),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("UserNameArray"),
-                    outCodes = List(Code.OutCode.json("User", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-                objects = Nil,
-                caseClasses = Nil,
-                enums = Nil,
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("generates code from openapi with examples") {
-          val openapiJson = """{
-                              |  "openapi": "3.0.3",
-                              |  "info": {
-                              |    "title": "Example",
-                              |    "description": "Example API documentation",
-                              |    "version": "1.0.0"
-                              |  },
-                              |  "paths": {
-                              |    "/foo": {
-                              |      "post": {
-                              |        "requestBody": {
-                              |          "content": {
-                              |            "application/json": {
-                              |              "schema": {
-                              |                "$ref": "#/components/schemas/Bar"
-                              |              }
-                              |            }
-                              |          }
-                              |        },
-                              |        "responses": {
-                              |          "200": {
-                              |            "description": "Success"
-                              |          }
-                              |        }
-                              |      }
-                              |    }
-                              |  },
-                              |  "components": {
-                              |    "schemas": {
-                              |      "Bar": {
-                              |        "type": "object",
-                              |        "properties": {
-                              |          "stringField": {
-                              |            "type": "string",
-                              |            "example": "abc"
-                              |          }
-                              |        }
-                              |      }
-                              |    }
-                              |  }
-                              |}
-  """.stripMargin
-          val openAPI     = OpenAPI.fromJson(openapiJson).toOption.get
-          val scala       = EndpointGen.fromOpenAPI(openAPI)
-          val expected    = Code.File(
-            List("", "Foo.scala"),
-            pkgPath = List(""),
-            imports = List(Code.Import.FromBase(path = "component._")),
-            objects = List(
-              Code.Object(
-                "Foo",
-                extensions = Nil,
-                schema = None,
-                endpoints = Map(
-                  Code.Field("post") -> Code.EndpointCode(
-                    Method.POST,
-                    Code.PathPatternCode(segments = List(Code.PathSegmentCode("foo"))),
-                    queryParamsCode = Set.empty,
-                    headersCode = Code.HeadersCode.empty,
-                    inCode = Code.InCode("Bar"),
-                    outCodes = List(Code.OutCode.json("Unit", Status.Ok)),
-                    errorsCode = Nil,
-                    authTypeCode = None,
-                  ),
-                ),
-                objects = Nil,
-                caseClasses = Nil,
-                enums = Nil,
-              ),
-            ),
-            caseClasses = Nil,
-            enums = Nil,
-          )
-          assertTrue(scala.files.head == expected)
-        },
-        test("generates code for oneOf schemas read from json") {
-          val openapiJson = """
-                              |{
-                              |  "openapi": "3.0.3",
-                              |  "info": {
-                              |    "title": "Example",
-                              |    "description": "Example API documentation",
-                              |    "version": "1.0.0"
-                              |  },
-                              |  "paths": {
-                              |    "/foo": {
-                              |      "post": {
-                              |        "requestBody": {
-                              |          "content": {
-                              |            "application/json": {
-                              |              "schema": {
-                              |                "$ref": "#/components/schemas/Bar"
-                              |              }
-                              |            }
-                              |          }
-                              |        },
-                              |        "responses": {
-                              |          "200": {
-                              |            "description": "Success"
-                              |          }
-                              |        }
-                              |      }
-                              |    }
-                              |  },
-                              |  "components": {
-                              |    "schemas": {
-                              |      "Bar": {
-                              |        "type": "object",
-                              |        "properties": {
-                              |          "field": {
-                              |            "oneOf": [
-                              |              {
-                              |                "$ref": "#/components/schemas/Baz"
-                              |              },
-                              |              {
-                              |                "$ref": "#/components/schemas/Qux"
-                              |              }
-                              |            ]
-                              |          }
-                              |        }
-                              |      },
-                              |      "Baz": {
-                              |        "type": "object",
-                              |        "properties": {
-                              |          "stringField": {
-                              |            "type": "string"
-                              |          }
-                              |        }
-                              |      },
-                              |      "Qux": {
-                              |        "type": "object",
-                              |        "properties": {
-                              |          "stringField": {
-                              |            "type": "string"
-                              |          }
-                              |        }
-                              |      }
-                              |    }
-                              |  }
-                              |} """.stripMargin
+        assertTrue(
+          rendered.keySet == expectedKeys,
+          pet.contains("package test.component"),
+          pet.contains("import zio.blocks.schema.*"),
+          pet.contains("case class Pet("),
+          pet.contains("id: Long"),
+          pet.contains("name: String"),
+          pet.contains("pet_age: Option[Int]"),
+          pet.contains("status: PetStatus"),
+          pet.contains("tags: Option[Chunk[String]]"),
+          pet.contains("implicit val schema: Schema[Pet] = Schema.derived"),
+          status.contains("sealed trait PetStatus"),
+          status.contains("object PetStatus"),
+          status.contains("""@Modifier.rename("available")"""),
+          petId.contains("package test.api.v1.pets"),
+          petId.contains("import test.component._"),
+          petId.contains("object PetId"),
+          petId.contains("val getPet ="),
+          petId.contains(
+            """RoutePattern(Method.GET, PathCodec("api/v1/pets") / PathCodec.int("petId"))""",
+          ),
+          petId.contains(""".query("limit", Schema[Int])"""),
+          petId.contains(""".header("x-trace", Schema[String])"""),
+          petId.contains(
+            """.out(Status.fromInt(200), MediaType("application", "json"), Schema[Pet])""",
+          ),
+          petId.contains(
+            """.outError(Status.fromInt(404), MediaType("application", "json"), Schema[ApiError])""",
+          ),
+          petId.contains(".auth(AuthType.Bearer)"),
+          petId.contains("/** Get a pet */"),
+          pets.contains("package test.api.v1"),
+          pets.contains("val createPet ="),
+          pets.contains("""RoutePattern(Method.POST, PathCodec("api/v1/pets"))"""),
+          pets.contains(""".in(MediaType("application", "json"), Schema[CreatePet])"""),
+          pets.contains(""".out(Status.fromInt(201), MediaType("application", "json"), Schema[Pet])"""),
+        )
+      },
+      test("normalizes field names and preserves original names with Modifier.rename") {
+        val config   = Config.default.copy(
+          fieldNamesNormalization = NormalizeFields(enableAutomatic = true, manualOverrides = Map.empty),
+        )
+        val rendered = render(resource("/openapi/petstore_mini.json"), config)
+        val pet      = rendered("component/Pet.scala")
 
-          val openAPI = OpenAPI.fromJson(openapiJson).toOption.get
-          val scala   = EndpointGen.fromOpenAPI(openAPI)
+        assertTrue(
+          pet.contains("""@Modifier.rename("pet_age")"""),
+          pet.contains("petAge: Option[Int]"),
+          pet.contains("import zio.blocks.schema.Modifier"),
+        )
+      },
+      test("handles inline object request/response schemas with nested case classes") {
+        val rendered = render(resource("/inline_schema.json"))
+        val endpoint = rendered("api/v1/Users.scala")
 
-          val expected = Code.File(
-            path = List("component", "Bar.scala"),
-            pkgPath = List("component"),
-            imports = List(Code.Import.Absolute(path = "zio.schema._")),
-            objects = Nil,
-            caseClasses = List(
-              Code.CaseClass(
-                name = "Bar",
-                fields = List(
-                  Code.Field(
-                    name = "field",
-                    fieldType = Opt(
-                      elementType = Code.ScalaType.Or(
-                        Code.TypeRef("Baz"),
-                        Code.TypeRef("Qux"),
-                      ),
-                    ),
-                  ),
-                ),
-                companionObject = Some(
-                  Code.Object(
-                    extensions = Nil,
-                    name = "Bar",
-                    schema = Some(Code.Object.SchemaCode.DeriveSchemaGen),
-                    endpoints = Map(
-                    ),
-                    objects = Nil,
-                    caseClasses = Nil,
-                    enums = Nil,
-                  ),
-                ),
-                mixins = Nil,
-              ),
-            ),
-            enums = Nil,
-          )
+        assertTrue(
+          rendered.contains("api/v1/Users.scala"),
+          endpoint.contains("package test.api.v1"),
+          endpoint.contains("object Users"),
+          endpoint.contains("case class RequestBody("),
+          endpoint.contains("case class Response200("),
+          endpoint.contains("""RoutePattern(Method.POST, PathCodec("api/v1/users"))"""),
+          endpoint.contains(""".in(MediaType("application", "json"), Schema[RequestBody])"""),
+          endpoint.contains(""".out(Status.fromInt(200), MediaType("application", "json"), Schema[Response200])"""),
+          endpoint.contains("implicit val schema: Schema[RequestBody] = Schema.derived"),
+        )
+      },
+      test("matches golden fixtures for the petstore OpenAPI document") {
+        val rendered = render(resource("/openapi/petstore_mini.json"))
+        val golden   = rendered.keys.map(path => path -> resource(s"/golden/openapi/$path")).toMap
+        assertTrue(
+          rendered.nonEmpty,
+          rendered == golden,
+        )
+      },
+      test("is deterministic across repeated generation") {
+        val json      = resource("/openapi/petstore_mini.json")
+        val first     = render(json)
+        val second    = render(json)
+        val viaString = EndpointGen.generateString(json, Config.default, "test")
+        assertTrue(
+          first == second,
+          viaString == Right(first),
+        )
+      },
+      test("reports malformed OpenAPI constructs with descriptive errors") {
+        val missingPathParam =
+          """{
+            |"openapi":"3.1.0",
+            |"info":{"title":"Bad","version":"1"},
+            |"paths":{"/pets/{id}":{"get":{"responses":{"200":{"description":"ok"}}}}}
+            |}""".stripMargin
+        val badRef           =
+          """{
+            |"openapi":"3.1.0",
+            |"info":{"title":"Bad","version":"1"},
+            |"paths":{"/pets":{"get":{"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Missing"}}}}}}}}
+            |}""".stripMargin
 
-          assertTrue(scala.files.tail.head == expected)
-        },
-      ),
+        val missing = EndpointGen.fromOpenAPI(missingPathParam)
+        val refErr  = EndpointGen.fromOpenAPI(badRef)
+
+        assertTrue(
+          missing.isLeft,
+          missing.swap.toOption.exists(_.contains("Path parameter 'id'")),
+          refErr.isLeft,
+          refErr.swap.toOption.exists(_.contains("Unsupported schema reference")),
+        )
+      },
+      test("generates sealed-trait unions, merges allOf and resolves request body refs") {
+        val json            =
+          """{
+            |"openapi":"3.1.0",
+            |"info":{"title":"Unions","version":"1"},
+            |"paths":{
+            |  "/animals":{
+            |    "get":{
+            |      "operationId":"listAnimals",
+            |      "responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Animal"}}}}}
+            |    }
+            |  },
+            |  "/chained":{
+            |    "post":{
+            |      "operationId":"createChained",
+            |      "requestBody":{"$ref":"#/components/requestBodies/ChainedBody"},
+            |      "responses":{"204":{"description":"no content"}}
+            |    }
+            |  }
+            |},
+            |"components":{
+            |  "schemas":{
+            |    "Cat":{"type":"object","required":["meow"],"properties":{"meow":{"type":"string"}}},
+            |    "Dog":{"type":"object","required":["bark"],"properties":{"bark":{"type":"integer","format":"int32"}}},
+            |    "Animal":{"oneOf":[{"$ref":"#/components/schemas/Cat"},{"$ref":"#/components/schemas/Dog"}]},
+            |    "Base":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}},
+            |    "Chained":{"allOf":[{"$ref":"#/components/schemas/Base"},{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}]}
+            |  },
+            |  "requestBodies":{
+            |    "ChainedBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Chained"}}}}
+            |  }
+            |}
+            |}""".stripMargin
+        val rendered        = render(json)
+        val animal          = rendered.getOrElse("component/Animal.scala", "")
+        val chained         = rendered.getOrElse("component/Chained.scala", "")
+        val chainedEndpoint = rendered.getOrElse("Chained.scala", "")
+        val animals         = rendered.getOrElse("Animals.scala", "")
+
+        assertTrue(
+          !rendered.contains("component/Cat.scala"),
+          !rendered.contains("component/Dog.scala"),
+          animal.contains("sealed trait Animal"),
+          animal.contains("case class Cat("),
+          animal.contains("case class Dog("),
+          animal.contains("meow: String"),
+          animal.contains("bark: Int"),
+          chained.contains("case class Chained("),
+          chained.contains("id: String"),
+          chained.contains("name: String"),
+          chainedEndpoint.contains(""".in(MediaType("application", "json"), Schema[Chained])"""),
+          chainedEndpoint.contains(""".out(Status.fromInt(204), Schema[Unit])"""),
+          animals.contains(""".out(Status.fromInt(200), MediaType("application", "json"), Schema[Animal])"""),
+        )
+      },
+      test("maps API key header security to custom blocks auth") {
+        val json     =
+          """{
+            |"openapi":"3.1.0",
+            |"info":{"title":"Secure","version":"1"},
+            |"paths":{"/secure":{"get":{"operationId":"secure","responses":{"200":{"description":"ok"}},"security":[{"ApiKey":[]}]}}},
+            |"components":{"securitySchemes":{"ApiKey":{"type":"apiKey","name":"X-API-Key","in":"header"}}}
+            |}""".stripMargin
+        val rendered = render(json)
+        val secure   = rendered("Secure.scala")
+        assertTrue(
+          secure.contains(
+            """.auth(AuthType.Custom(HttpCodec.requestHeader[String]("X-API-Key", Schema[String])))""",
+          ),
+        )
+      },
+      test("honors stringFormatTypes overrides and rejects blank entries") {
+        val json   =
+          """{
+            |"openapi":"3.1.0",
+            |"info":{"title":"Formats","version":"1"},
+            |"paths":{"/x":{"get":{"operationId":"x","responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Thing"}}}}}}}},
+            |"components":{"schemas":{"Thing":{"type":"object","required":["id"],"properties":{"id":{"type":"string","format":"custom-id"}}}}}
+            |}""".stripMargin
+        val config = Config.default.copy(stringFormatTypes = Map("custom-id" -> "java.time.OffsetDateTime"))
+        val thing  = render(json, config).getOrElse("component/Thing.scala", "")
+        val blank  = EndpointGen.fromOpenAPI(json, Config.default.copy(stringFormatTypes = Map("custom-id" -> "  ")))
+        assertTrue(
+          thing.contains("id: java.time.OffsetDateTime"),
+          blank.isLeft,
+          blank.swap.toOption.exists(_.contains("stringFormatTypes")),
+        )
+      },
+      test("rejects OpenAPI range response keys instead of silently dropping them") {
+        def doc(key: String): String =
+          s"""{
+             |"openapi":"3.1.0",
+             |"info":{"title":"Ranges","version":"1"},
+             |"paths":{"/x":{"get":{"operationId":"x","responses":{"$key":{"description":"ok"}}}}}
+             |}""".stripMargin
+        val twoXX                    = EndpointGen.fromOpenAPI(doc("2XX"))
+        val fourXX                   = EndpointGen.fromOpenAPI(doc("4XX"))
+        assertTrue(
+          twoXX.isLeft,
+          twoXX.swap.toOption.exists(_.contains("range response key '2XX'")),
+          fourXX.isLeft,
+          fourXX.swap.toOption.exists(_.contains("range response key '4XX'")),
+        )
+      },
+      test("maps OpenAPI default responses to the runtime default error status 400") {
+        val json     =
+          """{
+            |"openapi":"3.1.0",
+            |"info":{"title":"Default","version":"1"},
+            |"paths":{"/x":{"get":{"operationId":"x","responses":{"200":{"description":"ok"},"default":{"description":"error","content":{"application/json":{"schema":{"type":"string"}}}}}}}}
+            |}""".stripMargin
+        val rendered = render(json)
+        val endpoint = rendered.getOrElse("X.scala", "")
+        assertTrue(
+          endpoint.contains(""".outError(Status.fromInt(400), MediaType("application", "json"), Schema[String])"""),
+          !endpoint.contains("""Status.fromInt(500)"""),
+        )
+      },
     )
-
 }
