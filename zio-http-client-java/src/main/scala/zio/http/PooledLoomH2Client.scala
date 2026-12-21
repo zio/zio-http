@@ -40,16 +40,18 @@ import scala.util.control.NonFatal
  *     socket; the connection is evicted, never repooled;
  *   - server GOAWAY / server-side close / timeouts poison the connection: it is
  *     evicted on first observation and never handed out again (no black-hole
- *     reuse). Failures before the request HEADERS flush retry once on a fresh
- *     connection (the server never saw the request); anything later propagates -
- *     no retry policy beyond pool mechanics.
+ *     reuse). Failures before the request is committed (before the first DATA
+ *     flush, or before HEADERS+END_STREAM for a bodyless request) retry once on
+ *     a fresh connection; once any DATA is sent failures propagate - no retry
+ *     policy beyond pool mechanics.
  *
- * Asymmetry (deliberate): request upload stays fully buffered (`Body.toArray`,
- * T14 semantics); response download streams frame-by-frame through a
- * lazily-pulled [[Body]] (one 16 KiB carry buffer live at a time). The pool
- * slot stays checked out until the lazy body is fully consumed (or the exchange
- * is cancelled / fails): abandoning a body pins its connection until the socket
- * deadline fires, so always consume or cancel.
+ * Request upload and response download are symmetric in shape: request bodies
+ * are pulled frame-by-frame from the body stream under send-window credit, and
+ * responses stream through a lazily-pulled [[Body]] (one 16 KiB carry buffer
+ * live at a time). The pool slot stays checked out until the lazy response body
+ * is fully consumed (or the exchange is cancelled / fails): abandoning a body
+ * pins its connection until the socket deadline fires, so always consume or
+ * cancel.
  *
  * TLS mirrors [[LoomH2ClientDriver]]: `h2` negotiates into the pool; an
  * `http/1.1` outcome delegates one-shot to the JDK h1.1 leg under
@@ -520,6 +522,7 @@ final class PooledLoomH2Client private (
         clampMillis(config.effectiveRequestTimeout.toMillis),
         streamTimeoutMillis,
         cancelled,
+        config.maxResponseBodySize,
       )
       hook = exchange.cancel
       if (cancelled.get()) {
