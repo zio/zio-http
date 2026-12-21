@@ -50,6 +50,7 @@ object ClientConfigSpec extends ZIOSpecDefault {
           headers = Map("X-Proxy-Trace" -> "on"),
         ),
       ),
+      responseDecompression = ResponseDecompression.Strict(maxDecompressedSize = 8192L),
     )
 
   /** True only when `thunk` fails fast with IllegalArgumentException. */
@@ -98,6 +99,9 @@ object ClientConfigSpec extends ZIOSpecDefault {
       test("proxy defaults to None (direct connections)") {
         assertTrue(ClientConfig().proxy.isEmpty)
       },
+      test("responseDecompression defaults to Disabled") {
+        assertTrue(ClientConfig().responseDecompression == ResponseDecompression.Disabled)
+      },
     ),
     suite("Schema round-trip")(
       test("fully-populated ClientConfig survives toDynamicValue/fromDynamicValue") {
@@ -143,12 +147,30 @@ object ClientConfigSpec extends ZIOSpecDefault {
           dump.contains("proxy"),
           dump.contains("proxy.example"),
           dump.contains("X-Proxy-Trace"),
+          dump.contains("responseDecompression"),
+          dump.contains("Strict"),
+          dump.contains("maxDecompressedSize"),
         )
       },
       test("ProxyConfig round-trips through its Schema") {
         val proxy = ProxyConfig("proxy.example", 3128, Some("u"), Some("p"), Map("X-One" -> "1"))
         val back  = ProxyConfig.schema.fromDynamicValue(ProxyConfig.schema.toDynamicValue(proxy))
         assertTrue(back == Right(proxy))
+      },
+      test("every ResponseDecompression value round-trips through its Schema") {
+        val policies: List[ResponseDecompression] = List(
+          ResponseDecompression.Disabled,
+          ResponseDecompression.Strict(4096L),
+          ResponseDecompression.NonStrict(2048L),
+        )
+        assertTrue(
+          policies.forall { policy =>
+            val back = ResponseDecompression.schema.fromDynamicValue(
+              ResponseDecompression.schema.toDynamicValue(policy),
+            )
+            back == Right(policy)
+          },
+        )
       },
     ),
     suite("validation rejects invalid values")(
@@ -184,6 +206,20 @@ object ClientConfigSpec extends ZIOSpecDefault {
       },
       test("ClientConfig rejects negative maxRedirects") {
         assertTrue(rejects(ClientConfig(maxRedirects = -1)))
+      },
+      test("ResponseDecompression rejects non-positive maxDecompressedSize") {
+        assertTrue(
+          rejects(ResponseDecompression.Strict(0L)),
+          rejects(ResponseDecompression.Strict(-1L)),
+          rejects(ResponseDecompression.NonStrict(0L)),
+          rejects(ResponseDecompression.NonStrict(-100L)),
+        )
+      },
+      test("ResponseDecompression defaults maxDecompressedSize to 16 MiB") {
+        assertTrue(
+          ResponseDecompression.Strict().maxDecompressedSize == 16L * 1024L * 1024L,
+          ResponseDecompression.NonStrict().maxDecompressedSize == ResponseDecompression.DefaultMaxDecompressedSize,
+        )
       },
       test("ProxyConfig rejects empty or blank host") {
         assertTrue(

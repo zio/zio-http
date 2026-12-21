@@ -45,18 +45,21 @@ class LoomH2ClientDriver(
   // programmatic SSLContext bypasses structured config entirely.
   if (sslContextOverride.isEmpty) ClientTlsSupport.validateTlsMaterial(config.tls)
 
-  def send(request: Request): Response =
-    Redirects.follow(request, config, sendRaw)
+  def send(request: Request): Response = {
+    val response = Redirects.follow(request, config, sendRaw)
+    ClientDecompression.decodeBuffered(request, response, config)
+  }
 
   private[http] def sendRaw(request: Request): Response = {
-    val url  = request.url
+    val outgoing = ClientDecompression.withAcceptEncoding(request, config)
+    val url      = outgoing.url
     if (!url.isAbsolute) throw new IllegalArgumentException("LoomH2ClientDriver requires absolute request URLs")
-    val host = url.host.getOrElse(
+    val host     = url.host.getOrElse(
       throw new IllegalArgumentException("LoomH2ClientDriver requires an absolute URL with a host"),
     )
     url.scheme.map(_.text).getOrElse("") match {
-      case "http"  => sendH2c(host, url.port.getOrElse(80), request)
-      case "https" => sendTls(host, url.port.getOrElse(443), request)
+      case "http"  => sendH2c(host, url.port.getOrElse(80), outgoing)
+      case "https" => sendTls(host, url.port.getOrElse(443), outgoing)
       case other   => throw new IllegalArgumentException(s"LoomH2ClientDriver supports http/https only, got '$other'")
     }
   }
