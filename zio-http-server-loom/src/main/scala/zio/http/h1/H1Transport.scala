@@ -18,7 +18,7 @@ import zio.blocks.chunk.Chunk
 import zio.blocks.context.Context
 import zio.blocks.telemetry.{AttributeValue, ConsoleLogRecordProcessor, LoggerProvider}
 
-import zio.http.h2.{PeerInfo, TcpListener}
+import zio.http.h2.{AcceptedConnection, PeerInfo, TcpListener}
 
 import zio.http.h1.BodyPolicy
 import zio.http.stream.Out
@@ -97,9 +97,11 @@ import zio.http.{
  * sockets and closes them, so this engine keeps no drain flag and no
  * force-close registry.
  *
- * Out of scope by construction: CONNECT tunnels, HTTP/1.0, TLS/ALPN dispatch
- * (cleartext `H1C` only; an H2 preface sent here is a malformed request line
- * and fails as `400` + close).
+ * Out of scope by construction: CONNECT tunnels and HTTP/1.0. TLS is terminated
+ * by the listener ('connector.tlsConfig'); over TLS the negotiated ALPN must be
+ * exactly `http/1.1` (wrong or absent ALPN closes before parsing). An H2
+ * preface sent to this engine is a malformed request line and fails as `400` +
+ * close.
  */
 final class H1Transport[Ctx](
   routes: Routes[Ctx],
@@ -131,35 +133,47 @@ final class H1Transport[Ctx](
   def start(): BoundConnectorHandle =
     connector.bind match {
       case BindAddress.Tcp(host, port) =>
-        // Cleartext only: TLS/ALPN selection belongs to a later todo; this
-        // engine never sees a handshake. Listener close is the shutdown path;
+        // TLS identity comes from the connector (`Protocol.H1(tls)`); cleartext
+        // `Protocol.H1C` passes None. Listener close is the shutdown path;
         // TcpListener owns the active sockets.
         val listener = new TcpListener(
           host,
           port,
-          None,
-          (input, output, peer) => {
-            activeConnections.incrementAndGet()
-            try serveConnection(input, output, peer)
-            finally activeConnections.decrementAndGet()
-          },
+          connector.tlsConfig,
+          conn => serveAccepted(conn),
         )
         val bound    = listener.start()
         BoundConnectorHandle(
           BoundConnector(BoundAddress.Tcp(bound.host, bound.port), connector.protocol),
           bound.close,
           bound.isRunning,
+          bound.stopAccepting,
         )
       case BindAddress.Unix(path)      =>
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)
     }
 
+  /**
+   * Serve one accepted connection. Over TLS the negotiated ALPN must be exactly
+   * `http/1.1`; a wrong or absent ALPN closes before any byte reaches the
+   * parser. Cleartext (`secure = false`) is unchanged.
+   */
+  private[http] def serveAccepted(conn: AcceptedConnection): Unit = {
+    if (conn.secure && conn.negotiatedAlpn != Some("http/1.1")) return
+    activeConnections.incrementAndGet()
+    try serveConnection(conn.input, conn.output, conn.peer, conn.secure)
+    finally activeConnections.decrementAndGet()
+  }
+
   private[h1] def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo): Unit =
+    serveConnection(input, output, peer, secure = false)
+
+  private def serveConnection(input: InputStream, output: OutputStream, peer: PeerInfo, secure: Boolean): Unit =
     try {
       // Trust inputs (peer IP literal) are connection-stable: decide once per
       // connection so the per-request path never re-parses the peer IP.
       val peerTrusted = dispatch.isPeerTrusted(peer)
-      connectionLoop(input, output, peer, peerTrusted)
+      connectionLoop(input, output, peer, peerTrusted, secure)
     } catch {
       // Client disconnect and socket failure end quietly — the same severity
       // (none) H2Connection.run uses for EOF/IOException.
@@ -180,6 +194,7 @@ final class H1Transport[Ctx](
     output: OutputStream,
     peer: PeerInfo,
     peerTrusted: Boolean,
+    secure: Boolean,
   ): Unit = {
     // Head-first: the decoder emits a head as soon as the header section
     // completes, before any body byte is consumed. `onHead` routes from that
@@ -196,7 +211,7 @@ final class H1Transport[Ctx](
     val bodySink           = new H1MachineSink(limits, connector.maxRequestBodySize)
     val decoder: H1Decoder = new H1Decoder(
       limits,
-      head => onHead(head, output, decisions, bodySink),
+      head => onHead(head, output, decisions, bodySink, secure),
     ).withBodySink(bodySink)
     // One adaptive read buffer per connection, reused across keep-alive
     // requests: small for the common case, grown while a message needs more
@@ -406,6 +421,7 @@ final class H1Transport[Ctx](
     output: OutputStream,
     queue: java.util.ArrayDeque[HeadOutcome],
     bodySink: H1MachineSink,
+    secure: Boolean,
   ): BodyPolicy = {
     val outcome =
       try
@@ -422,7 +438,7 @@ final class H1Transport[Ctx](
             val hostHeader = h1head.headers.firstHeaderValue("Host")
             if (hostHeader == null) reject(method, Status.BadRequest, close = true)
             else {
-              val url = buildUrl(method, h1head.target, hostHeader)
+              val url = buildUrl(method, h1head.target, hostHeader, secure)
               if (url == null) reject(method, Status.BadRequest, close = true)
               else {
                 val headers = H1Transport.buildHeaders(h1head.headers)
@@ -768,20 +784,21 @@ final class H1Transport[Ctx](
   /**
    * URL parity with H2 (`H2Transport.parseUrl`): every accepted request's URL
    * carries a scheme and an authority. Origin-form and `*` targets resolve the
-   * validated `Host` header over the cleartext `http` scheme; an absolute-form
-   * target keeps its own scheme and authority (the codec already proved it
-   * agrees with `Host`). A trusted `X-Forwarded-Proto`/`-Host` still overrides
-   * downstream via `dispatch.applyProxyUrl`, exactly like H2.
+   * validated `Host` header over the connection's scheme (`https` for TLS,
+   * `http` for cleartext); an absolute-form target keeps its own scheme and
+   * authority (the codec already proved it agrees with `Host`). A trusted
+   * `X-Forwarded-Proto`/`-Host` still overrides downstream via
+   * `dispatch.applyProxyUrl`, exactly like H2.
    */
-  private def buildUrl(method: Method, target: String, hostHeader: String): URL | Null =
+  private def buildUrl(method: Method, target: String, hostHeader: String, secure: Boolean): URL | Null =
     if (target == "*") {
-      if (method == Method.OPTIONS) applyHostAuthority(URL.fromPath(Path.root), hostHeader)
+      if (method == Method.OPTIONS) applyHostAuthority(URL.fromPath(Path.root), hostHeader, secure)
       else null
     } else {
       URL.parse(target) match {
         case Right(url) =>
           if (isAbsoluteForm(target)) url
-          else applyHostAuthority(url, hostHeader)
+          else applyHostAuthority(url, hostHeader, secure)
         case Left(_)    => null
       }
     }
@@ -794,12 +811,13 @@ final class H1Transport[Ctx](
 
   /**
    * Applies the validated `Host` header authority (host and optional port,
-   * `[IPv6]` bracketed forms included) plus the cleartext scheme, mirroring
-   * `H2Transport.parseUrl`'s `:authority` handling exactly — including the
-   * raw-value fallback when `Header.Host.parse` rejects.
+   * `[IPv6]` bracketed forms included) plus the connection scheme (`https` over
+   * TLS, `http` cleartext), mirroring `H2Transport.parseUrl`'s `:authority`
+   * handling exactly — including the raw-value fallback when
+   * `Header.Host.parse` rejects.
    */
-  private def applyHostAuthority(url: URL, hostHeader: String): URL = {
-    val withScheme = url.scheme(Scheme.HTTP)
+  private def applyHostAuthority(url: URL, hostHeader: String, secure: Boolean): URL = {
+    val withScheme = url.scheme(if (secure) Scheme.HTTPS else Scheme.HTTP)
     Header.Host.parse(hostHeader) match {
       case host: Header.Host =>
         val withHost = withScheme.host(host.host)

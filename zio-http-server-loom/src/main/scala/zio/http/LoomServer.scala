@@ -60,7 +60,7 @@ object LoomServer {
  * site independent of each engine's implementation, so the H1 engine can land
  * without changing dispatch.
  */
-private[http] sealed trait HttpServerEngine {
+private[http] trait HttpServerEngine {
   def bind[Ctx](
     routes: Routes[Ctx],
     context: Context[Ctx],
@@ -72,19 +72,51 @@ private[http] sealed trait HttpServerEngine {
 /**
  * Package-private engine selection: connectors in, bound transports out.
  *
- * H2C and H2 connectors resolve to the single stateless [[H2Engine]]; cleartext
- * H1C resolves to [[H1Engine]]; H3 has a connector type but no engine yet and
- * is refused before bind (connector validation reports the same failure first
- * for validated serves).
+ * Selection uses the connector's effective (negotiation-resolved) protocol set:
+ * shared TLS H1+H2 resolves to [[H1H2TlsEngine]], shared cleartext H1+H2C
+ * resolves to [[H1H2CleartextEngine]], single-protocol H1/H1C resolves to
+ * [[H1Engine]], and H2C/H2 resolve to [[H2Engine]]. H3 has a connector type but
+ * no engine and is refused before bind.
  */
 private[http] object HttpEngine {
 
-  def engineFor(connector: Connector): HttpServerEngine =
-    connector.protocol match {
-      case Protocol.H1C()                      => H1Engine
-      case Protocol.H2C(_) | Protocol.H2(_, _) => H2Engine
-      case Protocol.H3(_, _, _)                => throw InvalidConnector(ConnectorFailure.H3NotAdvertised)
+  def engineFor(connector: Connector): HttpServerEngine = {
+    val set = connector.effectiveProtocolSet match {
+      case Left(failure) => throw InvalidConnector(failure)
+      case Right(value)  => value
     }
+    connector.negotiation match {
+      case NegotiationPolicy.TlsAlpn          =>
+        if (set.contains(AppProtocol.Http1) && set.contains(AppProtocol.H2)) H1H2TlsEngine
+        else if (set.isSingle && set.contains(AppProtocol.H2)) H2Engine
+        else if (set.isSingle && set.contains(AppProtocol.Http1)) H1Engine
+        else
+          throw InvalidConnector(
+            ConnectorFailure.PolicyMismatch("TlsAlpn policy resolved to an unsupported protocol set: " + set),
+          )
+      case NegotiationPolicy.CleartextPreface =>
+        if (set.contains(AppProtocol.Http1) && set.contains(AppProtocol.H2C)) H1H2CleartextEngine
+        else if (set.isSingle && set.contains(AppProtocol.H2C)) H2Engine
+        else if (set.isSingle && set.contains(AppProtocol.Http1)) H1Engine
+        else
+          throw InvalidConnector(
+            ConnectorFailure.PolicyMismatch(
+              "CleartextPreface policy resolved to an unsupported protocol set: " + set,
+            ),
+          )
+      case NegotiationPolicy.Single           =>
+        if (set.isSingle) {
+          set.toList.head match {
+            case AppProtocol.Http1 => H1Engine
+            case AppProtocol.H2    => H2Engine
+            case AppProtocol.H2C   => H2Engine
+          }
+        } else
+          throw InvalidConnector(
+            ConnectorFailure.PolicyMismatch("Single policy resolved to a shared protocol set: " + set),
+          )
+    }
+  }
 
   def bind[Ctx](
     routes: Routes[Ctx],
