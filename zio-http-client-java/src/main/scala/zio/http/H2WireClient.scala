@@ -16,6 +16,18 @@ import zio.http.h2.Setting
 import zio.http.h2.hpack.HeaderField
 import zio.http.h2.hpack.Hpack
 
+import scala.util.control.NonFatal
+
+/**
+ * Pre-request H2 handshake failure (preface write, client SETTINGS, or waiting
+ * for the server SETTINGS) before any request HEADERS/DATA was committed.
+ * Callers may use this typed boundary to decide whether an HTTP/1.1 fallback is
+ * safe; failures after request commit are never wrapped in this type.
+ */
+private[http] final class H2HandshakeException(message: String, cause: Throwable) extends IOException(message, cause) {
+  def this(message: String) = this(message, null)
+}
+
 /**
  * Single-request HTTP/2 wire exchange over an already-connected byte stream.
  *
@@ -66,12 +78,21 @@ private[http] object H2WireClient {
     target: String,
     maxBodyBytes: Long = MaxBodyBytes,
   ): Response = {
-    val reader = new FrameReader(input)
-    output.write(Preface)
-    writeFrame(output, Settings(ack = false, Nil))
-    output.flush()
-
-    val negotiated = awaitServerSettings(reader, output)
+    val reader     = new FrameReader(input)
+    val negotiated =
+      try {
+        output.write(Preface)
+        writeFrame(output, Settings(ack = false, Nil))
+        output.flush()
+        awaitServerSettings(reader, output)
+      } catch {
+        case handshake: H2HandshakeException => throw handshake
+        case NonFatal(failure)               =>
+          throw new H2HandshakeException(
+            s"HTTP/2 handshake failed before request commit: ${failure.getMessage}",
+            failure,
+          )
+      }
 
     val body        = request.body.toArray
     val headerBlock = Hpack.encode(pseudoHeaders(request, scheme, authority, target) ++ requestHeaders(request, body))

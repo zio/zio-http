@@ -10,7 +10,9 @@ import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters._
 
@@ -114,6 +116,109 @@ object ClientPoolSafetySpec extends ZIOSpecDefault {
                 !seenB.exists(_.authorization.exists(_.contains("TOKEN-A"))),
                 seenA.flatMap(_.authorization).contains("Bearer TOKEN-A"),
               )
+            }
+          }
+        }
+      },
+      test(
+        "interrupting a checkout blocked on the per-host permit releases the global permit and restores interrupt status",
+      ) {
+        withStubServer() { stubA =>
+          withStubServer() { stubB =>
+            ZIO.attemptBlocking {
+              val pool = PooledLoomH2Client(
+                ClientConfig(
+                  connectTimeout = Duration.ofMillis(800),
+                  pool = PoolConfig(maxPerHost = 1, maxTotal = 2, queueSize = 10),
+                ),
+              )
+              try {
+                val heldA             = pool.send(Request.get(absUrl(s"http://127.0.0.1:${stubA.port}/ok")))
+                val errorRef          = new AtomicReference[Throwable]()
+                val interruptedRef    = new AtomicBoolean(false)
+                val worker            = Thread
+                  .ofVirtual()
+                  .name("pool-interrupt-checkout")
+                  .start(() => {
+                    try pool.send(Request.get(absUrl(s"http://127.0.0.1:${stubA.port}/ok")))
+                    catch {
+                      case failure: Throwable =>
+                        errorRef.set(failure)
+                        interruptedRef.set(Thread.currentThread().isInterrupted)
+                    }
+                  })
+                val waitDeadline      = java.lang.System.nanoTime() + 3000000000L
+                while (pool.stats.queued == 0 && java.lang.System.nanoTime() < waitDeadline) Thread.sleep(5L)
+                // Give the worker time to acquire the global permit and block
+                // on the per-host permit it cannot get from heldA.
+                Thread.sleep(50L)
+                worker.interrupt()
+                worker.join(5000L)
+                val workerDone        = !worker.isAlive
+                val workerError       = errorRef.get()
+                val interruptRestored = interruptedRef.get()
+
+                val heldABody     = new String(heldA.body.toArray, StandardCharsets.UTF_8)
+                val afterReleaseA = pool.stats
+                // Hold the remaining active exchange on stubA so stubB can
+                // only succeed if the interrupted worker did not leak its
+                // global permit (maxTotal = 2).
+                val heldB         = pool.send(Request.get(absUrl(s"http://127.0.0.1:${stubA.port}/ok")))
+                val nextError     = new AtomicReference[Throwable]()
+                val nextBodyRef   = new AtomicReference[String]()
+                try {
+                  val next = pool.send(Request.get(absUrl(s"http://127.0.0.1:${stubB.port}/ok")))
+                  nextBodyRef.set(new String(next.body.toArray, StandardCharsets.UTF_8))
+                } catch {
+                  case failure: Throwable => nextError.set(failure)
+                }
+                val heldBBody     = new String(heldB.body.toArray, StandardCharsets.UTF_8)
+                val finalStats    = pool.stats
+                proof(
+                  s"interrupt-checkout workerDone=$workerDone " +
+                    s"workerError=${Option(workerError).map(_.getClass.getSimpleName)} " +
+                    s"interruptRestored=$interruptRestored heldA=<$heldABody> heldB=<$heldBBody> " +
+                    s"nextError=${Option(nextError.get()).map(_.getClass.getSimpleName)} " +
+                    s"nextBody=<${nextBodyRef.get()}> afterReleaseA=$afterReleaseA final=$finalStats",
+                )
+                (
+                  workerDone,
+                  workerError,
+                  interruptRestored,
+                  heldABody,
+                  heldBBody,
+                  nextError.get(),
+                  nextBodyRef.get(),
+                  afterReleaseA,
+                  finalStats,
+                )
+              } finally pool.close()
+            }.map {
+              case (
+                    workerDone,
+                    workerError,
+                    interruptRestored,
+                    heldABody,
+                    heldBBody,
+                    nextError,
+                    nextBody,
+                    afterReleaseA,
+                    finalStats,
+                  ) =>
+                assertTrue(
+                  workerDone,
+                  workerError != null,
+                  workerError.isInstanceOf[InterruptedException],
+                  interruptRestored,
+                  heldABody == "pool-ok",
+                  heldBBody == "pool-ok",
+                  nextError == null,
+                  nextBody == "pool-ok",
+                  afterReleaseA.checkedOut == 0,
+                  afterReleaseA.queued == 0,
+                  finalStats.checkedOut == 0,
+                  finalStats.queued == 0,
+                )
             }
           }
         }
