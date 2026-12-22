@@ -33,6 +33,7 @@ private[http] final case class BoundConnectorHandle(
   binding: BoundConnector,
   close0: () => Unit,
   isRunning0: () => Boolean,
+  stopAccepting0: () => Unit = () => (),
 )
 
 private[http] object ServerHandle {
