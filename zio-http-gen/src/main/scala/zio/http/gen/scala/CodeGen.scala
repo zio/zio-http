@@ -405,7 +405,7 @@ object CodeGen {
    * The name is lowercased and compared with a list of known header names,
    * which are rendered as `HeaderCodec.<name>` (for example
    * `HeaderCodec.accept`). Any other name is rendered as
-   * `HeaderCodec.name[String]("<lowercased name>")`.
+   * `HeaderCodec.headerAs[String]("<lowercased name>")`.
    */
   def renderHeader(header: Code.HeaderCode): String = {
     val headerSelector = header.name.toLowerCase match {
@@ -488,7 +488,7 @@ object CodeGen {
       case "www-authenticate"                 => "HeaderCodec.wwwAuthenticate"
       case "x-frame-options"                  => "HeaderCodec.xFrameOptions"
       case "x-requested-with"                 => "HeaderCodec.xRequestedWith"
-      case name                               => s"""HeaderCodec.name[String]("$name")"""
+      case name                               => s"""HeaderCodec.headerAs[String]("$name")"""
     }
     s""".header($headerSelector)"""
   }
