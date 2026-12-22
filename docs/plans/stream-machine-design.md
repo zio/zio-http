@@ -441,7 +441,7 @@ and every socket/thread concern.
 7. **H1 demand is enforced by the driver.** `H1StreamMachine.demand` is the
    read-size contract: `H1Transport` sizes socket reads from it and `H1Decoder`
    caps streaming slices by it, bounded by the read buffer, retention room and
-   route body allowance (see `docs/plans/issues/h1-demand-gating.md`). Head and
+   route body allowance (resolved; pinned by `H1DemandGatingSpec`). Head and
    trailer reads still use the full buffer because demand is `0` there.
 
 H2 request bodies now stream by default through `H2RequestBody` and
@@ -457,8 +457,8 @@ have to change:
   dropping request trailers; handlers do not receive them (revisit with option
   B first if a concrete use case appears).
 
-`docs/plans/issues/h1-demand-gating.md` is resolved: `H1StreamMachine.demand` is
-now the H1 read-size and streaming-slice contract (`H1DemandGatingSpec`).
+H1 demand gating is resolved: `H1StreamMachine.demand` is now the H1 read-size
+and streaming-slice contract (`H1DemandGatingSpec`).
 
 Two behaviours are documented rather than deferred because they are
 intentional: H1's connection-fatal framing errors (single implicit stream) and
