@@ -291,7 +291,7 @@ final class H2Connection(
 
       readFrame() match {
         case Settings(false, settings) =>
-          peerSettings = settings
+          applyPeerSettings(settings)
           writeFrame(Settings(ack = true, Nil), flush = true)
         case other => throw protocolError("Expected client SETTINGS after preface, received: " + other)
       }
@@ -368,10 +368,35 @@ final class H2Connection(
     }
   }
 
+  /**
+   * Records the peer's SETTINGS and applies an advertised
+   * SETTINGS_INITIAL_WINDOW_SIZE to the send-side stream windows (RFC 9113
+   * section 6.5.2). The configured send window acts as a cap: the peer's value
+   * is honoured when it narrows the window (a smaller advertised window is the
+   * overrun case); a larger advertised value does not widen the sender past the
+   * configured cap. An absent setting leaves the windows unchanged (the RFC
+   * default is 65535, which is also the default configured value). A value
+   * outside [0, 2^31-1], or an adjusted window above 2^31-1, is a connection
+   * error of type FLOW_CONTROL_ERROR.
+   */
+  private def applyPeerSettings(settings: List[Setting]): Unit = {
+    peerSettings = settings
+    settings.collectFirst { case Setting(Setting.INITIAL_WINDOW_SIZE, value) => value }.foreach { advertised =>
+      if (advertised < 0L || advertised > Int.MaxValue.toLong)
+        throw connectionFlowControlError("Invalid SETTINGS_INITIAL_WINDOW_SIZE: " + advertised)
+      val effective = math.min(advertised, flowController.configuredSendInitialWindow.toLong).toInt
+      try flowController.applyInitialWindowSize(effective)
+      catch {
+        case error: FlowController.FlowControlException =>
+          throw connectionFlowControlError(error.getMessage)
+      }
+    }
+  }
+
   private def handleConnectionFrame(frame: H2Frame): Unit =
     frame match {
       case Settings(false, settings)  =>
-        peerSettings = settings
+        applyPeerSettings(settings)
         writeFrame(Settings(ack = true, Nil), flush = true)
       case Settings(true, _)          => settingsAcknowledged = true
       case Ping(false, data)          => writeFrame(Ping(ack = true, data), flush = true)

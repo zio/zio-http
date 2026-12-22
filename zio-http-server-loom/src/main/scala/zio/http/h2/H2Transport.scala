@@ -620,12 +620,36 @@ final class H2Transport[Ctx](
         // failure. Both checks are single volatile reads (isClosed). A peer
         // reset already ended the stream: no RST echo is owed.
         if (stream.isClosed) throw new H2Transport.Aborted
-        flowController.consumeSendWindow(stream.id, chunk.length, http2Config.sendWindowTimeoutMs)
-        connection.writeDataFrame(stream, Data(stream.id, chunk, endStream = endStream))
-        // A local END_STREAM legitimately moves a remotely-half-closed stream to
-        // CLOSED; only a non-terminal frame closing means the peer reset us, in
-        // which case abort without echoing an RST.
-        if (!endStream && stream.isClosed) throw new H2Transport.Aborted
+        if (chunk.isEmpty) {
+          // An empty final chunk is a legal END_STREAM marker; no window needed.
+          connection.writeDataFrame(stream, Data(stream.id, chunk, endStream = endStream))
+          // A local END_STREAM legitimately moves a remotely-half-closed stream
+          // to CLOSED; only a non-terminal frame closing means the peer reset
+          // us, in which case abort without echoing an RST.
+          if (!endStream && stream.isClosed) throw new H2Transport.Aborted
+        } else {
+          var offset = 0
+          val total  = chunk.length
+          while (offset < total) {
+            if (stream.isClosed) throw new H2Transport.Aborted
+            // RFC 9113 6.5.2: the peer's SETTINGS_INITIAL_WINDOW_SIZE bounds the
+            // largest DATA frame its stream window can ever accept. Slice to it
+            // so a peer advertising a window below maxFrameSize still receives
+            // legal frames instead of parking the sender forever. Read per
+            // piece: a mid-stream SETTINGS frame can change the cap.
+            val cap      =
+              if (flowController.peerAdvertisedInitialWindow)
+                math.max(1, math.min(http2Config.maxFrameSize, flowController.sendInitialWindowSize))
+              else http2Config.maxFrameSize
+            val pieceLen = math.min(cap, total - offset)
+            val last     = offset + pieceLen == total
+            flowController.consumeSendWindow(stream.id, pieceLen, http2Config.sendWindowTimeoutMs)
+            val piece    = if (offset == 0 && pieceLen == total) chunk else chunk.slice(offset, offset + pieceLen)
+            connection.writeDataFrame(stream, Data(stream.id, piece, endStream = endStream && last))
+            if (!(endStream && last) && stream.isClosed) throw new H2Transport.Aborted
+            offset += pieceLen
+          }
+        }
       } catch {
         case error: H2Transport.Aborted             => throw error
         case _: H2Connection.StreamClosed           =>

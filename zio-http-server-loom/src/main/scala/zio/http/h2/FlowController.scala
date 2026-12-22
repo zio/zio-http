@@ -66,15 +66,27 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
   FlowController.requireValidInitialWindow(initialConnectionWindow, "connection")
   FlowController.requireValidInitialWindow(initialStreamWindow, "stream")
 
-  private val lock                    = new ReentrantLock(true)
-  private val connectionUpdated       = lock.newCondition()
-  private val connectionWindowValue   = new AtomicInteger(initialConnectionWindow)
-  private val streamStates            = new H2IntTable[FlowController.StreamState]()
-  private val connectionReceiveValue  = new AtomicInteger(FlowController.ConnectionReceiveWindow)
-  private val connectionCreditPool    = new AtomicLong(0L)
-  private val totalDequeued           = new AtomicLong(0L)
-  private val totalStreamCredited     = new AtomicLong(0L)
-  private val totalConnectionCredited = new AtomicLong(0L)
+  private val lock                                           = new ReentrantLock(true)
+  private val connectionUpdated                              = lock.newCondition()
+  private val connectionWindowValue                          = new AtomicInteger(initialConnectionWindow)
+  private val streamStates                                   = new H2IntTable[FlowController.StreamState]()
+  // Peer's SETTINGS_INITIAL_WINDOW_SIZE for the *send* direction. RFC 9113
+  // starts it at 65535 and changes it only through the peer's SETTINGS; it is
+  // not the same knob as the receive window this server advertises.
+  // Configured send-window cap: the window streams start with, and the upper
+  // bound for a peer's SETTINGS_INITIAL_WINDOW_SIZE (a larger advertised value
+  // does not widen the sender past this; a smaller one narrows it).
+  private val configuredSendWindow: Int                      = initialStreamWindow
+  @volatile private var sendInitialWindow: Int               = initialStreamWindow
+  // True once the peer explicitly advertised SETTINGS_INITIAL_WINDOW_SIZE;
+  // the sender slices frames to it only then, preserving the configured-window
+  // stall behaviour when the peer leaves the setting out.
+  @volatile private var peerInitialWindowAdvertised: Boolean = false
+  private val connectionReceiveValue                         = new AtomicInteger(FlowController.ConnectionReceiveWindow)
+  private val connectionCreditPool                           = new AtomicLong(0L)
+  private val totalDequeued                                  = new AtomicLong(0L)
+  private val totalStreamCredited                            = new AtomicLong(0L)
+  private val totalConnectionCredited                        = new AtomicLong(0L)
 
   /**
    * Per-stream credit threshold actually used by this controller: half a
@@ -459,11 +471,56 @@ final class FlowController(initialConnectionWindow: Int, initialStreamWindow: In
     } finally lock.unlock()
   }
 
+  /** The peer's current SETTINGS_INITIAL_WINDOW_SIZE for streams we send on. */
+  def sendInitialWindowSize: Int = sendInitialWindow
+
+  /** The configured send-window cap (also the initial value). */
+  def configuredSendInitialWindow: Int = configuredSendWindow
+
+  /**
+   * True when the peer's SETTINGS_INITIAL_WINDOW_SIZE narrowed the send window
+   * below the configured cap; the response sender slices DATA frames to it so a
+   * small advertised window still makes progress.
+   */
+  def peerAdvertisedInitialWindow: Boolean = sendInitialWindow < configuredSendWindow
+
+  /**
+   * Applies the peer's SETTINGS_INITIAL_WINDOW_SIZE (RFC 9113 section 6.5.2):
+   * every open stream's send window is adjusted by the delta (which may make it
+   * negative - the sender parks until a WINDOW_UPDATE brings it positive), and
+   * streams opened later start at `newWindow`. A negative value or an adjusted
+   * window above 2^31-1 is a connection error, reported as
+   * [[FlowController.FlowControlException]]; windows are left untouched on
+   * failure.
+   */
+  def applyInitialWindowSize(newWindow: Int): Unit = {
+    if (newWindow < 0)
+      throw new FlowController.FlowControlException("HTTP/2 SETTINGS_INITIAL_WINDOW_SIZE must be non-negative")
+    lock.lock()
+    try {
+      val delta = newWindow.toLong - sendInitialWindow.toLong
+      if (delta != 0L) {
+        var overflow = false
+        streamStates.foreach { (_, state) =>
+          if (!overflow && state.window.get().toLong + delta > FlowController.MaxWindowSize.toLong) overflow = true
+        }
+        if (overflow)
+          throw new FlowController.FlowControlException("HTTP/2 flow-control window exceeded 2^31-1")
+        sendInitialWindow = newWindow
+        streamStates.foreach { (_, state) =>
+          val next = state.window.get().toLong + delta
+          state.window.set(math.max(Int.MinValue.toLong, next).toInt)
+          state.updated.signalAll()
+        }
+      }
+    } finally lock.unlock()
+  }
+
   def registerStream(streamId: Int): Unit = {
     lock.lock()
     try {
       val previous =
-        streamStates.put(streamId, new FlowController.StreamState(initialStreamWindow, lock.newCondition()))
+        streamStates.put(streamId, new FlowController.StreamState(sendInitialWindow, lock.newCondition()))
       if (previous.ne(null)) previous.updated.signalAll()
       connectionUpdated.signalAll()
     } finally lock.unlock()
