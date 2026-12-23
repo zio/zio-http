@@ -200,6 +200,11 @@ object ServerSentEventSpec extends ZIOHttpSpec {
               |""".stripMargin,
         )
       },
+      test("data starting with a colon is encoded as data") {
+        val event  = ServerSentEvent(data = ": hello")
+        val result = event.encode
+        assertTrue(result == "data: : hello\n\n")
+      },
       test("comment is encoded correctly") {
         val event  = ServerSentEvent.heartbeat
         val result = event.encode
