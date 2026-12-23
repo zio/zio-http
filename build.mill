@@ -437,6 +437,34 @@ object zio extends Module {
   * Since this command body calls them directly and does not catch exceptions, any failure
   * aborts `testJvm` immediately with a non-zero exit code.
   */
+object gen extends Module {
+  val r = wsRoot / "zio-http-gen"
+  object jvm      extends Cross[JvmModule](scalaVersions)
+  trait JvmModule extends ZioHttpJvmModule {
+    def artifactName   = "zio-http-gen"
+    def moduleDeps     = Seq(endpoint.jvm(), core.jvm())
+    // The generator is mostly branching over OpenAPI/Smithy/proto features; fixture tests
+    // exercise representative paths but not every defensive parse-error branch.
+    override def statementCoverageMin = Some(60.0)
+    override def branchCoverageMin    = Some(45.0)
+    override def mvnDeps = super.mvnDeps() ++ Seq(
+      blocksDep("openapi"),
+    )
+    override def scalacOptions = Task {
+      // The self-contained Smithy IDL parser has one recursive-descent method above
+      // Scoverage's instrumentation size threshold; silence that informational warning.
+      super.scalacOptions() ++ Seq("-Wconf:msg=Skipping coverage instrumentation:s")
+    }
+    override def sources   = Task.Sources(r / "src" / "main" / "scala")
+    override def resources = Task.Sources(r / "src" / "main" / "resources")
+    object test extends ScoverageTests with ZioHttpTestModule {
+      override def moduleDeps = Seq(gen.jvm())
+      override def sources    = Task.Sources(r / "src" / "test" / "scala")
+      override def resources  = Task.Sources(r / "src" / "test" / "resources")
+    }
+  }
+}
+
 def testJvm(scalaVersion: String) = Task.Command {
   core.jvm(scalaVersion).test.testForked()()
   core.jvm(scalaVersion).scoverage.validateCoverageMinimums()()
@@ -452,6 +480,8 @@ def testJvm(scalaVersion: String) = Task.Command {
   zio.jvm(scalaVersion).scoverage.validateCoverageMinimums()()
   endpoint.jvm(scalaVersion).test.testForked()()
   endpoint.jvm(scalaVersion).scoverage.validateCoverageMinimums()()
+  gen.jvm(scalaVersion).test.testForked()()
+  gen.jvm(scalaVersion).scoverage.validateCoverageMinimums()()
   testkit.jvm(scalaVersion).test.testForked()()
   testkit.jvm(scalaVersion).scoverage.validateCoverageMinimums()()
 }
