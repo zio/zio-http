@@ -2,20 +2,19 @@ package example.middleware
 
 import zio._
 import zio.blocks.context.IsNominalType
+import zio.blocks.endpoint.RoutePattern.{MethodSyntax, RoutePatternOps}
 import zio.http._
+import zio.http.RouteBinding._
 
 object ContextHandlerExample extends ZIOAppDefault {
 
   final case class User(id: String, role: String)
   implicit val userIsNominal: IsNominalType[User] = IsNominalType.derived[User]
 
-  // Example using contextHandler (flagship API) to build a handler that extracts User from context
-  val userHandler = contextHandler { (req: Request, user: User) =>
-    Response.text(s"User ${user.id} with role ${user.role}")
-  }
-
   val routes: Routes[User] = Routes(
-    Method.GET / "me" -> userHandler
+    Method.GET / "me" -> handler { (req: Request, user: User) =>
+      Response.text(s"User ${user.id} with role ${user.role}")
+    }
   )
 
   // Provide the context via a middleware (using the now type-preserving custom)
