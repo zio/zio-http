@@ -22,7 +22,7 @@ import zio.blocks.context.Context
 import zio.blocks.docs.Doc
 import zio.blocks.endpoint.{AuthType, CodecKind, Endpoint, HttpCodec, RoutePattern}
 import zio.blocks.schema.Schema
-import zio.http.{Client, Header, Headers, Method, Path, Request, Response, Status}
+import zio.http.{Client, Header, Headers, Method, Path, Request, Response, Status, URL, Version}
 
 object EndpointAuthBridgeSpec extends ZIOSpecDefault {
 
@@ -188,6 +188,37 @@ object EndpointAuthBridgeSpec extends ZIOSpecDefault {
     (name: String, basic: Header.Authorization.Basic, greeter: Greeter) =>
       s"${greeter.prefix}:$name:${basic.username}"
   }
+
+  final case class ApiKeyInput(apiKey: String) derives Schema
+
+  private val customShadowEndpoint: Endpoint[Unit, ApiKeyInput, Int, String, AuthType.WithStatus[String]] =
+    Endpoint(
+      RoutePattern(Method.POST, Path.root / "custom-shadow"),
+      HttpCodec.requestBody(Schema[ApiKeyInput]),
+      HttpCodec.responseBody(Schema[Int]),
+      HttpCodec.responseBody(Schema[String]),
+      AuthType.WithStatus(customAuth, Status.Unauthorized),
+      Doc.empty,
+    )
+
+  private val customShadowFieldRoute = customShadowEndpoint.implement[EndpointResultHandler.Id] { (apiKey: String) =>
+    apiKey
+  }
+
+  private val customShadowBothRoute = customShadowEndpoint.implement[EndpointResultHandler.Id] {
+    (apiKey: String, credential: String) => s"$apiKey:$credential"
+  }
+
+  private def customShadowRequest(header: Boolean): Request =
+    Request(
+      method = Method.POST,
+      url = URL.fromPath(Path.root / "custom-shadow"),
+      headers =
+        if (header) Headers.empty.add("X-API-Key", "from-header")
+        else Headers.empty,
+      body = EndpointCodec.encodeRequestBody(customShadowEndpoint.input, ApiKeyInput("from-body")),
+      version = Version.`HTTP/1.1`,
+    )
 
   private def requestFor[P, I, E, O, A <: AuthType](
     endpoint: Endpoint[P, I, E, O, A],
@@ -374,6 +405,22 @@ object EndpointAuthBridgeSpec extends ZIOSpecDefault {
             message.contains("Client") &&
             message.contains("credentials"),
         ),
+      )
+    },
+    test("an exact Input field-name match wins over an auth credential of the same type") {
+      val response = InProcessDispatcher.dispatch(customShadowFieldRoute, customShadowRequest(header = true))
+      val failed   = InProcessDispatcher.dispatch(customShadowFieldRoute, customShadowRequest(header = false))
+      assertTrue(
+        response.status == Status.Ok,
+        EndpointCodec.decodeResponse(customShadowEndpoint.output, response) == Right("from-body"),
+        failed.status == Status.Unauthorized,
+      )
+    },
+    test("the auth credential remains available under an unambiguous parameter name") {
+      val response = InProcessDispatcher.dispatch(customShadowBothRoute, customShadowRequest(header = true))
+      assertTrue(
+        response.status == Status.Ok,
+        EndpointCodec.decodeResponse(customShadowEndpoint.output, response) == Right("from-body:from-header"),
       )
     },
   )
