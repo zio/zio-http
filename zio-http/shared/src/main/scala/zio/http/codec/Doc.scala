@@ -458,14 +458,37 @@ sealed trait Doc { self =>
 object Doc {
 
   /**
-   * A `Schema` of `Doc` as a CommonMark string: encoding uses `toCommonMark`,
+   * A `Schema` of `Doc` as a CommonMark string: encoding uses CommonMark
+   * without tags (OpenAPI carries tags separately on `Operation.tags`),
    * decoding uses `fromCommonMark`.
    */
   implicit val schemaDocSchema: Schema[Doc] =
     Schema[String].transform(
       fromCommonMark,
-      _.toCommonMark,
+      doc => withoutTags(doc).toCommonMark,
     )
+
+  /**
+   * Drops `Tagged` wrappers (and tags nested under sequences / listings) so
+   * CommonMark used as an OpenAPI description does not repeat `Endpoint.tag`
+   * values that already appear in `Operation.tags`.
+   */
+  private def withoutTags(doc: Doc): Doc =
+    doc match {
+      case Tagged(inner, _)      => withoutTags(inner)
+      case Extended(inner, exts) =>
+        val stripped = withoutTags(inner)
+        if (exts.isEmpty) stripped else Extended(stripped, exts)
+      case Sequence(left, right) =>
+        val l = withoutTags(left)
+        val r = withoutTags(right)
+        if (l.isEmpty) r else if (r.isEmpty) l else Sequence(l, r)
+      case DescriptionList(defs) =>
+        DescriptionList(defs.map { case (span, d) => span -> withoutTags(d) })
+      case Listing(elements, lt) =>
+        Listing(elements.map(withoutTags), lt)
+      case other                 => other
+    }
 
   /**
    * Creates a doc from CommonMark text, kept as it is. `toCommonMark` returns
