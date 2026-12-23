@@ -22,6 +22,7 @@ import zio.blocks.endpoint.{AuthType, CodecKind, Endpoint, HttpCodec, RoutePatte
 import zio.blocks.schema.Schema
 import zio.http.Method
 import zio.http.Path
+import zio.http.testkit.InProcessDispatcher
 
 /**
  * Full round-trip through REAL HTTP encode/decode: `.implement` produces a
