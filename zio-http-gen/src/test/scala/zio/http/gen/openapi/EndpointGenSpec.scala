@@ -1191,6 +1191,38 @@ object EndpointGenSpec extends ZIOSpecDefault {
 
           assertTrue(scala.files.head == expected)
         },
+        test("imports zio.schema._ for a referenced response with an inline schema") {
+          val openapiJson = """{
+            "openapi": "3.0.3",
+            "info": { "title": "Test", "version": "1.0" },
+            "paths": {
+              "/api/v1/users": {
+                "get": {
+                  "responses": { "200": { "$ref": "#/components/responses/UserResponse" } }
+                }
+              }
+            },
+            "components": {
+              "responses": {
+                "UserResponse": {
+                  "description": "Success",
+                  "content": {
+                    "application/json": {
+                      "schema": {
+                        "type": "object",
+                        "properties": { "name": { "type": "string" } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }"""
+          val openAPI     = OpenAPI.fromJson(openapiJson).toOption.get
+          val files       = EndpointGen.fromOpenAPI(openAPI).files
+          val endpoint    = files.find(_.path == List("api", "v1", "Users.scala"))
+          assertTrue(endpoint.exists(_.imports.contains(Code.Import("zio.schema._"))))
+        },
         test("generates case class for request and response with inlined schema") {
           val endpoint = Endpoint(Method.POST / "api" / "v1" / "users").in[User].out[User]
           val openAPI  = OpenAPIGen.fromEndpoints("", "", Inline, endpoint).copy(components = None)
