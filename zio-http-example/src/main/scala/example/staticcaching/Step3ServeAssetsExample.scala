@@ -1,5 +1,5 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
 // Run from the zio-http-example folder:  scala-cli run src/main/scala/example/staticcaching/Step3ServeAssetsExample.scala
 // Or from the repository root:  sbt "zioHttpExample/runMain example.staticcaching.Step3ServeAssetsExample"
 

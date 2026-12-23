@@ -1,6 +1,6 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
-//> using dep "dev.zio::zio-http-cli:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
+//> using dep "dev.zio::zio-http-cli:3.12.1"
 //> using file TodoEndpoints.scala
 // Run from this folder:  scala-cli run Step4GenerateCliExample.scala -- get-todos --id 1
 // Or from the repository root:  sbt "zioHttpExample/runMain example.cliclient.Step4GenerateCliExample get-todos --id 1"

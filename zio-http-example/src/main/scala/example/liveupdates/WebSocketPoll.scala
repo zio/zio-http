@@ -1,5 +1,5 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
 //> using dep "dev.zio::zio-schema-derivation:1.9.2"
 //> using file Tally.scala
 // Run from this folder:  scala-cli run WebSocketPoll.scala

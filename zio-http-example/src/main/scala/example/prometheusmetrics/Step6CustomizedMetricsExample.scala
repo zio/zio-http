@@ -1,6 +1,6 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
-//> using dep "dev.zio::zio-http-metrics:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
+//> using dep "dev.zio::zio-http-metrics:3.12.1"
 //> using file OrderRoutes.scala
 // Run from this folder:  scala-cli run Step6CustomizedMetricsExample.scala
 // Or from the repository root:  sbt "zioHttpExample/runMain example.prometheusmetrics.Step6CustomizedMetricsExample"
