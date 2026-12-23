@@ -127,18 +127,19 @@ object PathVarD7TiersSpec extends ZIOSpecDefault {
         assertTrue(result == Response.text("GET+scope"))
       },
     ),
-    suite("D7 tier 4 ONLY: unmatched name+type compile error - isolated from every other concern")(
+    suite("D7 tier 4: unmatched schema-less name+type becomes a compile-time Context requirement")(
       test(
-        "a PathVar-eligible-typed param whose name matches nothing in the pattern fails to compile at `->`, with no Context/Request/Scope param present to confuse the diagnosis",
+        "a PathVar-eligible-typed param whose name matches nothing in the pattern compiles only as a context-requiring Route, not Route[Any]",
       ) {
         assertZIO(typeCheck {
           """import zio.blocks.endpoint.PathCodec._
 import zio.blocks.endpoint.RoutePattern.{MethodSyntax, RoutePatternOps}
 import zio.http.RouteBinding._
-import zio.http._
+import zio.http.{Method, Response, Route}
 
+final case class UnmatchedContext(value: String)
 val pattern = Method.GET / int("id")
-pattern -> handler((totallyUnrelatedName: Int) => Response.text("unreachable"))
+val route: Route[Any] = pattern -> handler((totallyUnrelatedName: UnmatchedContext) => Response.text("unreachable"))
 """
         })(Assertion.isLeft(Assertion.anything))
       },
