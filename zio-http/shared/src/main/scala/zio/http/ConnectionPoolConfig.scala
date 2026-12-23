@@ -41,12 +41,15 @@ object ConnectionPoolConfig {
    */
   case object Disabled extends ConnectionPoolConfig
 
-  /** A pool of `size` connections for each destination. */
+  /**
+   * A pool of at most `size` connections for each destination. Connections are
+   * opened on demand and failed acquisition attempts are not retained.
+   */
   final case class Fixed(size: Int) extends ConnectionPoolConfig
 
   /**
-   * A pool of fixed size for each destination. A destination found in `sizes`
-   * uses that size, any other uses `default`.
+   * A pool of at most the configured size for each destination. A destination
+   * found in `sizes` uses that size, any other uses `default`.
    */
   final case class FixedPerHost(sizes: Map[URL.Location.Absolute, Fixed], default: Fixed) extends ConnectionPoolConfig
 
