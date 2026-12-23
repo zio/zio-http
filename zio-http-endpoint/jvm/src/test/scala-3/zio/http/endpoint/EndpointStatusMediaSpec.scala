@@ -354,15 +354,16 @@ object EndpointStatusMediaSpec extends ZIOSpecDefault {
           response.body.asString().contains("application/json"),
         )
       },
-      test("multipart content type dispatches to the extension seam and reports unsupported") {
+      test("multipart content type without a boundary reports a 400 bad request") {
         val multipartType = ContentType(MediaType("multipart", "form-data"))
         val multipartBody = Body.fromArray("--boundary--".getBytes("UTF-8"), multipartType)
         val request       = requestWithBody(Path.root / "json", multipartBody)
         val detailed      = EndpointCodec.decodeRequestWithStatus(jsonInputEndpoint.input, request)
         assertTrue(
           detailed.isLeft,
-          detailed.left.exists(_.status == Status.UnsupportedMediaType),
+          detailed.left.exists(_.status == Status.BadRequest),
           detailed.left.exists(_.message.contains("multipart")),
+          detailed.left.exists(_.message.contains("Missing multipart boundary")),
         )
       },
     ),
