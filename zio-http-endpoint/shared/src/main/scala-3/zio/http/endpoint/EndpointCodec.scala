@@ -26,61 +26,146 @@ import zio.http.{Body, ContentType, Request, Response, Status}
  * Internal bridge between a zio-blocks [[HttpCodec]] description and the
  * concrete `zio.http` wire types ([[Request]] / [[Response]] / [[Body]]).
  *
- * zio-blocks' `HttpCodec` is a pure description (schema + declared media
- * types); it carries no HTTP encode/decode of its own. This object supplies
- * that, driven by each node's [[Schema]] and negotiated against the codec's
- * declared `mediaTypes`.
+ * zio-blocks' `HttpCodec` is a pure description (schema + declared media types
+ * + status nodes); it carries no HTTP encode/decode of its own. This object
+ * supplies that, driven by each node's [[Schema]], the codec's declared
+ * `mediaTypes`, its declared [[HttpCodec.StatusCodec]] nodes, and the request's
+ * `Accept` header for response negotiation.
  *
  * The request side mirrors [[EndpointCodecWalker]]: `Combine` splits through
  * its [[Tuples]] combiner, `Fallback` dispatches through its [[Alternator]]
  * (left first, right on left-failure, so `Fallback(query, Empty)` models an
  * absent optional), `Query` / `Header` parse their wire string back through the
- * node's own schema, and `Body` decodes through its schema's JSON codec. The
- * response side additionally renders `Header` nodes onto the real [[Response]]
- * headers instead of dropping them.
+ * node's own schema, and `Body` decodes according to the actual request
+ * `Content-Type`. Only JSON media types (`application/json` and
+ * `application/\*+json`) have a body codec here: non-JSON content types fail
+ * with a clear error naming both the declared media types and the actual
+ * content type rather than silently attempting a JSON decode. Multipart has a
+ * dedicated extension seam ([[decodeMultipartBody]]) reserved for a future
+ * codec branch.
  *
- * Bodies always attempt a JSON decode, whatever the codec's declared media
- * types say: a declared `text/csv` body carrying JSON still decodes, and
- * garbage fails with an error naming both the JSON attempt and the declared
- * media type rather than succeeding silently with an empty value.
+ * The response side renders `Header` nodes onto the real [[Response]] headers,
+ * negotiates the body `Content-Type` from the codec's declared `mediaTypes`
+ * against the request's `Accept` header, and honors the status declared by
+ * `StatusCodec` nodes. A `StatusCodec` in a `Combine` tree contributes its
+ * status; two conflicting explicit statuses in one `Combine` tree are an error.
+ * `Fallback` encodes the branch selected by its `Alternator`, so each
+ * alternative may declare its own status.
  */
 private[endpoint] object EndpointCodec {
+
+  /**
+   * Error raised while decoding a request, carrying the HTTP status to send.
+   */
+  final case class RequestDecodeError(status: Status, message: String)
 
   /** JSON content type used when a codec declares no usable media type. */
   private val jsonContentType: ContentType = ContentType.`application/json`
 
   /**
    * Decodes a request into the value described by a request-side codec. Returns
-   * `Left(message)` when the bytes do not conform to the schema.
+   * `Left(message)` when the bytes do not conform to the schema or the actual
+   * request content type is unsupported.
    */
   def decodeRequest[A](codec: HttpCodec[CodecKind.Request, A], request: Request): Either[String, A] =
+    decodeRequestWithStatus(codec, request).left.map(_.message)
+
+  /**
+   * Like [[decodeRequest]], but keeps the HTTP status attached to the failure
+   * (`415 Unsupported Media Type` for an unsupported request content type,
+   * `400 Bad Request` for malformed values).
+   */
+  private[endpoint] def decodeRequestWithStatus[A](
+    codec: HttpCodec[CodecKind.Request, A],
+    request: Request,
+  ): Either[RequestDecodeError, A] =
     decodeRequestValue(codec, request)
 
   def decodeHeader[A](header: HttpCodec.Header[CodecKind.Request, A], request: Request): Either[String, A] =
     parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption)
 
   /**
-   * Encodes a response-side value into an HTTP [[Response]] with a 200 status.
+   * Decodes an endpoint's auth codec from the request. Auth codecs are
+   * request-side codecs (headers, combinations, fallbacks); this reuses the
+   * regular request decoder so custom auth codecs get the same schema-driven
+   * extraction.
    */
-  def encodeResponse[A](codec: HttpCodec[CodecKind.Response, A], value: A): Response =
-    encodeResponse(codec, value, Status.Ok)
+  def decodeAuth[A](codec: HttpCodec[CodecKind.Request, A], request: Request): Either[String, A] =
+    decodeRequest(codec, request)
 
   /**
-   * Encodes a response-side value into an HTTP [[Response]], choosing the wire
-   * media type from the codec's declared `mediaTypes` (falling back to JSON).
-   *
-   * Throws [[java.lang.IllegalArgumentException]] naming the offending node
-   * when the value cannot be encoded (for example a codec tree containing more
-   * than one body) — headers and bodies are never silently dropped.
+   * Encodes a response-side value into an HTTP [[Response]], using the status
+   * declared by the codec tree (defaulting to `200 Ok` when none is declared).
    */
-  def encodeResponse[A](codec: HttpCodec[CodecKind.Response, A], value: A, status: Status): Response =
-    encodeResponseValue(codec, value) match {
-      case Right(parts)  =>
-        parts.headers.foldLeft(Response(status, body = parts.body.getOrElse(Body.empty))) {
-          case (response, (name, rendered)) => response.addHeader(name, rendered)
-        }
-      case Left(message) => throw new IllegalArgumentException(message)
+  def encodeResponse[A](codec: HttpCodec[CodecKind.Response, A], value: A): Response =
+    encodeResponseInternal(codec, value, Status.Ok, None)
+
+  /**
+   * Encodes a response-side value into an HTTP [[Response]]. A `Status` third
+   * argument is used as the fallback status when the codec declares none; a
+   * `Request` third argument negotiates the body media type against its
+   * `Accept` header (status still comes from the codec, defaulting to `200
+   * Ok`).
+   */
+  def encodeResponse[A](
+    codec: HttpCodec[CodecKind.Response, A],
+    value: A,
+    statusOrRequest: Status | Request,
+  ): Response =
+    statusOrRequest match {
+      case request: Request => encodeResponseInternal(codec, value, Status.Ok, Some(request))
+      case status           => encodeResponseInternal(codec, value, status.asInstanceOf[Status], None)
     }
+
+  /**
+   * Encodes a response-side value into an HTTP [[Response]] using the request's
+   * `Accept` header to negotiate the body media type.
+   */
+  def encodeResponseForRequest[A](codec: HttpCodec[CodecKind.Response, A], value: A, request: Request): Response =
+    encodeResponseInternal(codec, value, Status.Ok, Some(request))
+
+  /**
+   * Encodes a response-side value into an HTTP [[Response]], negotiating the
+   * media type against `request`'s `Accept` header and falling back to `status`
+   * when the codec declares no status.
+   */
+  def encodeResponse[A](codec: HttpCodec[CodecKind.Response, A], value: A, status: Status, request: Request): Response =
+    encodeResponseInternal(codec, value, status, Some(request))
+
+  /**
+   * Encodes an error-side response value, using the status declared by the
+   * codec tree or `400 Bad Request` when the codec declares none.
+   */
+  def encodeErrorResponse[A](codec: HttpCodec[CodecKind.Response, A], value: A): Response =
+    encodeResponseInternal(codec, value, Status.BadRequest, None)
+
+  /**
+   * Encodes an error-side response value. A `Status` third argument is used as
+   * the fallback status when the codec declares none; a `Request` third
+   * argument negotiates the body media type against its `Accept` header (status
+   * still comes from the codec, defaulting to `400 Bad Request`).
+   */
+  def encodeErrorResponse[A](
+    codec: HttpCodec[CodecKind.Response, A],
+    value: A,
+    statusOrRequest: Status | Request,
+  ): Response =
+    statusOrRequest match {
+      case request: Request => encodeResponseInternal(codec, value, Status.BadRequest, Some(request))
+      case status           => encodeResponseInternal(codec, value, status.asInstanceOf[Status], None)
+    }
+
+  /**
+   * Encodes an error-side response value, negotiating the media type against
+   * `request`'s `Accept` header and defaulting to `400 Bad Request` when the
+   * codec declares no status.
+   */
+  def encodeErrorResponseForRequest[A](
+    codec: HttpCodec[CodecKind.Response, A],
+    value: A,
+    request: Request,
+  ): Response =
+    encodeResponseInternal(codec, value, Status.BadRequest, Some(request))
 
   /**
    * Encodes a client-side input value into a request [[Body]], negotiating the
@@ -102,31 +187,198 @@ private[endpoint] object EndpointCodec {
   def decodeResponse[A](codec: HttpCodec[CodecKind.Response, A], response: Response): Either[String, A] =
     decodeResponseValue(codec, response)
 
+  /**
+   * Returns the distinct statuses explicitly declared anywhere in a response
+   * codec tree. `Fallback` alternatives may declare different statuses (each
+   * alternative is a possible response); a `Combine` whose sides declare
+   * conflicting statuses is an error.
+   */
+  private[endpoint] def responseStatuses[A](
+    codec: HttpCodec[CodecKind.Response, A],
+  ): Either[String, List[Status]] =
+    statusesOf(codec)
+
+  /**
+   * Returns the declared body media types found in a response codec tree, in
+   * declaration order. Used by the client bridge to render the `Accept` header.
+   */
+  private[endpoint] def declaredMediaTypes[A](codec: HttpCodec[CodecKind.Response, A]): List[MediaType] =
+    if (codec == null) Nil
+    else
+      (codec: HttpCodec[CodecKind.Response, A] @unchecked) match {
+        case body: HttpCodec.Body[CodecKind.Response, A] @unchecked               =>
+          body.mediaTypes.toList
+        case combine: HttpCodec.Combine[CodecKind.Response, a, b, c] @unchecked   =>
+          declaredMediaTypes(combine.left) ++ declaredMediaTypes(combine.right)
+        case fallback: HttpCodec.Fallback[CodecKind.Response, a, b, c] @unchecked =>
+          declaredMediaTypes(fallback.left) ++ declaredMediaTypes(fallback.right)
+        case _                                                                    => Nil
+      }
+
+  /**
+   * Selects one of the codec's declared media types using the request's
+   * `Accept` header. Honors quality values, `* / *`, `type/\*`, and
+   * `application/\*+json` style suffix wildcards; ties prefer the earlier
+   * declared media type, and an absent/unmatched `Accept` falls back to the
+   * first declared media type (or `application/json` when none are declared).
+   */
+  private[endpoint] def selectMediaType(
+    mediaTypes: Chunk[MediaType],
+    acceptHeader: Option[String],
+  ): MediaType = {
+    val declared = mediaTypes.toList
+    if (declared.isEmpty) jsonContentType.mediaType
+    else {
+      val ranges = parseAccept(acceptHeader)
+      if (ranges.isEmpty) declared.head
+      else {
+        val scored     = declared.map { declaredType =>
+          val best = ranges.flatMap { range =>
+            matchSpecificity(declaredType, range.mediaType).map(specificity => (specificity, range.quality))
+          }.sortBy { case (specificity, quality) => (-specificity, -quality) }.headOption
+          (declaredType, best)
+        }
+        val acceptable = scored.collect {
+          case (declaredType, Some((specificity, quality))) if quality > 0.0 =>
+            (declaredType, quality, specificity)
+        }
+        if (acceptable.isEmpty) declared.head
+        else
+          acceptable.reduceLeft { (left, right) =>
+            if (right._2 > left._2) right
+            else if (right._2 == left._2 && right._3 > left._3) right
+            else left
+          }._1
+      }
+    }
+  }
+
+  private def encodeResponseInternal[A](
+    codec: HttpCodec[CodecKind.Response, A],
+    value: A,
+    defaultStatus: Status,
+    request: Option[Request],
+  ): Response = {
+    val acceptHeader = request.flatMap(acceptHeaderOf)
+    encodeResponseValue(codec, value, acceptHeader) match {
+      case Right(parts)  =>
+        val finalStatus = parts.status.getOrElse(defaultStatus)
+        val base        = Response(finalStatus, body = parts.body.getOrElse(Body.empty))
+        val withHeaders = parts.headers.foldLeft(base) { case (response, (name, rendered)) =>
+          response.addHeader(name, rendered)
+        }
+        parts.body match {
+          case Some(body) if withHeaders.headers.rawGet("Content-Type").isEmpty =>
+            withHeaders.addHeader("Content-Type", body.contentType.render)
+          case _                                                                =>
+            withHeaders
+        }
+      case Left(message) => throw new IllegalArgumentException(message)
+    }
+  }
+
   private final case class ResponseParts(
     headers: Map[String, String],
     body: Option[Body],
+    status: Option[Status],
   )
 
   private val emptyParts: ResponseParts =
-    ResponseParts(Map.empty[String, String], None)
+    ResponseParts(Map.empty[String, String], None, None)
+
+  private def statusesOf[A](
+    codec: HttpCodec[CodecKind.Response, A],
+  ): Either[String, List[Status]] =
+    if (codec == null) Left("Cannot inspect response codec: codec is null")
+    else
+      (codec: HttpCodec[CodecKind.Response, A] @unchecked) match {
+        case HttpCodec.Empty                                       => Right(Nil)
+        case _: HttpCodec.Body[CodecKind.Response, A] @unchecked   => Right(Nil)
+        case _: HttpCodec.Header[CodecKind.Response, A] @unchecked => Right(Nil)
+        case statusCodec: HttpCodec.StatusCodec                    => Right(statusCodec.status.toOption.toList)
+        case combine: HttpCodec.Combine[CodecKind.Response, a, b, c] @unchecked   =>
+          for {
+            left   <- statusesOf(combine.left)
+            right  <- statusesOf(combine.right)
+            merged <- mergeCombinedStatuses(left, right)
+          } yield merged
+        case fallback: HttpCodec.Fallback[CodecKind.Response, a, b, c] @unchecked =>
+          for {
+            left  <- statusesOf(fallback.left)
+            right <- statusesOf(fallback.right)
+          } yield (left ++ right).distinct
+      }
+
+  private def mergeCombinedStatuses(left: List[Status], right: List[Status]): Either[String, List[Status]] =
+    (left, right) match {
+      case (Nil, r) => Right(r)
+      case (l, Nil) => Right(l)
+      case (l, r)   =>
+        val merged = (l ++ r).distinct
+        if (merged.size > 1)
+          Left(
+            s"Cannot determine response status: combined codec declares conflicting statuses ${merged.mkString(", ")}",
+          )
+        else Right(merged)
+    }
+
+  private final case class AcceptRange(mediaType: MediaType, quality: Double)
+
+  private def acceptHeaderOf(request: Request): Option[String] = {
+    val values = request.headers.rawGetAll("Accept").toList
+    if (values.isEmpty) None else Some(values.mkString(","))
+  }
+
+  private def parseAccept(header: Option[String]): List[AcceptRange] =
+    header.toList.flatMap(_.split(',')).flatMap { raw =>
+      val trimmed = raw.trim
+      if (trimmed.isEmpty) Nil
+      else {
+        val segments = trimmed.split(';').map(_.trim)
+        val mediaStr = segments.headOption.getOrElse("")
+        val quality  = segments.tail.collectFirst {
+          case param if param.toLowerCase.startsWith("q=") =>
+            try param.substring(2).trim.toDouble
+            catch { case _: NumberFormatException => 1.0 }
+        }
+          .getOrElse(1.0)
+        MediaType.parse(mediaStr).toOption.toList.map(mediaType => AcceptRange(mediaType, quality))
+      }
+    }
+
+  private def matchSpecificity(declared: MediaType, range: MediaType): Option[Int] = {
+    val declaredMain = declared.mainType.toLowerCase
+    val declaredSub  = declared.subType.toLowerCase
+    val rangeMain    = range.mainType.toLowerCase
+    val rangeSub     = range.subType.toLowerCase
+    if (rangeMain == "*" && rangeSub == "*") Some(1)
+    else if (rangeMain == "*" && rangeSub == declaredSub) Some(2)
+    else if (rangeMain == declaredMain && rangeSub == "*") Some(2)
+    else if (rangeMain == declaredMain && rangeSub == declaredSub) Some(4)
+    else if (rangeMain == declaredMain && rangeSub.startsWith("*+") && declaredSub.endsWith(rangeSub.substring(1)))
+      Some(3)
+    else None
+  }
 
   private def decodeRequestValue[A](
     codec: HttpCodec[CodecKind.Request, A],
     request: Request,
-  ): Either[String, A] =
+  ): Either[RequestDecodeError, A] =
     // The match is exhaustive for request-side codecs (`StatusCodec` is
     // response-only); `@unchecked` keeps the exhaustivity checker quiet,
     // with `null` handled explicitly above the match.
-    if (codec == null) Left("Cannot decode request: codec is null")
+    if (codec == null) Left(RequestDecodeError(Status.BadRequest, "Cannot decode request: codec is null"))
     else
       (codec: HttpCodec[CodecKind.Request, A] @unchecked) match {
         case HttpCodec.Empty                                                     => Right(().asInstanceOf[A])
         case body: HttpCodec.Body[CodecKind.Request, A] @unchecked               =>
-          decodeBody(body.schema, body.mediaTypes, request.body)
+          decodeRequestBody(body.schema, body.mediaTypes, request)
         case header: HttpCodec.Header[CodecKind.Request, A] @unchecked           =>
-          parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption)
+          parseLeaf("header", header.name, header.schema, request.headers.rawGet(header.name).toOption).left
+            .map(message => RequestDecodeError(Status.BadRequest, message))
         case query: HttpCodec.Query[A] @unchecked                                =>
-          parseLeaf("query", query.name, query.schema, request.url.queryParams.getFirst(query.name).toOption)
+          parseLeaf("query", query.name, query.schema, request.url.queryParams.getFirst(query.name).toOption).left
+            .map(message => RequestDecodeError(Status.BadRequest, message))
         case combine: HttpCodec.Combine[CodecKind.Request, a, b, c] @unchecked   =>
           decodeRequestCombine(combine.left, combine.right, combine.combiner, request)
         case fallback: HttpCodec.Fallback[CodecKind.Request, a, b, c] @unchecked =>
@@ -138,7 +390,7 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Request, B],
     combiner: Tuples.Tuples.WithOut[A, B, C],
     request: Request,
-  ): Either[String, C] =
+  ): Either[RequestDecodeError, C] =
     for {
       first  <- decodeRequestValue(left, request)
       second <- decodeRequestValue(right, request)
@@ -149,14 +401,25 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Request, B],
     alternator: Alternator.WithOut[A, B, C],
     request: Request,
-  ): Either[String, C] =
+  ): Either[RequestDecodeError, C] =
     decodeRequestValue(left, request) match {
       case Right(first)     => Right(alternator.combine(Left(first): Either[A, B]))
       case Left(firstError) =>
         decodeRequestValue(right, request) match {
           case Right(second)     => Right(alternator.combine(Right(second): Either[A, B]))
           case Left(secondError) =>
-            Left(s"Cannot decode request: neither alternative matched ($firstError; $secondError)")
+            val status =
+              if (
+                firstError.status == Status.UnsupportedMediaType ||
+                secondError.status == Status.UnsupportedMediaType
+              ) Status.UnsupportedMediaType
+              else Status.BadRequest
+            Left(
+              RequestDecodeError(
+                status,
+                s"Cannot decode request: neither alternative matched (${firstError.message}; ${secondError.message})",
+              ),
+            )
         }
     }
 
@@ -169,7 +432,7 @@ private[endpoint] object EndpointCodec {
       (codec: HttpCodec[CodecKind.Response, A] @unchecked) match {
         case HttpCodec.Empty                                                      => Right(().asInstanceOf[A])
         case body: HttpCodec.Body[CodecKind.Response, A] @unchecked               =>
-          decodeBody(body.schema, body.mediaTypes, response.body)
+          decodeResponseBody(body.schema, body.mediaTypes, response.body)
         case header: HttpCodec.Header[CodecKind.Response, A] @unchecked           =>
           parseLeaf("header", header.name, header.schema, response.headers.rawGet(header.name).toOption)
         case _: HttpCodec.StatusCodec                                             =>
@@ -196,38 +459,55 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Response, B],
     alternator: Alternator.WithOut[A, B, C],
     response: Response,
-  ): Either[String, C] =
-    decodeResponseValue(left, response) match {
-      case Right(first)     => Right(alternator.combine(Left(first): Either[A, B]))
-      case Left(firstError) =>
-        decodeResponseValue(right, response) match {
-          case Right(second)     => Right(alternator.combine(Right(second): Either[A, B]))
-          case Left(secondError) =>
-            Left(s"Cannot decode response: neither alternative matched ($firstError; $secondError)")
-        }
-    }
+  ): Either[String, C] = {
+    val leftStatuses   = statusesOf(left).getOrElse(Nil)
+    val rightStatuses  = statusesOf(right).getOrElse(Nil)
+    val rightPreferred = rightStatuses.contains(response.status) && !leftStatuses.contains(response.status)
+    if (rightPreferred)
+      decodeResponseValue(right, response) match {
+        case Right(second)    => Right(alternator.combine(Right(second): Either[A, B]))
+        case Left(rightError) =>
+          decodeResponseValue(left, response) match {
+            case Right(first)    => Right(alternator.combine(Left(first): Either[A, B]))
+            case Left(leftError) =>
+              Left(s"Cannot decode response: neither alternative matched ($leftError; $rightError)")
+          }
+      }
+    else
+      decodeResponseValue(left, response) match {
+        case Right(first)    => Right(alternator.combine(Left(first): Either[A, B]))
+        case Left(leftError) =>
+          decodeResponseValue(right, response) match {
+            case Right(second)    => Right(alternator.combine(Right(second): Either[A, B]))
+            case Left(rightError) =>
+              Left(s"Cannot decode response: neither alternative matched ($leftError; $rightError)")
+          }
+      }
+  }
 
   private def encodeResponseValue[A](
     codec: HttpCodec[CodecKind.Response, A],
     value: A,
+    acceptHeader: Option[String],
   ): Either[String, ResponseParts] =
     if (codec == null) Left("Cannot encode response: codec is null")
     else
       (codec: HttpCodec[CodecKind.Response, A] @unchecked) match {
         case HttpCodec.Empty                                                      => Right(emptyParts)
         case body: HttpCodec.Body[CodecKind.Response, A] @unchecked               =>
-          encodeResponseBody(body.schema, body.mediaTypes, value).map(encoded => emptyParts.copy(body = Some(encoded)))
+          encodeResponseBody(body.schema, body.mediaTypes, value, acceptHeader)
+            .map(encoded => emptyParts.copy(body = Some(encoded)))
         case header: HttpCodec.Header[CodecKind.Response, A] @unchecked           =>
           renderResponseHeader(header.name, header.schema, value).map {
             case Some(rendered) => emptyParts.copy(headers = Map(header.name -> rendered))
             case None           => emptyParts
           }
-        case _: HttpCodec.StatusCodec                                             =>
-          Right(emptyParts)
+        case statusCodec: HttpCodec.StatusCodec                                   =>
+          Right(emptyParts.copy(status = statusCodec.status.toOption))
         case combine: HttpCodec.Combine[CodecKind.Response, a, b, c] @unchecked   =>
-          encodeResponseCombine(combine.left, combine.right, combine.combiner, value)
+          encodeResponseCombine(combine.left, combine.right, combine.combiner, value, acceptHeader)
         case fallback: HttpCodec.Fallback[CodecKind.Response, a, b, c] @unchecked =>
-          encodeResponseFallback(fallback.left, fallback.right, fallback.alternator, value)
+          encodeResponseFallback(fallback.left, fallback.right, fallback.alternator, value, acceptHeader)
       }
 
   private def encodeResponseCombine[A, B, C](
@@ -235,11 +515,12 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Response, B],
     combiner: Tuples.Tuples.WithOut[A, B, C],
     value: C,
+    acceptHeader: Option[String],
   ): Either[String, ResponseParts] =
     for {
       pair   <- splitResponseTuple(combiner, value)
-      first  <- encodeResponseValue(left, pair._1)
-      second <- encodeResponseValue(right, pair._2)
+      first  <- encodeResponseValue(left, pair._1, acceptHeader)
+      second <- encodeResponseValue(right, pair._2, acceptHeader)
       merged <- first.merge(second)
     } yield merged
 
@@ -255,13 +536,16 @@ private[endpoint] object EndpointCodec {
     right: HttpCodec[CodecKind.Response, B],
     alternator: Alternator.WithOut[A, B, C],
     value: C,
+    acceptHeader: Option[String],
   ): Either[String, ResponseParts] =
     try
       alternator.separate(value) match {
         case Left(first)   =>
-          encodeResponseValue(left, first).left.map(message => s"Fallback (first alternative) failed: $message")
+          encodeResponseValue(left, first, acceptHeader).left
+            .map(message => s"Fallback (first alternative) failed: $message")
         case Right(second) =>
-          encodeResponseValue(right, second).left.map(message => s"Fallback (second alternative) failed: $message")
+          encodeResponseValue(right, second, acceptHeader).left
+            .map(message => s"Fallback (second alternative) failed: $message")
       }
     catch {
       case scala.util.control.NonFatal(e) => Left(s"Fallback dispatch failed: ${e.getMessage}")
@@ -368,10 +652,11 @@ private[endpoint] object EndpointCodec {
     schema: Schema[A],
     mediaTypes: Chunk[MediaType],
     value: A,
+    acceptHeader: Option[String],
   ): Either[String, Body] =
     try {
       val bytes = schema.jsonCodec.encode(value)
-      Right(Body.fromArray(bytes, contentTypeFor(mediaTypes)))
+      Right(Body.fromArray(bytes, contentTypeFor(mediaTypes, acceptHeader)))
     } catch {
       case scala.util.control.NonFatal(e) => Left(s"Cannot encode response body: ${e.getMessage}")
     }
@@ -383,19 +668,126 @@ private[endpoint] object EndpointCodec {
     }
 
   /**
-   * Decodes a body through its schema's JSON codec whatever the codec's
-   * declared media types say (JSON-attempt fallback): a declared `text/csv`
-   * body carrying JSON still decodes, and anything else fails with an error
-   * naming both the JSON attempt and the declared media type — never a silent
-   * empty value.
+   * Decodes a request body according to the actual request `Content-Type`:
+   *
+   *   - JSON-ish (`application/json` or `application/\*+json`) decodes through
+   *     the schema's JSON codec.
+   *   - Multipart dispatches to the [[decodeMultipartBody]] extension seam.
+   *   - Any other non-JSON content type fails with `415 Unsupported Media Type`
+   *     naming both the declared and actual media types; garbage bytes are
+   *     never silently decoded as JSON.
+   *   - A body with no `Content-Type` header and the default
+   *     `application/octet-stream` body type keeps the legacy in-process JSON
+   *     attempt, since it carries no declared content type at all.
    */
-  private def decodeBody[A](schema: Schema[A], mediaTypes: Chunk[MediaType], body: Body): Either[String, A] =
-    schema.jsonCodec.decode(body.toArray) match {
-      case Right(parsed) => Right(parsed)
-      case Left(error)   =>
+  private def decodeRequestBody[A](
+    schema: Schema[A],
+    mediaTypes: Chunk[MediaType],
+    request: Request,
+  ): Either[RequestDecodeError, A] = {
+    val headerRaw         = request.headers.rawGet("Content-Type").toOption
+    val headerContentType = headerRaw.flatMap(raw => ContentType.parse(raw).toOption)
+    val bodyContentType   = request.body.contentType
+    val actualContentType =
+      if (isJsonMediaType(bodyContentType.mediaType)) bodyContentType
+      else headerContentType.getOrElse(bodyContentType)
+    val actualMediaType   = actualContentType.mediaType
+    val actualLabel       = headerContentType.map(_.mediaType.fullType).getOrElse(actualMediaType.fullType)
+
+    if (isJsonMediaType(actualMediaType))
+      decodeJsonRequestBody(schema, mediaTypes, actualMediaType, request.body)
+    else if (actualMediaType.mainType.equalsIgnoreCase("multipart"))
+      decodeMultipartBody(schema, mediaTypes, actualMediaType, request.body)
+    else if (
+      headerRaw.isEmpty &&
+      actualMediaType.mainType.equalsIgnoreCase("application") &&
+      actualMediaType.subType.equalsIgnoreCase("octet-stream")
+    )
+      decodeJsonRequestBody(schema, mediaTypes, actualMediaType, request.body)
+    else
+      Left(
+        RequestDecodeError(
+          Status.UnsupportedMediaType,
+          s"Cannot decode request body: unsupported Content-Type '$actualLabel' " +
+            s"(declared media types: ${describeMediaTypes(mediaTypes)}); " +
+            s"only JSON media types (application/json, application/*+json) are supported",
+        ),
+      )
+  }
+
+  private def isJsonMediaType(mediaType: MediaType): Boolean = {
+    val main = mediaType.mainType.toLowerCase
+    val sub  = mediaType.subType.toLowerCase
+    main == "application" && (sub == "json" || sub.endsWith("+json"))
+  }
+
+  private def decodeJsonRequestBody[A](
+    schema: Schema[A],
+    mediaTypes: Chunk[MediaType],
+    actualMediaType: MediaType,
+    body: Body,
+  ): Either[RequestDecodeError, A] =
+    try
+      schema.jsonCodec.decode(body.toArray) match {
+        case Right(parsed) => Right(parsed)
+        case Left(error)   =>
+          Left(
+            RequestDecodeError(
+              Status.BadRequest,
+              s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}, " +
+                s"actual: ${actualMediaType.fullType}): ${error.getMessage}",
+            ),
+          )
+      }
+    catch {
+      case scala.util.control.NonFatal(e) =>
         Left(
-          s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): " +
-            s"${error.getMessage}",
+          RequestDecodeError(
+            Status.BadRequest,
+            s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}, " +
+              s"actual: ${actualMediaType.fullType}): ${e.getMessage}",
+          ),
+        )
+    }
+
+  /**
+   * Extension point for a future multipart/form-data codec branch. Multipart
+   * decoding is intentionally not implemented in this bridge; the content-type
+   * dispatcher in [[decodeRequestBody]] already routes multipart requests here
+   * so adding the codec later only requires replacing this method body.
+   */
+  private[endpoint] def decodeMultipartBody[A](
+    schema: Schema[A],
+    mediaTypes: Chunk[MediaType],
+    actualMediaType: MediaType,
+    body: Body,
+  ): Either[RequestDecodeError, A] =
+    Left(
+      RequestDecodeError(
+        Status.UnsupportedMediaType,
+        s"Cannot decode multipart request body (declared media type: ${describeMediaTypes(mediaTypes)}, " +
+          s"actual: ${actualMediaType.fullType}): multipart decoding is not implemented",
+      ),
+    )
+
+  private def decodeResponseBody[A](
+    schema: Schema[A],
+    mediaTypes: Chunk[MediaType],
+    body: Body,
+  ): Either[String, A] =
+    try
+      schema.jsonCodec.decode(body.toArray) match {
+        case Right(parsed) => Right(parsed)
+        case Left(error)   =>
+          Left(
+            s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): " +
+              s"${error.getMessage}",
+          )
+      }
+    catch {
+      case scala.util.control.NonFatal(e) =>
+        Left(
+          s"Cannot decode body as JSON (declared media type: ${describeMediaTypes(mediaTypes)}): ${e.getMessage}",
         )
     }
 
@@ -405,7 +797,7 @@ private[endpoint] object EndpointCodec {
 
   private def encodeBody[A](schema: Schema[A], mediaTypes: Chunk[MediaType], value: A): Body = {
     val bytes = schema.jsonCodec.encode(value)
-    Body.fromArray(bytes, contentTypeFor(mediaTypes))
+    Body.fromArray(bytes, contentTypeFor(mediaTypes, None))
   }
 
   /** Extracts the [[Schema]] backing a codec when it is body-shaped. */
@@ -421,20 +813,34 @@ private[endpoint] object EndpointCodec {
         case (Some(_), Some(_)) =>
           Left("Cannot encode response: codec tree contains more than one body")
         case _                  =>
-          Right(
-            ResponseParts(
-              self.headers ++ that.headers,
-              self.body.orElse(that.body),
-            ),
-          )
+          (self.status, that.status) match {
+            case (Some(leftStatus), Some(rightStatus)) if leftStatus != rightStatus =>
+              Left(
+                s"Cannot encode response: codec tree declares conflicting statuses " +
+                  s"${leftStatus} and ${rightStatus}",
+              )
+            case statusPair                                                         =>
+              val status = statusPair match {
+                case (Some(leftStatus), _)  => Some(leftStatus)
+                case (_, Some(rightStatus)) => Some(rightStatus)
+                case _                      => None
+              }
+              Right(
+                ResponseParts(
+                  self.headers ++ that.headers,
+                  self.body.orElse(that.body),
+                  status,
+                ),
+              )
+          }
       }
   }
 
   /**
    * Picks a [[ContentType]] from the codec's declared media types, honoring the
-   * first declared entry and defaulting to `application/json`.
+   * request `Accept` header when present and falling back to the first declared
+   * entry (or `application/json` when none are declared).
    */
-  private def contentTypeFor(mediaTypes: Chunk[MediaType]): ContentType =
-    if (mediaTypes.isEmpty) jsonContentType
-    else ContentType(mediaTypes.head)
+  private def contentTypeFor(mediaTypes: Chunk[MediaType], acceptHeader: Option[String]): ContentType =
+    ContentType(selectMediaType(mediaTypes, acceptHeader))
 }
