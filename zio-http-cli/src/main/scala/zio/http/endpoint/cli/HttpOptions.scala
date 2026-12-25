@@ -414,7 +414,19 @@ private[cli] object HttpOptions {
             .map(_.toString)
         case SegmentCodec.Text(name)        => Options.text(name)
         case SegmentCodec.IntSeg(name)      => Options.integer(name).map(_.toInt).map(_.toString)
-        case SegmentCodec.LongSeg(name)     => Options.integer(name).map(_.toInt).map(_.toString)
+        case SegmentCodec.LongSeg(name)     =>
+          Options
+            .integer(name)
+            .mapOrFail { value =>
+              if (value.isValidLong) Right(value.toLong.toString)
+              else
+                Left(
+                  ValidationError(
+                    ValidationErrorType.InvalidValue,
+                    HelpDoc.p(HelpDoc.Span.code(s"$value is out of range for a long")),
+                  ),
+                )
+            }
         case SegmentCodec.BoolSeg(name)     => Options.boolean(name).map(_.toString)
         case SegmentCodec.Literal(value)    => Options.Empty.map(_ => value)
         case SegmentCodec.Trailing          => Options.none.map(_.toString)
