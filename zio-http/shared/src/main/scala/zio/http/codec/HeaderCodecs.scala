@@ -304,6 +304,20 @@ private[codec] trait HeaderCodecs {
   /** The codec for the `Content-Type` header, as a `Header.ContentType`. */
   final val contentType: HeaderCodec[Header.ContentType] = header(Header.ContentType)
 
+  /**
+   * The codec for the `Content-Type` header, requiring the media type to match
+   * `mediaType`. Media type parameters such as `charset` and the multipart
+   * `boundary` are ignored on both sides, because a boundary is always present
+   * on multipart requests and cannot be known in advance.
+   *
+   * Encoding writes only the media type, with no parameters.
+   */
+  def contentType(mediaType: MediaType): HeaderCodec[Unit] =
+    header(Header.ContentType).transformOrFailLeft { contentType =>
+      if (mediaType.matches(contentType.mediaType, ignoreParameters = true)) Right(())
+      else Left(s"Expected ${mediaType.fullType} but found ${contentType.mediaType.fullType}")
+    }(_ => Header.ContentType(mediaType))
+
   /** The codec for the `Cookie` header, as a `Header.Cookie`. */
   final val cookie: HeaderCodec[Header.Cookie] = header(Header.Cookie)
 

@@ -765,6 +765,11 @@ final case class Endpoint[PathInput, Input, Err, Output, Auth <: AuthType](
    * Returns a new endpoint that also reads the request body as an `Input2` and
    * adds it to the input. `name` is the name of the body's part when the
    * request is `multipart/form-data`.
+   *
+   * A single named input also decodes `multipart/form-data` requests, but the
+   * part name must match `name` and no extra parts may be sent. Generated
+   * OpenAPI documentation still describes a single input as its default media
+   * type rather than multipart.
    */
   def in[Input2: HttpContentCodec](name: String)(implicit
     combiner: Combiner[Input, Input2],
@@ -774,7 +779,9 @@ final case class Endpoint[PathInput, Input, Err, Output, Auth <: AuthType](
   /**
    * Returns a new endpoint that also reads the request body as an `Input2` and
    * adds it to the input. `name` is the name of the body's part when the
-   * request is `multipart/form-data`, and `doc` is the body's documentation.
+   * request is `multipart/form-data`, and `doc` is the body's documentation. A
+   * single named input decodes `multipart/form-data` requests, but the part
+   * name must match `name` and no extra parts may be sent.
    */
   def in[Input2: HttpContentCodec](name: String, doc: Doc)(implicit
     combiner: Combiner[Input, Input2],
@@ -806,7 +813,9 @@ final case class Endpoint[PathInput, Input, Err, Output, Auth <: AuthType](
   /**
    * Returns a new endpoint that also reads the request body as an `Input2` in
    * the media type `mediaType` and adds it to the input. `name` is the name of
-   * the body's part when the request is `multipart/form-data`. It throws an
+   * the body's part when the request is `multipart/form-data`; a single named
+   * input decodes `multipart/form-data` requests, but the part name must match
+   * `name` and no extra parts may be sent. It throws an
    * `IllegalArgumentException` when the codec of `Input2` does not support
    * `mediaType`.
    */
@@ -819,8 +828,10 @@ final case class Endpoint[PathInput, Input, Err, Output, Auth <: AuthType](
    * Returns a new endpoint that also reads the request body as an `Input2` in
    * the media type `mediaType` and adds it to the input. `name` is the name of
    * the body's part when the request is `multipart/form-data`, and `doc` is the
-   * body's documentation. It throws an `IllegalArgumentException` when the
-   * codec of `Input2` does not support `mediaType`.
+   * body's documentation; a single named input decodes `multipart/form-data`
+   * requests, but the part name must match `name` and no extra parts may be
+   * sent. It throws an `IllegalArgumentException` when the codec of `Input2`
+   * does not support `mediaType`.
    */
   def in[Input2: HttpContentCodec](mediaType: MediaType, name: String, doc: Doc)(implicit
     combiner: Combiner[Input, Input2],
@@ -902,7 +913,11 @@ final case class Endpoint[PathInput, Input, Err, Output, Auth <: AuthType](
 
   /**
    * Returns a new endpoint derived from this one, whose input type is a stream
-   * of the specified type.
+   * of the specified type. `name` is the name of the body's part when the
+   * request is `multipart/form-data`. A single streaming input is parsed lazily
+   * as the stream is consumed, so validation of the multipart body, including
+   * missing or extra parts, happens on consumption. The returned stream is
+   * single-use.
    */
   def inStream[Input2: HttpContentCodec](name: String)(implicit
     combiner: Combiner[Input, ZStream[Any, Nothing, Input2]],
@@ -919,7 +934,11 @@ final case class Endpoint[PathInput, Input, Err, Output, Auth <: AuthType](
 
   /**
    * Returns a new endpoint derived from this one, whose input type is a stream
-   * of the specified type and is documented.
+   * of the specified type and is documented. `name` is the name of the body's
+   * part when the request is `multipart/form-data`. A single streaming input is
+   * parsed lazily as the stream is consumed, so validation of the multipart
+   * body, including missing or extra parts, happens on consumption. The
+   * returned stream is single-use.
    */
   def inStream[Input2: HttpContentCodec](name: String, doc: Doc)(implicit
     combiner: Combiner[Input, ZStream[Any, Nothing, Input2]],

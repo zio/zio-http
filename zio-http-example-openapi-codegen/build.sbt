@@ -12,7 +12,7 @@ publish / skip  := true
 publishArtifact := false
 run / fork      := true
 
-libraryDependencies += "dev.zio" %% "zio-http" % "3.12.0"
+libraryDependencies += "dev.zio" %% "zio-http" % "3.12.1"
 
 Compile / sourceGenerators += Def.task {
   val spec      = (Compile / sourceDirectory).value / "openapi" / "petstore.yaml"

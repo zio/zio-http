@@ -1,7 +1,7 @@
 //> using scala 2.13.18
 //> using platform js
 //> using jsVersion 1.23.0
-//> using dep "dev.zio::zio-http::3.12.0"
+//> using dep "dev.zio::zio-http::3.12.1"
 //> using file BookApi.scala
 // A Scala.js program for the browser. Link it to main.js from this folder:
 //   scala-cli --power package --js --js-cli-on-jvm BrowserClient.scala -o main.js -f

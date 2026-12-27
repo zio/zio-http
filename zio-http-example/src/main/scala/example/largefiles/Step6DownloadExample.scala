@@ -1,5 +1,5 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
 //> using file Uploads.scala
 // Run from this folder:  scala-cli run Step6DownloadExample.scala
 // Or from the repository root:  sbt "zioHttpExample/runMain example.largefiles.Step6DownloadExample"

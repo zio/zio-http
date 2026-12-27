@@ -113,11 +113,11 @@ object MediaType extends MediaTypes {
   def forContentType(contentType: String): Option[MediaType] = {
     val index = contentType.indexOf(';')
     if (index == -1) {
-      val contentTypeLC = contentType.toLowerCase
+      val contentTypeLC = contentType.toLowerCase(java.util.Locale.ROOT)
       contentTypeMap.get(contentTypeLC).orElse(parseCustomMediaType(contentTypeLC))
     } else {
       val (contentType1, parameter) = contentType.splitAt(index)
-      val contentTypeLC             = contentType1.toLowerCase
+      val contentTypeLC             = contentType1.toLowerCase(java.util.Locale.ROOT)
       contentTypeMap
         .get(contentTypeLC)
         .orElse(parseCustomMediaType(contentTypeLC))

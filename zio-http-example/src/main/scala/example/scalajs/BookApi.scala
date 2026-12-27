@@ -1,5 +1,5 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http::3.12.0"
+//> using dep "dev.zio::zio-http::3.12.1"
 // The types and the endpoint that BookServer (JVM) and the Scala.js clients share.
 
 package example.scalajs

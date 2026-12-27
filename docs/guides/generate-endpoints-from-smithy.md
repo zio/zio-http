@@ -338,7 +338,7 @@ The bookstore uses only part of what the generator reads. This table lists how t
 | `enum`                                          | A sealed trait with one case class per value; JSON uses the case name, not the value after `=`    |
 | `timestamp`, `blob`, `document`                 | `java.time.Instant`, `Chunk[Byte]`, `zio.json.ast.Json`                                           |
 
-An `@httpHeader` member whose name is well known, such as `Authorization`, gets a typed `HeaderCodec.<name>`; any other name gets `HeaderCodec.name[String]("name")` with the name in lowercase.
+An `@httpHeader` member whose name is well known, such as `Authorization`, gets a typed `HeaderCodec.<name>`; any other name gets `HeaderCodec.headerAs[String]("name")` with the name in lowercase.
 
 The generator produces no code for operations without `@http`, for `service` and `resource` shapes, or for authentication traits. It adds no response header codec for `@httpHeader` members of output structures; such a member stays an ordinary field of the output case class and is written in the JSON body.
 
