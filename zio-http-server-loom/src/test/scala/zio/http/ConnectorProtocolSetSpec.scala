@@ -23,6 +23,12 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
       privateKey = TlsSource.PemString(Secret("KEY")),
     )
 
+  private def tlsShared: TlsConfig =
+    tlsCfg.copy(alpnProtocols = List("h2", "http/1.1"), alpnPolicy = AlpnPolicy.NegotiateH2Preferred)
+
+  private def tlsH1: TlsConfig =
+    tlsCfg.copy(alpnProtocols = List("http/1.1"), alpnPolicy = AlpnPolicy.NegotiateH2Preferred)
+
   private def leftMessage(result: Either[ConnectorFailure, Any]): String =
     result match {
       case Left(failure) => failure.message
@@ -67,6 +73,15 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
       },
       test("legacy H2 maps to the H2-only set") {
         assertTrue(ProtocolSet.fromLegacy(Protocol.H2(tlsCfg)) == Right(ProtocolSet.h2Only))
+      },
+      test("legacy H1 TLS maps to the H1-only protocol set") {
+        assertTrue(ProtocolSet.fromLegacy(Protocol.H1(tlsH1)) == Right(ProtocolSet.h1Only))
+      },
+      test("shared protocol variants map to their shared sets") {
+        assertTrue(
+          ProtocolSet.fromLegacy(Protocol.H1H2(tlsShared)) == Right(ProtocolSet.h1h2),
+          ProtocolSet.fromLegacy(Protocol.H1H2C()) == Right(ProtocolSet.h1h2c),
+        )
       },
       test("legacy H3 has no set mapping and fails typed") {
         assertTrue(ProtocolSet.fromLegacy(Protocol.H3(tlsCfg)) == Left(ConnectorFailure.H3NotAdvertised))
@@ -247,6 +262,99 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
         val c = Connector(bind = BindAddress.localhost(0), negotiation = NegotiationPolicy.TlsAlpn)
         assertTrue(c.validate.isLeft, leftMessage(c.validate).nonEmpty)
       },
+      test("H1 TLS connector validates with http/1.1 ALPN and NegotiateH2Preferred") {
+        val c = Connector(bind = BindAddress.localhost(0), protocol = Protocol.H1(tlsH1))
+        assertTrue(
+          c.tlsPresent,
+          c.effectiveProtocolSet == Right(ProtocolSet.h1Only),
+          c.validate.isRight,
+        )
+      },
+      test("H1 TLS rejects StrictH2 and non-http/1.1 ALPN lists before bind") {
+        val strict = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1(tlsH1.copy(alpnPolicy = AlpnPolicy.StrictH2)),
+        )
+        val wrong  = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1(tlsCfg),
+        )
+        assertTrue(
+          strict.validate.isLeft,
+          leftMessage(strict.validate).nonEmpty,
+          wrong.validate.isLeft,
+          leftMessage(wrong.validate).nonEmpty,
+        )
+      },
+      test("shared TLS H1+H2 validates from alpnProtocols and requires NegotiateH2Preferred") {
+        val viaVariant = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2(tlsShared),
+          negotiation = NegotiationPolicy.TlsAlpn,
+        )
+        val viaH2Alpn  = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H2(tlsShared),
+          negotiation = NegotiationPolicy.TlsAlpn,
+        )
+        val strict     = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2(tlsShared.copy(alpnPolicy = AlpnPolicy.StrictH2)),
+          negotiation = NegotiationPolicy.TlsAlpn,
+        )
+        assertTrue(
+          viaVariant.effectiveProtocolSet == Right(ProtocolSet.h1h2),
+          viaVariant.validate.isRight,
+          viaH2Alpn.effectiveProtocolSet == Right(ProtocolSet.h1h2),
+          viaH2Alpn.validate.isRight,
+          strict.validate.isLeft,
+          leftMessage(strict.validate).nonEmpty,
+        )
+      },
+      test("shared cleartext H1+H2C validates under CleartextPreface and rejects TLS/Single") {
+        val shared = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2C(),
+          negotiation = NegotiationPolicy.CleartextPreface,
+        )
+        val viaH2C = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H2C(),
+          negotiation = NegotiationPolicy.CleartextPreface,
+        )
+        val single = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2C(),
+        )
+        val tls    = Connector(
+          bind = BindAddress.localhost(0),
+          protocol = Protocol.H1H2(tlsShared),
+          negotiation = NegotiationPolicy.CleartextPreface,
+        )
+        assertTrue(
+          shared.effectiveProtocolSet == Right(ProtocolSet.h1h2c),
+          shared.validate.isRight,
+          viaH2C.effectiveProtocolSet == Right(ProtocolSet.h1h2c),
+          viaH2C.validate.isRight,
+          single.validate.isLeft,
+          tls.validate.isLeft,
+        )
+      },
+      test("preface knobs default and validate positivity") {
+        val c        = Connector(bind = BindAddress.localhost(0))
+        assertTrue(
+          Connector.DefaultPrefaceTimeoutMs == 5000L,
+          Connector.DefaultMaxHalfPrefaceConnections == 100,
+          c.prefaceTimeoutMs == Connector.DefaultPrefaceTimeoutMs,
+          c.maxHalfPrefaceConnections == Connector.DefaultMaxHalfPrefaceConnections,
+        )
+        var rejected = false
+        try Connector(bind = BindAddress.localhost(0), maxHalfPrefaceConnections = 0)
+        catch {
+          case _: IllegalArgumentException => rejected = true
+        }
+        assertTrue(rejected)
+      },
     ),
     suite("invalid configuration corpus")(
       test("every corpus entry fails with its typed failure") {
@@ -330,6 +438,20 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
         val all: List[AppProtocol] = List(AppProtocol.Http1, AppProtocol.H2C, AppProtocol.H2)
         assertTrue(
           all.forall(p => AppProtocol.schema.fromDynamicValue(AppProtocol.schema.toDynamicValue(p)) == Right(p)),
+        )
+      },
+      test("every Protocol variant round-trips including shared and H1 TLS shapes") {
+        val all: List[Protocol] = List(
+          Protocol.H1C(),
+          Protocol.H1(tlsH1),
+          Protocol.H2C(),
+          Protocol.H1H2C(),
+          Protocol.H2(tlsCfg),
+          Protocol.H1H2(tlsShared),
+          Protocol.H3(tlsCfg),
+        )
+        assertTrue(
+          all.forall(p => Protocol.schema.fromDynamicValue(Protocol.schema.toDynamicValue(p)) == Right(p)),
         )
       },
       test("every TransportKind round-trips") {

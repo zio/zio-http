@@ -209,16 +209,20 @@ object ProtocolSet {
   }
 
   /**
-   * Migration from the prior unreleased single-`protocol` shape. `H1C` maps to
-   * the H1-only set, `H2C` and `H2` map to their singleton sets; `H3` has no
-   * mapping and reports [[ConnectorFailure.H3NotAdvertised]] — H3 is not
-   * advertised or runnable.
+   * Migration from the prior unreleased single-`protocol` shape. `H1C` and TLS
+   * `H1` map to the H1-only set, `H2C` and `H2` map to their singleton sets,
+   * shared `H1H2`/`H1H2C` map to their shared sets; `H3` has no mapping and
+   * reports [[ConnectorFailure.H3NotAdvertised]] — H3 is not advertised or
+   * runnable.
    */
   def fromLegacy(protocol: Protocol): Either[ConnectorFailure, ProtocolSet] =
     protocol match {
       case Protocol.H1C()       => Right(h1Only)
+      case Protocol.H1(_)       => Right(h1Only)
       case Protocol.H2C(_)      => Right(h2cOnly)
+      case Protocol.H1H2C(_)    => Right(h1h2c)
       case Protocol.H2(_, _)    => Right(h2Only)
+      case Protocol.H1H2(_, _)  => Right(h1h2)
       case Protocol.H3(_, _, _) => Left(ConnectorFailure.H3NotAdvertised)
     }
 
@@ -491,15 +495,21 @@ object ConnectorMigration {
    */
   val defaultTransport: TransportKind       = TransportKind.Tcp
   val defaultNegotiation: NegotiationPolicy = NegotiationPolicy.Single
+  val defaultPrefaceTimeoutMs: Long         = Connector.DefaultPrefaceTimeoutMs
+  val defaultMaxHalfPrefaceConnections: Int = Connector.DefaultMaxHalfPrefaceConnections
+
+  private val newFieldNames: Set[String] =
+    Set("transport", "negotiation", "prefaceTimeoutMs", "maxHalfPrefaceConnections")
 
   /**
    * Reproduces the exact pre-change encoded shape of `connector`: every field
-   * the prior shape wrote, minus `transport`/`negotiation`.
+   * the prior shape wrote, minus the fields added by the connector model
+   * evolution (`transport`/`negotiation` and the cleartext preface knobs).
    */
   def toLegacyRecord(connector: Connector): DynamicValue =
     Connector.schema.toDynamicValue(connector) match {
       case DynamicValue.Record(fields) =>
-        DynamicValue.Record(fields.filter { case (name, _) => name != "transport" && name != "negotiation" })
+        DynamicValue.Record(fields.filter { case (name, _) => !newFieldNames.contains(name) })
       case other                       =>
         throw new IllegalStateException("Connector must encode as a record but encoded as " + other)
     }
@@ -514,14 +524,23 @@ object ConnectorMigration {
     record match {
       case DynamicValue.Record(fields) =>
         val names   = fields.map(_._1).toSet
+        val missing = newFieldNames.filterNot(names.contains)
         val patched =
-          if (names.contains("transport") && names.contains("negotiation")) record
+          if (missing.isEmpty) record
           else {
             var extended = fields
             if (!names.contains("transport"))
               extended = extended :+ (("transport", TransportKind.schema.toDynamicValue(defaultTransport)))
             if (!names.contains("negotiation"))
               extended = extended :+ (("negotiation", NegotiationPolicy.schema.toDynamicValue(defaultNegotiation)))
+            if (!names.contains("prefaceTimeoutMs"))
+              extended = extended :+ (
+                ("prefaceTimeoutMs", Schema[Long].toDynamicValue(defaultPrefaceTimeoutMs))
+              )
+            if (!names.contains("maxHalfPrefaceConnections"))
+              extended = extended :+ (
+                ("maxHalfPrefaceConnections", Schema[Int].toDynamicValue(defaultMaxHalfPrefaceConnections))
+              )
             DynamicValue.Record(extended)
           }
         Connector.schema.fromDynamicValue(patched).left.map(_.toString)

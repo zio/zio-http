@@ -52,10 +52,13 @@ final class H2Transport[Ctx](
     LoggerProvider.builder.addLogRecordProcessor(new ConsoleLogRecordProcessor).build().get("zio.http.h2.H2Transport")
 
   private val http2Config = connector.protocol match {
-    case Protocol.H1C()        => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
-    case Protocol.H2C(http2)   => http2
-    case Protocol.H2(_, http2) => http2
-    case Protocol.H3(_, _, _)  => throw new UnsupportedOperationException("H3/QUIC is not implemented yet")
+    case Protocol.H1C()          => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
+    case Protocol.H1(_)          => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
+    case Protocol.H2C(http2)     => http2
+    case Protocol.H1H2C(http2)   => http2
+    case Protocol.H2(_, http2)   => http2
+    case Protocol.H1H2(_, http2) => http2
+    case Protocol.H3(_, _, _)    => throw new UnsupportedOperationException("H3/QUIC is not implemented yet")
   }
 
   // Single source for the wire SETTINGS payload: validated eagerly so an
@@ -69,52 +72,14 @@ final class H2Transport[Ctx](
           host,
           port,
           tlsConfig,
-          (input, output, peer) => {
-            activeConnectionCount.incrementAndGet()
-            activeConnections.add(1L, "protocol" -> protocolName)
-            try {
-              val flowController =
-                new FlowController(H2Settings.DefaultInitialWindowSize.toInt, http2Config.initialWindowSize)
-              val hpackCodec     = new HpackCodec()
-              // Trust inputs (peer IP literal, mTLS cert presence) are
-              // connection-stable: decide once per connection so the
-              // per-request path never re-parses the peer IP.
-              val peerTrusted    = dispatch.isPeerTrusted(peer)
-              val connection     =
-                new H2Connection(
-                  input = input,
-                  output = output,
-                  maxConcurrentStreams = http2Config.maxConcurrentStreams,
-                  flowController = flowController,
-                  hpackCodec = hpackCodec,
-                  localSettings = Some(localSettings),
-                  maxHeaderListSize = http2Config.maxHeaderListSize,
-                  idleTimeoutMs = H2ConnectionControl.idleTimeoutMs(connector),
-                  requestTimeoutMs = connector.requestTimeoutMs,
-                  headerTimeoutMs = connector.headerTimeoutMs,
-                  readBufferSize = connector.readBufferBytes,
-                )
-              connection.run(stream => handleStream(stream, flowController, hpackCodec, connection, peer, peerTrusted))
-            } catch {
-              case e: Throwable =>
-                logger.error(
-                  "H2 connection error",
-                  "protocol"      -> AttributeValue.StringValue(protocolName),
-                  "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
-                  "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
-                  "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
-                )
-            } finally {
-              activeConnectionCount.decrementAndGet()
-              activeConnections.add(-1L, "protocol" -> protocolName)
-            }
-          },
+          conn => serveAccepted(conn),
         )
         val bound    = listener.start()
         BoundConnectorHandle(
           BoundConnector(BoundAddress.Tcp(bound.host, bound.port), connector.protocol),
           bound.close,
           bound.isRunning,
+          bound.stopAccepting,
         )
       case BindAddress.Unix(path)      =>
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)
@@ -122,11 +87,65 @@ final class H2Transport[Ctx](
 
   private def tlsConfig =
     connector.protocol match {
-      case Protocol.H1C()       => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
-      case Protocol.H2C(_)      => None
-      case Protocol.H2(tls, _)  => Some(tls)
-      case Protocol.H3(_, _, _) => None
+      case Protocol.H1C()        => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
+      case Protocol.H1(_)        => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
+      case Protocol.H2C(_)       => None
+      case Protocol.H1H2C(_)     => None
+      case Protocol.H2(tls, _)   => Some(tls)
+      case Protocol.H1H2(tls, _) => Some(tls)
+      case Protocol.H3(_, _, _)  => None
     }
+
+  /**
+   * Serve one accepted connection. Over TLS the negotiated ALPN must be exactly
+   * `h2`: a wrong or absent ALPN returns before any byte reaches the H2 frame
+   * decoder, and the listener closes the socket. Cleartext H2C has no ALPN and
+   * passes straight through.
+   */
+  private[http] def serveAccepted(conn: AcceptedConnection): Unit = {
+    if (conn.secure && conn.negotiatedAlpn != Some("h2")) return
+    val input  = conn.input
+    val output = conn.output
+    val peer   = conn.peer
+    activeConnectionCount.incrementAndGet()
+    activeConnections.add(1L, "protocol" -> protocolName)
+    try {
+      val flowController =
+        new FlowController(H2Settings.DefaultInitialWindowSize.toInt, http2Config.initialWindowSize)
+      val hpackCodec     = new HpackCodec()
+      // Trust inputs (peer IP literal, mTLS cert presence) are
+      // connection-stable: decide once per connection so the
+      // per-request path never re-parses the peer IP.
+      val peerTrusted    = dispatch.isPeerTrusted(peer)
+      val connection     =
+        new H2Connection(
+          input = input,
+          output = output,
+          maxConcurrentStreams = http2Config.maxConcurrentStreams,
+          flowController = flowController,
+          hpackCodec = hpackCodec,
+          localSettings = Some(localSettings),
+          maxHeaderListSize = http2Config.maxHeaderListSize,
+          idleTimeoutMs = H2ConnectionControl.idleTimeoutMs(connector),
+          requestTimeoutMs = connector.requestTimeoutMs,
+          headerTimeoutMs = connector.headerTimeoutMs,
+          readBufferSize = connector.readBufferBytes,
+        )
+      connection.run(stream => handleStream(stream, flowController, hpackCodec, connection, peer, peerTrusted))
+    } catch {
+      case e: Throwable =>
+        logger.error(
+          "H2 connection error",
+          "protocol"      -> AttributeValue.StringValue(protocolName),
+          "error_type"    -> AttributeValue.StringValue(e.getClass.getSimpleName),
+          "error_message" -> AttributeValue.StringValue(Option(e.getMessage).getOrElse("")),
+          "stacktrace"    -> AttributeValue.StringValue(stackTraceToString(e)),
+        )
+    } finally {
+      activeConnectionCount.decrementAndGet()
+      activeConnections.add(-1L, "protocol" -> protocolName)
+    }
+  }
 
   private def handleStream(
     stream: MuxStream[Int, H2Frame, H2Frame],
@@ -1051,8 +1070,11 @@ final class H2Transport[Ctx](
   private def protocolName: String =
     connector.protocol match {
       case Protocol.H1C()       => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
+      case Protocol.H1(_)       => throw new UnsupportedOperationException("H2 transport cannot serve HTTP/1.1")
       case Protocol.H2C(_)      => "h2c"
+      case Protocol.H1H2C(_)    => "h2c"
       case Protocol.H2(_, _)    => "h2"
+      case Protocol.H1H2(_, _)  => "h2"
       case Protocol.H3(_, _, _) => "h3"
     }
 

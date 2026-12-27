@@ -49,11 +49,40 @@ private[http] final case class PeerInfo(
   def hasPeerCert: Boolean = peerCert.isDefined
 }
 
+/**
+ * One connection accepted by [[TcpListener]].
+ *
+ * The listener owns TCP accept, TLS setup, virtual-thread hosting, binding and
+ * active-resource tracking, and stops here: it performs no framing, no routing
+ * and no protocol dispatch. The negotiated ALPN identifier (when the peer
+ * offered one over TLS) and the peer identity are surfaced as metadata so the
+ * transport or shared dispatch engine can select a protocol.
+ *
+ * @param input
+ *   Plaintext byte source of the connection (decrypted when [[secure]]).
+ * @param output
+ *   Plaintext byte sink of the connection (encrypted when [[secure]]).
+ * @param peer
+ *   Accepted peer identity.
+ * @param negotiatedAlpn
+ *   ALPN protocol negotiated during the TLS handshake; `None` on cleartext
+ *   connections and when the peer offered no ALPN extension.
+ * @param secure
+ *   True when the connection completed a TLS handshake.
+ */
+private[http] final case class AcceptedConnection(
+  input: InputStream,
+  output: OutputStream,
+  peer: PeerInfo,
+  negotiatedAlpn: Option[String],
+  secure: Boolean,
+)
+
 private[http] class TcpListener(
   host: String,
   port: Int,
   tls: Option[TlsConfig],
-  connectionHandler: (InputStream, OutputStream, PeerInfo) => Unit,
+  connectionHandler: AcceptedConnection => Unit,
 ) {
   private val logger =
     LoggerProvider.builder.addLogRecordProcessor(new ConsoleLogRecordProcessor).build().get("zio.http.h2.TcpListener")
@@ -65,7 +94,12 @@ private[http] class TcpListener(
     val activeConnections = ConcurrentHashMap.newKeySet[AutoCloseable]()
     val sslContext        = tls.map(TcpListener.createSslContext)
 
-    serverChannel.bind(new InetSocketAddress(host, port))
+    try serverChannel.bind(new InetSocketAddress(host, port))
+    catch {
+      case NonFatal(e) =>
+        closeQuietly(serverChannel)
+        throw e
+    }
 
     val acceptor = Thread
       .ofVirtual()
@@ -74,18 +108,29 @@ private[http] class TcpListener(
 
     val localAddress = serverChannel.getLocalAddress.asInstanceOf[InetSocketAddress]
 
+    // Stop-accept separation for graceful shutdown: closing the server channel
+    // and joining the acceptor refuses new TCP connections while established
+    // connections stay alive for the engine drain phase. `close` still force-
+    // closes every tracked connection.
+    val stopAccept: () => Unit = () => {
+      if (running.compareAndSet(true, false)) {
+        closeQuietly(serverChannel)
+        acceptor.interrupt()
+        acceptor.join()
+      }
+    }
+    val releasedConnections    = new AtomicBoolean(false)
+    val closeAll0: () => Unit  = () => {
+      stopAccept()
+      if (releasedConnections.compareAndSet(false, true)) closeAll(activeConnections)
+    }
+
     BoundListener(
       localAddress.getHostString,
       localAddress.getPort,
-      () => {
-        if (running.compareAndSet(true, false)) {
-          closeQuietly(serverChannel)
-          closeAll(activeConnections)
-          acceptor.interrupt()
-          acceptor.join()
-        }
-      },
+      closeAll0,
       () => running.get() && acceptor.isAlive && serverChannel.isOpen,
+      stopAccept,
     )
   }
 
@@ -144,7 +189,10 @@ private[http] class TcpListener(
           activeConnections.add(sslSocket)
           try {
             val peer = PeerInfo(TcpListener.peerIp(sslSocket.getRemoteSocketAddress), TcpListener.peerCert(sslSocket))
-            connectionHandler(sslSocket.getInputStream, sslSocket.getOutputStream, peer)
+            val alpn = Option(sslSocket.getApplicationProtocol).filter(_.nonEmpty)
+            connectionHandler(
+              AcceptedConnection(sslSocket.getInputStream, sslSocket.getOutputStream, peer, alpn, secure = true),
+            )
           } finally {
             activeConnections.remove(sslSocket)
             closeQuietly(sslSocket)
@@ -165,7 +213,15 @@ private[http] class TcpListener(
         activeConnections.add(channel)
         try {
           val peer = PeerInfo(TcpListener.peerIp(channel.getRemoteAddress), None)
-          connectionHandler(Channels.newInputStream(channel), Channels.newOutputStream(channel), peer)
+          connectionHandler(
+            AcceptedConnection(
+              Channels.newInputStream(channel),
+              Channels.newOutputStream(channel),
+              peer,
+              negotiatedAlpn = None,
+              secure = false,
+            ),
+          )
         } finally {
           activeConnections.remove(channel)
           closeQuietly(channel)
@@ -190,6 +246,7 @@ case class BoundListener(
   port: Int,
   close: () => Unit,
   isRunning: () => Boolean,
+  stopAccepting: () => Unit,
 )
 
 private object TcpListener {

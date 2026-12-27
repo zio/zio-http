@@ -144,6 +144,21 @@ case class Connector(
    * Default 64 KiB.
    */
   prefetchThresholdBytes: Long = Connector.DefaultPrefetchThresholdBytes,
+  /**
+   * Deadline in milliseconds for the shared-cleartext (`CleartextPreface`)
+   * opening-bytes sniff. A peer that drips a preface prefix without ever
+   * completing it is closed on expiry instead of holding a half-preface
+   * connection open. Non-positive disables. Default 5 seconds (see
+   * [[Connector.DefaultPrefaceTimeoutMs]]).
+   */
+  prefaceTimeoutMs: Long = 5000L,
+  /**
+   * Cap on connections concurrently parked inside the shared-cleartext preface
+   * sniff. A connection past the cap is closed before reading a single byte, so
+   * half-open preface floods cannot exhaust virtual threads. Must be positive.
+   * Default 100 (see [[Connector.DefaultMaxHalfPrefaceConnections]]).
+   */
+  maxHalfPrefaceConnections: Int = 100,
 ) {
   if (maxRequestBodySize < 0L)
     throw new IllegalArgumentException("maxRequestBodySize must be non-negative")
@@ -151,6 +166,8 @@ case class Connector(
     throw new IllegalArgumentException("prefetchThresholdBytes must be non-negative")
   if (readBufferBytes < 1)
     throw new IllegalArgumentException("readBufferBytes must be positive")
+  if (maxHalfPrefaceConnections <= 0)
+    throw new IllegalArgumentException("maxHalfPrefaceConnections must be positive")
 
   /**
    * The validated protocol set for this connector, migrated from the legacy
@@ -161,29 +178,187 @@ case class Connector(
     ProtocolSet.fromLegacy(protocol)
 
   /**
-   * True when this connector carries TLS identity (`H2` or `H3`); false for the
-   * cleartext protocols (`H1C` and `H2C`).
+   * True when this connector carries TLS identity (`H1`, `H1H2`, `H2`, or
+   * `H3`); false for the cleartext protocols (`H1C`, `H2C`, and `H1H2C`).
    */
-  def tlsPresent: Boolean =
+  def tlsPresent: Boolean = tlsConfig.isDefined
+
+  /** TLS identity carried by this connector, if it is a TLS binding. */
+  def tlsConfig: Option[TlsConfig] =
     protocol match {
-      case Protocol.H1C()       => false
-      case Protocol.H2C(_)      => false
-      case Protocol.H2(_, _)    => true
-      case Protocol.H3(_, _, _) => true
+      case Protocol.H1C()         => None
+      case Protocol.H1(tls)       => Some(tls)
+      case Protocol.H2C(_)        => None
+      case Protocol.H1H2C(_)      => None
+      case Protocol.H2(tls, _)    => Some(tls)
+      case Protocol.H1H2(tls, _)  => Some(tls)
+      case Protocol.H3(tls, _, _) => Some(tls)
+    }
+
+  /**
+   * The protocol set this connector actually serves, after negotiation policy
+   * is applied: a shared TLS connector derives its set from
+   * `TlsConfig.alpnProtocols`, a shared cleartext connector serves H1+H2C, and
+   * single-protocol connectors keep their legacy mapping. H3 has no mapping and
+   * reports [[ConnectorFailure.H3NotAdvertised]].
+   */
+  def effectiveProtocolSet: Either[ConnectorFailure, ProtocolSet] =
+    protocol match {
+      case Protocol.H3(_, _, _)  => Left(ConnectorFailure.H3NotAdvertised)
+      case Protocol.H1(tls)      =>
+        negotiation match {
+          case NegotiationPolicy.TlsAlpn          =>
+            TlsAlpnDispatch.enabledSet(tls).flatMap { set =>
+              if (set == ProtocolSet.h1Only) Right(set)
+              else
+                Left(
+                  ConnectorFailure.PolicyMismatch(
+                    "Protocol.H1 requires TlsConfig.alpnProtocols to advertise only http/1.1, but got " +
+                      tls.alpnProtocols,
+                  ),
+                )
+            }
+          case NegotiationPolicy.CleartextPreface =>
+            Left(ConnectorFailure.UnexpectedTls("Protocol.H1 is a TLS binding and cannot use CleartextPreface"))
+          case NegotiationPolicy.Single           => Right(ProtocolSet.h1Only)
+        }
+      case Protocol.H1C()        =>
+        negotiation match {
+          case NegotiationPolicy.CleartextPreface =>
+            Left(
+              ConnectorFailure.PolicyMismatch(
+                "Protocol.H1C cannot negotiate a shared cleartext preface; use Protocol.H2C or Protocol.H1H2C",
+              ),
+            )
+          case _                                  => Right(ProtocolSet.h1Only)
+        }
+      case Protocol.H2C(_)       =>
+        negotiation match {
+          case NegotiationPolicy.CleartextPreface => Right(ProtocolSet.h1h2c)
+          case NegotiationPolicy.TlsAlpn          =>
+            Left(ConnectorFailure.MissingTls("TlsAlpn policy requires a TLS endpoint"))
+          case NegotiationPolicy.Single           => Right(ProtocolSet.h2cOnly)
+        }
+      case Protocol.H1H2C(_)     =>
+        negotiation match {
+          case NegotiationPolicy.CleartextPreface => Right(ProtocolSet.h1h2c)
+          case NegotiationPolicy.TlsAlpn          =>
+            Left(ConnectorFailure.MissingTls("TlsAlpn policy requires a TLS endpoint"))
+          case NegotiationPolicy.Single           => Right(ProtocolSet.h1h2c)
+        }
+      case Protocol.H2(tls, _)   =>
+        negotiation match {
+          case NegotiationPolicy.TlsAlpn          =>
+            TlsAlpnDispatch.enabledSet(tls).flatMap { set =>
+              if (set.contains(AppProtocol.H2)) Right(set)
+              else
+                Left(
+                  ConnectorFailure.PolicyMismatch(
+                    "Protocol.H2 requires TlsConfig.alpnProtocols to include h2, but got " + tls.alpnProtocols,
+                  ),
+                )
+            }
+          case NegotiationPolicy.CleartextPreface =>
+            Left(ConnectorFailure.UnexpectedTls("Protocol.H2 is a TLS binding and cannot use CleartextPreface"))
+          case NegotiationPolicy.Single           => Right(ProtocolSet.h2Only)
+        }
+      case Protocol.H1H2(tls, _) =>
+        negotiation match {
+          case NegotiationPolicy.TlsAlpn          =>
+            TlsAlpnDispatch.enabledSet(tls).flatMap { set =>
+              if (set == ProtocolSet.h1h2) Right(set)
+              else
+                Left(
+                  ConnectorFailure.PolicyMismatch(
+                    "Protocol.H1H2 requires TlsConfig.alpnProtocols to advertise h2 and http/1.1, but got " +
+                      tls.alpnProtocols,
+                  ),
+                )
+            }
+          case NegotiationPolicy.CleartextPreface =>
+            Left(ConnectorFailure.UnexpectedTls("Protocol.H1H2 is a TLS binding and cannot use CleartextPreface"))
+          case NegotiationPolicy.Single           => Right(ProtocolSet.h1h2)
+        }
     }
 
   /**
    * Typed validation of the transport/protocol-set/TLS/policy combination.
-   * Pure: binds nothing. Runtime dispatch of shared sets belongs to the
-   * listener/engine work that follows this model.
+   * Pure: binds nothing. Validates the effective (negotiation-resolved)
+   * protocol set before any socket is opened.
    */
   def validate: Either[ConnectorFailure, Unit] =
     for {
-      set <- protocolSet
+      set <- effectiveProtocolSet
       _   <- ConnectorValidation.validateTransport(transport, set)
       _   <- ConnectorValidation.validateTls(set, tlsPresent)
       _   <- ConnectorValidation.validatePolicy(negotiation, set, tlsPresent)
+      _   <- validateProtocolTls(set)
     } yield ()
+
+  private def validateProtocolTls(set: ProtocolSet): Either[ConnectorFailure, Unit] =
+    protocol match {
+      case Protocol.H1(tls)      =>
+        TlsAlpnDispatch.enabledSet(tls) match {
+          case Left(failure)  => Left(failure)
+          case Right(enabled) =>
+            if (enabled != ProtocolSet.h1Only)
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "Protocol.H1 requires TlsConfig.alpnProtocols to advertise only http/1.1, but got " +
+                    tls.alpnProtocols,
+                ),
+              )
+            else if (tls.alpnPolicy == AlpnPolicy.StrictH2)
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "AlpnPolicy.StrictH2 rejects http/1.1; use AlpnPolicy.NegotiateH2Preferred for Protocol.H1",
+                ),
+              )
+            else Right(())
+        }
+      case Protocol.H1H2(tls, _) =>
+        TlsAlpnDispatch.enabledSet(tls) match {
+          case Left(failure)  => Left(failure)
+          case Right(enabled) =>
+            if (enabled != ProtocolSet.h1h2)
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "Protocol.H1H2 requires TlsConfig.alpnProtocols to advertise h2 and http/1.1, but got " +
+                    tls.alpnProtocols,
+                ),
+              )
+            else if (tls.alpnPolicy == AlpnPolicy.StrictH2)
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "AlpnPolicy.StrictH2 rejects http/1.1; use AlpnPolicy.NegotiateH2Preferred for shared H1/H2 TLS",
+                ),
+              )
+            else Right(())
+        }
+      case Protocol.H2(tls, _)   =>
+        TlsAlpnDispatch.enabledSet(tls) match {
+          case Left(failure)  => Left(failure)
+          case Right(enabled) =>
+            if (!enabled.contains(AppProtocol.H2))
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "Protocol.H2 requires TlsConfig.alpnProtocols to include h2, but got " + tls.alpnProtocols,
+                ),
+              )
+            else if (
+              negotiation == NegotiationPolicy.TlsAlpn &&
+              set.contains(AppProtocol.Http1) &&
+              tls.alpnPolicy == AlpnPolicy.StrictH2
+            )
+              Left(
+                ConnectorFailure.PolicyMismatch(
+                  "AlpnPolicy.StrictH2 rejects http/1.1; use AlpnPolicy.NegotiateH2Preferred for shared H1/H2 TLS",
+                ),
+              )
+            else Right(())
+        }
+      case _                     => Right(())
+    }
 }
 
 object Connector {
@@ -229,6 +404,12 @@ object Connector {
   /** Default body-completion (time-to-complete) deadline: 10 seconds. */
   val DefaultBodyTimeoutMs: Long = 10000L
 
+  /** Default cleartext preface-sniff deadline: 5 seconds. */
+  val DefaultPrefaceTimeoutMs: Long = 5000L
+
+  /** Default cap on connections concurrently parked in the preface sniff. */
+  val DefaultMaxHalfPrefaceConnections: Int = 100
+
   implicit val schema: Schema[Connector] = Schema.derived[Connector]
 }
 
@@ -250,10 +431,12 @@ object BindAddress {
 /**
  * Application protocol served by one [[Connector]] binding.
  *
- * `H1C` is cleartext-only strict HTTP/1.1 (no TLS/ALPN, no h2c Upgrade); `H2C`
- * is cleartext prior-knowledge/preface HTTP/2; `H2` is TLS HTTP/2; `H3` is TLS
- * HTTP/3 (model-only: no engine is installed, so every H3 binding fails before
- * bind).
+ * `H1C` is cleartext-only strict HTTP/1.1 (no TLS/ALPN, no h2c Upgrade); `H1`
+ * is strict HTTP/1.1 over TLS (ALPN `http/1.1`); `H2C` is cleartext
+ * prior-knowledge/preface HTTP/2; `H1H2C` is shared cleartext H1+H2C selected
+ * by exact H2-preface detection; `H2` is TLS HTTP/2; `H1H2` is shared TLS H1+H2
+ * selected by ALPN (`TlsConfig.alpnProtocols`); `H3` is TLS HTTP/3 (model-only:
+ * no engine is installed, so every H3 binding fails before bind).
  */
 sealed trait Protocol
 object Protocol {
@@ -262,16 +445,31 @@ object Protocol {
    * Cleartext-only strict HTTP/1.1: no TLS, no ALPN, and no h2c Upgrade or
    * prior-knowledge HTTP/2 dispatch.
    */
-  case class H1C()                                                                                   extends Protocol
-  case class H2C(http2: Http2Config = Http2Config())                                                 extends Protocol
-  case class H2(tls: TlsConfig, http2: Http2Config = Http2Config())                                  extends Protocol
+  case class H1C() extends Protocol
+
+  /** Strict HTTP/1.1 over TLS (ALPN `http/1.1`). */
+  case class H1(tls: TlsConfig) extends Protocol
+
+  case class H2C(http2: Http2Config = Http2Config()) extends Protocol
+
+  /** Shared cleartext H1+H2C selected per connection by exact H2 preface. */
+  case class H1H2C(http2: Http2Config = Http2Config()) extends Protocol
+
+  case class H2(tls: TlsConfig, http2: Http2Config = Http2Config()) extends Protocol
+
+  /** Shared TLS H1+H2 selected per connection by ALPN negotiation. */
+  case class H1H2(tls: TlsConfig, http2: Http2Config = Http2Config()) extends Protocol
+
   case class H3(tls: TlsConfig, quic: QuicConfig = QuicConfig(), http3: Http3Config = Http3Config()) extends Protocol
 
-  implicit val h1cSchema: Schema[H1C]   = Schema.derived[H1C]
-  implicit val h2cSchema: Schema[H2C]   = Schema.derived[H2C]
-  implicit val h2Schema: Schema[H2]     = Schema.derived[H2]
-  implicit val h3Schema: Schema[H3]     = Schema.derived[H3]
-  implicit val schema: Schema[Protocol] = Schema.derived[Protocol]
+  implicit val h1cSchema: Schema[H1C]     = Schema.derived[H1C]
+  implicit val h1Schema: Schema[H1]       = Schema.derived[H1]
+  implicit val h2cSchema: Schema[H2C]     = Schema.derived[H2C]
+  implicit val h1h2cSchema: Schema[H1H2C] = Schema.derived[H1H2C]
+  implicit val h2Schema: Schema[H2]       = Schema.derived[H2]
+  implicit val h1h2Schema: Schema[H1H2]   = Schema.derived[H1H2]
+  implicit val h3Schema: Schema[H3]       = Schema.derived[H3]
+  implicit val schema: Schema[Protocol]   = Schema.derived[Protocol]
 }
 
 case class Http2Config(
