@@ -16,6 +16,7 @@
 package zio.http.endpoint
 
 import java.nio.charset.StandardCharsets
+import zio.http.testkit.InProcessDispatcher
 
 import zio.test.*
 

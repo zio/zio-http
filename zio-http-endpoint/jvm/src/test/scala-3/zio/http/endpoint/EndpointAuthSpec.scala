@@ -22,6 +22,7 @@ import zio.blocks.docs.Doc
 import zio.blocks.endpoint.{AuthType, CodecKind, Endpoint, HttpCodec, RoutePattern}
 import zio.blocks.schema.Schema
 import zio.http.{Header, Headers, Method, Middleware, Path, Request, Routes, Status, URL, Version}
+import zio.http.testkit.InProcessDispatcher
 
 /**
  * Authentication in the unified model: the session is a Tier-2 handler
