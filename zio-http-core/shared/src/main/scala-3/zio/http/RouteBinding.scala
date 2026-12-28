@@ -16,8 +16,11 @@
 package zio.http
 
 import zio.blocks.context.Context
-import zio.blocks.endpoint.{PathVar, RoutePattern}
+import zio.blocks.endpoint.PathVar
+import zio.blocks.endpoint.RoutePattern
+import zio.blocks.maybe.Maybe
 import zio.blocks.scope.Scope
+import zio.http.schema.{BodyCodec, BodyDecodeError}
 
 import scala.quoted._
 
@@ -67,12 +70,27 @@ import scala.quoted._
  *     its type differs from the pattern variable's type, a
  *     `PathVarAs[From, To]` instance is required (the macro reports a compile
  *     error otherwise);
- *   - a parameter whose name the pattern does not declare is resolved from
- *     `Context`, even when its type is one of the primitive path-segment types.
+ *   - a parameter whose name the pattern does not declare is a request body
+ *     parameter when an implicit `BodyCodec[T]` resolves for its type (with
+ *     `BodyCodec.derived` this includes any type with a `Schema[T]` in implicit
+ *     scope, and an explicit `BodyCodec[T]` takes precedence); at most one such
+ *     parameter is allowed per handler;
+ *   - any other parameter whose name the pattern does not declare is resolved
+ *     from `Context`, even when its type is one of the primitive path-segment
+ *     types.
+ *
+ * A path-variable name match always wins over body and context classification,
+ * even when the path variable's type also has a `Schema`/`BodyCodec`. For an
+ * unmatched parameter, a type that has a `Schema`/`BodyCodec` is classified as
+ * the body rather than as a context capability (wrap a context value in a
+ * schema-less type if both would otherwise apply).
  *
  * `handler(fn)` cannot see the pattern, so it keeps every non-Request/Scope
- * parameter in `Vars`; `->` performs this name-based classification and injects
- * Context values into the same value tuple before calling the handler.
+ * parameter in `Vars`; `->` performs this name/type-safe classification and
+ * injects Context values and the decoded body into the same value tuple before
+ * calling the handler. A body is decoded with the resolved `BodyCodec` before
+ * the handler runs; decode failures short-circuit to a 400 (malformed body) or
+ * 415 (unsupported media type) `Halt` without invoking the handler.
  */
 object RouteBinding {
 
@@ -82,10 +100,9 @@ object RouteBinding {
    * other parameter as an open `PathVar[Name,Type]` entry in the returned
    * `Handler`'s `Vars` tuple type, in `fn`'s own declared parameter order. When
    * combined immediately with `->` (as in every worked example), `->` bypasses
-   * this intermediate `Handler` entirely and classifies those parameters by
-   * NAME against the pattern in one pass (see the module doc above) - this
-   * method also stands on its own for any other use of a name-classified
-   * `Handler`.
+   * this intermediate `Handler` entirely and classifies those parameters in one
+   * pass (see the module doc above) - this method also stands on its own for
+   * any other use of a name-classified `Handler`.
    */
   transparent inline def handler[H](inline fn: H): Any =
     ${ RouteBindingMacros.handlerImpl[H]('fn) }
@@ -96,14 +113,18 @@ object RouteBinding {
      * Builds a `Route[Ctx]` from `pattern` and `h`. If `h` is a `handler(fn)`
      * call, matches `fn`'s parameters against `PV` by NAME, in any order (D6),
      * converting a matched path variable to the handler type via `PathVarAs`
-     * when the types differ, rewires each match to direct positional access
-     * into the pattern's real runtime value tuple, resolves unmatched names
-     * from `Context`, warns (via `quotes.reporting.warning`) on every `PV`
-     * entry no parameter consumes (D4), and raises a compile error if a matched
-     * `.unused` variable is referenced or a type conversion is missing.
-     * Otherwise `h` is treated as an already-built `Handler[Ctx, A]` value
-     * (e.g. `Handler.succeed(...)`) and passed straight through to the existing
-     * `Route.apply`.
+     * when the types differ, classifies each unmatched parameter as the request
+     * body when an implicit `BodyCodec[T]` resolves (at most one body per
+     * handler; wrap multiple body fields in a single case class) or else as a
+     * context capability, rewires each match to direct positional access into
+     * the pattern's real runtime value tuple, decodes the body before invoking
+     * the handler (400/415 `Halt` on decode failures), resolves unmatched
+     * context names from `Context`, warns (via `quotes.reporting.warning`) on
+     * every `PV` entry no parameter consumes (D4), and raises a compile error
+     * if a matched `.unused` variable is referenced or a type conversion is
+     * missing. Otherwise `h` is treated as an already-built `Handler[Ctx, A]`
+     * value (e.g. `Handler.succeed(...)`) and passed straight through to the
+     * existing `Route.apply`.
      */
     transparent inline def ->(inline h: Any): Route[Nothing] =
       ${ RouteBindingMacros.arrowImpl[A, PV]('pattern, 'h) }
@@ -331,7 +352,7 @@ private[http] object RouteBindingMacros {
                     val (_, tpe) = params(i)
                     buildArg(tpe, None, pathVarIndexOf(i), 'request, 'context, 'vars, 'scope)
                   }
-                  Apply(Select.unique(fnExpr.asTerm, "apply"), argTerms).asExprOf[Response | Halt]
+                  MacroUtils.buildFunctionCall(using quotes)(fnExpr.asTerm, argTerms).asExprOf[Response | Halt]
                 },
               )
             }
@@ -410,6 +431,31 @@ private[http] object RouteBindingMacros {
     }
   }
 
+  private def decodeBodyAndInvoke[T: Type](using
+    q: Quotes,
+  )(
+    codecE: Expr[BodyCodec[T]],
+    requestE: Expr[Request],
+    invoke: Expr[Any] => Expr[Response | Halt],
+  ): Expr[Response | Halt] = {
+    val decodedE: Expr[T | BodyDecodeError] = '{
+      $codecE.decode($requestE.body, Maybe.present($requestE.contentType))
+    }
+    '{
+      $decodedE match {
+        case error: BodyDecodeError =>
+          error match {
+            case BodyDecodeError.Malformed(message, _)      =>
+              Halt(Response.text(Status.BadRequest, message))
+            case BodyDecodeError.UnsupportedMediaType(_, _) =>
+              Halt(Response(Status.UnsupportedMediaType))
+          }
+        case value                  =>
+          ${ invoke('value.asInstanceOf[Expr[Any]]) }
+      }
+    }
+  }
+
   /**
    * Note on why this inspects `h`'s TYPE rather than its syntax tree: an
    * earlier version tried to detect "is `h` syntactically a call to
@@ -427,193 +473,301 @@ private[http] object RouteBindingMacros {
   def arrowImpl[A: Type, PV: Type](
     patternExpr: Expr[RoutePattern[A] { type PathVars = PV }],
     hExpr: Expr[Any],
-  )(using quotes: Quotes): Expr[Route[Nothing]] = {
-    import quotes.reflect._
+  )(using quotes: Quotes): Expr[Route[Nothing]] =
+    new ArrowInvocation[A, PV](patternExpr, hExpr).generate
 
-    val pvEntries  = decomposePathVarTuple(TypeRepr.of[PV])
-    val hType      = hExpr.asTerm.tpe.widen
-    val handlerSym = Symbol.requiredClass("zio.http.Handler")
+  private final class ArrowInvocation[A: Type, PV: Type](
+    patternExpr: Expr[RoutePattern[A] { type PathVars = PV }],
+    hExpr: Expr[Any],
+  )(using q: Quotes) {
+    import q.reflect._
 
-    hType.baseType(handlerSym) match {
-      case AppliedType(_, List(ctxArg, varsArg)) =>
-        tryDecomposePathVarTuple(varsArg) match {
-          case Some(reqEntries) =>
-            var consumed                       = Set.empty[Int]
-            // zio-blocks' `.unused` decodes to `Unit`, and `Tuples` treats `Unit` as the neutral
-            // element when it joins path values. An ignored registry entry therefore does NOT
-            // occupy a slot in the pattern's runtime value tuple: runtime positions count only the
-            // non-ignored entries, in pattern order.
-            val runtimePosition: Map[Int, Int] =
-              pvEntries.zipWithIndex.iterator.filterNot { case ((_, _, isIgnored), _) => isIgnored }.zipWithIndex.map {
-                case (((_, _, _), pvIdx), runtimeIdx) => pvIdx -> runtimeIdx
-              }.toMap
-            // An `.unused` entry that the handler references is reported as an ERROR (its value is
-            // not in the runtime tuple), but only AFTER the independent unused-var warnings below
-            // have been emitted, so both diagnostics surface in one compile.
-            val ignoredReferences              = scala.collection.mutable.ListBuffer.empty[(String, TypeRepr)]
-            val ctxTypes                       = scala.collection.mutable.ListBuffer.empty[TypeRepr]
+    private sealed trait Source
+    private final case class FromPath(
+      runtimePosition: Int,
+      conversion: Option[(TypeRepr, TypeRepr, Term)],
+    ) extends Source
+    private final case class FromContext(tpe: TypeRepr)           extends Source
+    private final case class FromBody(tpe: TypeRepr, codec: Term) extends Source
 
-            sealed trait Source
-            final case class FromPath(runtimePosition: Int, conversion: Option[(TypeRepr, TypeRepr, Term)])
-                extends Source
-            final case class FromContext(tpe: TypeRepr) extends Source
+    private final case class Classification(
+      sources: List[Source],
+      ctxTypes: List[TypeRepr],
+      consumed: Set[Int],
+      ignoredReferences: List[(String, TypeRepr)],
+    )
 
-            // Classification is by NAME: a handler parameter whose name is declared by the pattern
-            // is a path variable (converted when its type differs), and every other parameter is
-            // resolved from Context. The value tuple passed to the handler still follows the
-            // handler's own parameter order, with Context values injected into the same slots.
-            val sources: List[Source] = reqEntries.map { case (name, tpe) =>
-              pvEntries.zipWithIndex.find { case ((pvName, _, _), idx) =>
-                pvName == name && !consumed.contains(idx)
-              } match {
-                case Some((_, idx)) if pvEntries(idx)._3 =>
-                  consumed += idx
-                  ignoredReferences += ((name, tpe))
-                  FromPath(0, None)
-                case Some((_, idx))                      =>
-                  consumed += idx
-                  val pvTpe = pvEntries(idx)._2
-                  val pos   = runtimePosition(idx)
-                  if (pvTpe =:= tpe) FromPath(pos, None)
-                  else
-                    pathVarAs(using quotes)(pvTpe, tpe) match {
-                      case Some(conversion) => FromPath(pos, Some((pvTpe, tpe, conversion)))
-                      case None             =>
-                        report.errorAndAbort(
-                          s"PathVar `$name: ${pvTpe.show}` cannot be bound as `${tpe.show}`. " +
-                            s"Add `given PathVarAs[${pvTpe.show}, ${tpe.show}]`, use " +
-                            s"`PathCodec.param[${tpe.show}](\"$name\")`, or transform the codec.",
-                        )
-                        FromPath(pos, None)
-                    }
-                case None                                =>
-                  if (!ctxTypes.exists(_ =:= tpe)) ctxTypes += tpe
-                  FromContext(tpe)
+    def generate: Expr[Route[Nothing]] = {
+      val hType      = hExpr.asTerm.tpe.widen
+      val handlerSym = Symbol.requiredClass("zio.http.Handler")
+
+      hType.baseType(handlerSym) match {
+        case AppliedType(_, List(ctxArg, varsArg)) =>
+          tryDecomposePathVarTuple(varsArg) match {
+            case Some(reqEntries) =>
+              val pvEntries                      = decomposePathVarTuple(TypeRepr.of[PV])
+              // zio-blocks' `.unused` decodes to `Unit`, and `Tuples` treats `Unit` as the neutral
+              // element when it joins path values. An ignored registry entry therefore does NOT
+              // occupy a slot in the pattern's runtime value tuple: runtime positions count only
+              // the non-ignored entries, in pattern order.
+              val runtimePosition: Map[Int, Int] =
+                pvEntries.zipWithIndex.iterator.filterNot { case ((_, _, isIgnored), _) =>
+                  isIgnored
+                }.zipWithIndex.map { case (((_, _, _), pvIdx), runtimeIdx) => pvIdx -> runtimeIdx }.toMap
+              buildRoute(reqEntries, ctxArg, varsArg, pvEntries, runtimePosition)
+            case None             =>
+              ctxArg.asType match {
+                case '[ctxT] =>
+                  val built: Expr[Route[ctxT]] = '{ Route($patternExpr, $hExpr.asInstanceOf[Handler[ctxT, A]]) }
+                  built
               }
-            }
+          }
+        case _                                     =>
+          report.errorAndAbort(
+            "`->` expects either a `handler(...)`-wrapped function or an existing `Handler[Ctx, V]` " +
+              s"value (e.g. `Handler.succeed(...)`); got a value of type: ${hType.show}",
+          )
+      }
+    }
 
-            // Each warned-about entry must be reported at a DISTINCT `Position`: dotc's default
-            // reporter (`UniqueMessagePositions`) silently drops any diagnostic whose position was
-            // already seen, regardless of message text - calling `report.warning(msg)` (no explicit
-            // position) for every entry reports them all at the SAME default macro-expansion
-            // position, so only the FIRST of several unused-var warnings ever surfaced (confirmed via
-            // a real `-Werror` compile: 2 unused vars produced only 1 warning, not 2 - a real Todo 6
-            // finding, not a hypothetical). Fix: nudge each entry's position by its index within the
-            // macro-expansion range (clamped to stay inside that range) so every entry gets a position
-            // the reporter has not already recorded. Since every `pvEntries` index is unique and each
-            // entry emits AT MOST one of the two warnings below (an entry is either consumed or not,
-            // never both), this single index-keyed offset scheme keeps BOTH warning kinds mutually
-            // distinct too, with no extra bookkeeping needed.
-            //
-            // Four `(isIgnored, consumed)` combinations, exactly per the `.unused` design:
-            //   - plain, unconsumed  -> existing "defined in the path but is never used" warning.
-            //   - plain, consumed    -> no warning (unchanged existing behavior).
-            //   - ignored, unconsumed-> no warning (the whole point of `.unused`: suppress it).
-            //   - ignored, consumed  -> compile error at the match site above (its value is not in
-            //                           the runtime tuple, so it cannot be bound).
-            val macroPos            = Position.ofMacroExpansion
-            val hasIgnoredReference = ignoredReferences.nonEmpty
-            pvEntries.zipWithIndex.foreach { case ((name, tpe, isIgnored), idx) =>
-              val offset      = math.min(macroPos.start + idx, macroPos.end)
-              val distinctPos = Position(macroPos.sourceFile, offset, offset)
-              val displayType = tpe.show.split('.').last
-              if (!isIgnored && !consumed.contains(idx)) {
-                // When the same expansion already reports an ignored-reference error, dotc
-                // suppresses warnings from that expansion; emit this independent diagnostic as an
-                // error too so it is still visible (the build is failing either way).
-                val message = s"Variable $name:$displayType was defined in the path but is never used"
-                if (hasIgnoredReference) report.error(message, distinctPos) else report.warning(message, distinctPos)
+    private def buildRoute(
+      reqEntries: List[(String, TypeRepr)],
+      ctxArg: TypeRepr,
+      varsArg: TypeRepr,
+      pvEntries: List[(String, TypeRepr, Boolean)],
+      runtimePosition: Map[Int, Int],
+    ): Expr[Route[Nothing]] = {
+      val classified = classifySources(reqEntries, pvEntries, runtimePosition)
+      emitDiagnostics(pvEntries, classified)
+
+      val n                 = pvEntries.count { case (_, _, isIgnored) => !isIgnored }
+      val pathSources       = classified.sources.collect { case path: FromPath => path }
+      val isIdentity        =
+        n >= 2 &&
+          pathSources.size == n &&
+          pathSources.size == classified.sources.size &&
+          pathSources.forall(_.conversion.isEmpty) &&
+          pathSources.map(_.runtimePosition) == List.range(0, n)
+      val ctxType: TypeRepr = classified.ctxTypes match {
+        case Nil          => TypeRepr.of[Any]
+        case head :: tail => tail.foldLeft(head)((acc, tpe) => AndType(acc, tpe))
+      }
+      val bodySource        = classified.sources.collectFirst { case body: FromBody => body }
+
+      generateRoute(classified.sources, ctxType, varsArg, bodySource, n, isIdentity)
+    }
+
+    private def bodyCodecFor(tpe: TypeRepr): Option[Term] =
+      Implicits.search(TypeRepr.of[BodyCodec].appliedTo(List(tpe))) match {
+        case success: ImplicitSearchSuccess => Some(success.tree)
+        case _                              => None
+      }
+
+    private def classifySources(
+      reqEntries: List[(String, TypeRepr)],
+      pvEntries: List[(String, TypeRepr, Boolean)],
+      runtimePosition: Map[Int, Int],
+    ): Classification = {
+      var consumed          = Set.empty[Int]
+      val ignoredReferences = scala.collection.mutable.ListBuffer.empty[(String, TypeRepr)]
+      val ctxTypes          = scala.collection.mutable.ListBuffer.empty[TypeRepr]
+      val bodyParams        = scala.collection.mutable.ListBuffer.empty[(String, TypeRepr)]
+
+      // Classification is by NAME first: a handler parameter whose name is declared by the
+      // pattern is a path variable (converted when its type differs). An unmatched parameter
+      // with an implicit BodyCodec is the request body; every other unmatched parameter is
+      // resolved from Context.
+      val sources: List[Source] = reqEntries.map { case (name, tpe) =>
+        pvEntries.zipWithIndex.find { case ((pvName, _, _), idx) =>
+          pvName == name && !consumed.contains(idx)
+        } match {
+          case Some((_, idx)) if pvEntries(idx)._3 =>
+            consumed += idx
+            ignoredReferences += ((name, tpe))
+            FromPath(0, None)
+          case Some((_, idx))                      =>
+            consumed += idx
+            val pvTpe = pvEntries(idx)._2
+            val pos   = runtimePosition(idx)
+            if (pvTpe =:= tpe) FromPath(pos, None)
+            else
+              pathVarAs(using q)(pvTpe, tpe) match {
+                case Some(conversion) => FromPath(pos, Some((pvTpe, tpe, conversion)))
+                case None             =>
+                  report.errorAndAbort(
+                    s"PathVar `$name: ${pvTpe.show}` cannot be bound as `${tpe.show}`. " +
+                      s"Add `given PathVarAs[${pvTpe.show}, ${tpe.show}]`, use " +
+                      s"`PathCodec.param[${tpe.show}](\"$name\")`, or transform the codec.",
+                  )
               }
-            }
-
-            ignoredReferences.zipWithIndex.foreach { case ((name, tpe), referenceIndex) =>
-              val offset = math.min(macroPos.start + pvEntries.length + referenceIndex, macroPos.end)
-              report.error(
-                s"PathVar `$name: ${tpe.show.split('.').last}` is marked .unused in the route pattern and its value " +
-                  s"is not available to the handler; remove the parameter or remove `.unused`.",
-                Position(macroPos.sourceFile, offset, offset),
-              )
-            }
-
-            val n = pvEntries.count { case (_, _, isIgnored) => !isIgnored }
-
-            // Identity optimization: only when every handler parameter is a path variable, no
-            // conversion is needed, and the runtime positions are exactly 0..n-1. Anything else
-            // (partial/reordered use, a conversion, or Context values) needs a real reshape.
-            val pathSources = sources.collect { case path: FromPath => path }
-            val isIdentity  =
-              n >= 2 &&
-                pathSources.size == n &&
-                pathSources.size == sources.size &&
-                pathSources.forall(_.conversion.isEmpty) &&
-                pathSources.map(_.runtimePosition) == List.range(0, n)
-
-            val ctxType: TypeRepr = ctxTypes.toList match {
-              case Nil          => TypeRepr.of[Any]
-              case head :: tail => tail.foldLeft(head)((acc, tpe) => AndType(acc, tpe))
-            }
-
-            ctxType.asType match {
-              case '[ctxT] =>
-                varsArg.asType match {
-                  case '[varsT] =>
-                    val hE: Expr[Handler[ctxT, varsT]] = hExpr.asExprOf[Handler[ctxT, varsT]]
-                    val built: Expr[Route[ctxT]]       = '{
-                      Route(
-                        $patternExpr,
-                        Handler.extracted[ctxT, A]((request, context, a, scope) =>
-                          ${
-                            val aE                     = 'a
-                            val contextE               = 'context
-                            val varsTuple: Expr[varsT] =
-                              if (isIdentity) '{ $aE.asInstanceOf[varsT] }
-                              else {
-                                val elemTerms: List[Term] = sources.map {
-                                  case FromPath(pos, None)                               =>
-                                    if (n <= 1) aE.asTerm
-                                    else '{ $aE.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
-                                  case FromPath(pos, Some((fromTpe, toTpe, conversion))) =>
-                                    val base =
-                                      if (n <= 1) aE.asTerm
-                                      else '{ $aE.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
-                                    fromTpe.asType match {
-                                      case '[from] =>
-                                        toTpe.asType match {
-                                          case '[to] =>
-                                            val conversionE = conversion.asExprOf[PathVarAs[from, to]]
-                                            '{ ${ conversionE }.apply(${ base.asExprOf[from] }) }.asTerm
-                                        }
-                                    }
-                                  case FromContext(tpe)                                  =>
-                                    tpe.asType match {
-                                      case '[t] =>
-                                        '{ $contextE.asInstanceOf[Context[t]].get[t] }.asTerm
-                                    }
-                                }
-                                val varsTupleAny          = buildTuple(using quotes)(elemTerms).asExprOf[Any]
-                                '{ $varsTupleAny.asInstanceOf[varsT] }
-                              }
-                            '{ $hE.handle(request, context, $varsTuple, scope) }
-                          },
-                        ),
-                      )
-                    }
-                    built
-                }
-            }
-
-          case None =>
-            ctxArg.asType match {
-              case '[ctxT] =>
-                val built: Expr[Route[ctxT]] = '{ Route($patternExpr, $hExpr.asInstanceOf[Handler[ctxT, A]]) }
-                built
+          case None                                =>
+            bodyCodecFor(tpe) match {
+              case Some(codec) =>
+                bodyParams += ((name, tpe))
+                FromBody(tpe, codec)
+              case None        =>
+                if (!ctxTypes.exists(_ =:= tpe)) ctxTypes += tpe
+                FromContext(tpe)
             }
         }
-      case _                                     =>
+      }
+
+      if (bodyParams.size > 1) {
+        val rendered = bodyParams.map { case (name, tpe) => s"$name: ${tpe.show}" }.mkString(", ")
         report.errorAndAbort(
-          "`->` expects either a `handler(...)`-wrapped function or an existing `Handler[Ctx, V]` " +
-            s"value (e.g. `Handler.succeed(...)`); got a value of type: ${hType.show}",
+          s"handler has multiple request body parameters ($rendered); at most one unmatched parameter " +
+            s"with a BodyCodec/Schema may bind the request body. " +
+            s"Wrap the body fields in a single case class with a Schema/BodyCodec.",
         )
+      }
+
+      Classification(sources, ctxTypes.toList, consumed, ignoredReferences.toList)
     }
+
+    private def emitDiagnostics(
+      pvEntries: List[(String, TypeRepr, Boolean)],
+      classified: Classification,
+    ): Unit = {
+      // Each warned-about entry must be reported at a DISTINCT `Position`: dotc's default
+      // reporter (`UniqueMessagePositions`) silently drops any diagnostic whose position was
+      // already seen, regardless of message text - calling `report.warning(msg)` (no explicit
+      // position) for every entry reports them all at the SAME default macro-expansion
+      // position, so only the FIRST of several unused-var warnings ever surfaced (confirmed via
+      // a real `-Werror` compile: 2 unused vars produced only 1 warning, not 2 - a real Todo 6
+      // finding, not a hypothetical). Fix: nudge each entry's position by its index within the
+      // macro-expansion range (clamped to stay inside that range) so every entry gets a position
+      // the reporter has not already recorded.
+      val macroPos            = Position.ofMacroExpansion
+      val hasIgnoredReference = classified.ignoredReferences.nonEmpty
+
+      pvEntries.zipWithIndex.foreach { case ((name, tpe, isIgnored), idx) =>
+        val offset      = math.min(macroPos.start + idx, macroPos.end)
+        val distinctPos = Position(macroPos.sourceFile, offset, offset)
+        val displayType = tpe.show.split('.').last
+        if (!isIgnored && !classified.consumed.contains(idx)) {
+          // When the same expansion already reports an ignored-reference error, dotc
+          // suppresses warnings from that expansion; emit this independent diagnostic as an
+          // error too so it is still visible (the build is failing either way).
+          val message = s"Variable $name:$displayType was defined in the path but is never used"
+          if (hasIgnoredReference) report.error(message, distinctPos) else report.warning(message, distinctPos)
+        }
+      }
+
+      classified.ignoredReferences.zipWithIndex.foreach { case ((name, tpe), referenceIndex) =>
+        val offset = math.min(macroPos.start + pvEntries.length + referenceIndex, macroPos.end)
+        report.error(
+          s"PathVar `$name: ${tpe.show.split('.').last}` is marked .unused in the route pattern and its value " +
+            s"is not available to the handler; remove the parameter or remove `.unused`.",
+          Position(macroPos.sourceFile, offset, offset),
+        )
+      }
+    }
+
+    private def buildElemTerms[Ctx: Type](
+      contextE: Expr[Context[Ctx]],
+      aE: Expr[A],
+      sources: List[Source],
+      n: Int,
+      bodyValue: Option[Expr[Any]],
+    ): List[Term] =
+      sources.map {
+        case FromPath(pos, None)                               =>
+          if (n <= 1) aE.asTerm
+          else '{ $aE.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
+        case FromPath(pos, Some((fromTpe, toTpe, conversion))) =>
+          val base =
+            if (n <= 1) aE.asTerm
+            else '{ $aE.asInstanceOf[Product].productElement(${ Expr(pos) }) }.asTerm
+          fromTpe.asType match {
+            case '[from] =>
+              toTpe.asType match {
+                case '[to] =>
+                  val conversionE = conversion.asExprOf[PathVarAs[from, to]]
+                  '{ ${ conversionE }.apply(${ base.asExprOf[from] }) }.asTerm
+              }
+          }
+        case FromContext(tpe)                                  =>
+          tpe.asType match {
+            case '[t] =>
+              '{ $contextE.asInstanceOf[Context[t]].get[t] }.asTerm
+          }
+        case FromBody(_, _)                                    =>
+          bodyValue match {
+            case Some(valueE) => valueE.asTerm
+            case None         => report.errorAndAbort("internal error: body parameter without a decoded value")
+          }
+      }
+
+    private def invokeHandler[Ctx: Type, Vars: Type](
+      hE: Expr[Handler[Ctx, Vars]],
+      requestE: Expr[Request],
+      contextE: Expr[Context[Ctx]],
+      aE: Expr[A],
+      scopeE: Expr[Scope],
+      sources: List[Source],
+      n: Int,
+      isIdentity: Boolean,
+      bodyValue: Option[Expr[Any]],
+    ): Expr[Response | Halt] = {
+      val varsTuple: Expr[Vars] =
+        if (isIdentity) '{ $aE.asInstanceOf[Vars] }
+        else {
+          val elemTerms    = buildElemTerms(contextE, aE, sources, n, bodyValue)
+          val varsTupleAny = buildTuple(using q)(elemTerms).asExprOf[Any]
+          '{ $varsTupleAny.asInstanceOf[Vars] }
+        }
+      '{ $hE.handle($requestE, $contextE, $varsTuple, $scopeE) }
+    }
+
+    private def generateRoute(
+      sources: List[Source],
+      ctxType: TypeRepr,
+      varsArg: TypeRepr,
+      bodySource: Option[Source],
+      n: Int,
+      isIdentity: Boolean,
+    ): Expr[Route[Nothing]] =
+      ctxType.asType match {
+        case '[ctxT] =>
+          varsArg.asType match {
+            case '[varsT] =>
+              val hE: Expr[Handler[ctxT, varsT]] = hExpr.asExprOf[Handler[ctxT, varsT]]
+              val built: Expr[Route[ctxT]]       = bodySource match {
+                case None                               =>
+                  '{
+                    Route(
+                      $patternExpr,
+                      Handler.extracted[ctxT, A]((request, context, a, scope) =>
+                        ${ invokeHandler(hE, 'request, 'context, 'a, 'scope, sources, n, isIdentity, None) },
+                      ),
+                    )
+                  }
+                case Some(FromBody(bodyTpe, codecTerm)) =>
+                  bodyTpe.asType match {
+                    case '[bt] =>
+                      val codecE: Expr[BodyCodec[bt]] = codecTerm.asExprOf[BodyCodec[bt]]
+                      '{
+                        Route(
+                          $patternExpr,
+                          Handler.extracted[ctxT, A]((request, context, a, scope) =>
+                            ${
+                              val requestE                                         = 'request
+                              val contextE                                         = 'context
+                              val aE                                               = 'a
+                              val scopeE                                           = 'scope
+                              def onBody(valueE: Expr[Any]): Expr[Response | Halt] =
+                                invokeHandler(hE, requestE, contextE, aE, scopeE, sources, n, isIdentity, Some(valueE))
+                              decodeBodyAndInvoke[bt](codecE, requestE, onBody)
+                            },
+                          ),
+                        )
+                      }
+                  }
+                case Some(_)                            =>
+                  report.errorAndAbort("internal error: unexpected body source")
+              }
+              built
+          }
+      }
   }
 }

@@ -100,17 +100,18 @@ object PathVarHandlerBindingSpec extends ZIOSpecDefault {
       ) @@ Middleware.identity
       assertTrue(routes.size == 2)
     },
-    test("negative: a handler param matching no PathVar and no Context type fails to compile at ->") {
+    test("negative: a PathVar type mismatch without PathVarAs fails to compile at ->") {
       assertZIO(typeCheck {
         """import zio.blocks.endpoint.PathCodec._
 import zio.blocks.endpoint.RoutePattern.{MethodSyntax, RoutePatternOps}
 import zio.http.RouteBinding._
-import zio.http._
+import zio.http.{Method, Response}
 
-val pattern = Method.GET / int("id")
-pattern -> handler((wrongName: Int) => Response.text("x"))
+final case class UnmatchedPathId(value: String)
+val pattern = Method.GET / uuid("customerId")
+pattern -> handler((customerId: UnmatchedPathId) => Response.text("x"))
 """
-      })(Assertion.isLeft(Assertion.anything))
+      })(Assertion.isLeft(Assertion.containsString("cannot be bound as")))
     },
     test(
       "12. multiple unused vars in a 3-segment pattern still run correctly (separateness of the warnings is verified below via a real -Werror compile)",
