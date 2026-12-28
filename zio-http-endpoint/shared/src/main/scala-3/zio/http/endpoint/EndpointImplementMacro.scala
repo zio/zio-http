@@ -21,15 +21,23 @@ import zio.blocks.combinators.Unions
 import zio.blocks.context.Context
 import zio.blocks.endpoint.{Alternator, AuthType, Endpoint}
 import zio.blocks.scope.Scope
-import zio.http.{Handler, Request, Response, Route}
+import zio.http.{Handler, Request, Route}
 
 /**
  * Macro backing the `.implement` extension in [[EndpointSyntax]]. Not a
  * user-facing entry point.
  *
- * Handler parameters are classified by type:
+ * Handler parameters are classified by type and name:
  *   - a parameter whose type is the endpoint's `Input` is decoded from the wire
  *   - `Request` / `Scope` parameters are injected from the runtime
+ *   - a parameter whose type is the endpoint's `PathInput` receives the path
+ *     variables extracted by the route's `RoutePattern`
+ *   - when `PathInput` is a case class, a parameter whose name matches a
+ *     case-class field receives that field projected from the path variables
+ *     (matched by name + type)
+ *   - a parameter whose type is the endpoint auth's `ClientRequirement`
+ *     receives the credential decoded by the auth codec (when the endpoint has
+ *     auth)
  *   - any other nominal-typed parameter is a context requirement, resolved via
  *     `Context.get` and accumulated into the resulting `Route`'s `Ctx`
  *
@@ -38,6 +46,10 @@ import zio.http.{Handler, Request, Response, Route}
  * handler's own parameter list and therefore in `Route[Ctx]`.
  */
 private[endpoint] object EndpointImplementMacro {
+
+  private enum ArgKind {
+    case Input, Request, Scope, PathFull, PathField, Auth, Context
+  }
 
   def implementImpl[PathInput, Input, Err, Output, Auth <: AuthType, F[_]](
     endpoint: Expr[Endpoint[PathInput, Input, Err, Output, Auth]],
@@ -55,9 +67,31 @@ private[endpoint] object EndpointImplementMacro {
   ): Expr[Route[Nothing]] = {
     import quotes.reflect.*
 
-    val inputTpe   = TypeRepr.of[Input]
-    val requestTpe = TypeRepr.of[Request]
-    val scopeTpe   = TypeRepr.of[Scope]
+    val inputTpe     = TypeRepr.of[Input].dealias
+    val pathInputTpe = TypeRepr.of[PathInput].dealias
+    val requestTpe   = TypeRepr.of[Request]
+    val scopeTpe     = TypeRepr.of[Scope]
+
+    val authCredentialType: Option[TypeRepr] = {
+      def resolve(t: TypeRepr): TypeRepr                     = t.dealias match {
+        case TypeBounds(_, hi) => resolve(hi)
+        case other             => other
+      }
+      def clientRequirement(tpe: TypeRepr): Option[TypeRepr] =
+        tpe.dealias match {
+          case Refinement(parent, name, info) if name == "ClientRequirement" =>
+            Some(resolve(info))
+          case Refinement(parent, _, _)                                      =>
+            clientRequirement(parent)
+          case other                                                         =>
+            other.typeSymbol.typeMembers
+              .find(_.name == "ClientRequirement")
+              .map(sym => resolve(other.memberType(sym)))
+        }
+      clientRequirement(TypeRepr.of[Auth])
+        .filterNot(_ =:= TypeRepr.of[Unit])
+        .filterNot(_ =:= TypeRepr.of[Any])
+    }
 
     def unwrap(t: Term): Term = t match {
       case Inlined(_, _, inner) => unwrap(inner)
@@ -67,22 +101,48 @@ private[endpoint] object EndpointImplementMacro {
     }
 
     val params = unwrap(handler.asTerm) match {
-      case Lambda(ps, _)                              => ps.map(p => (p.name, p.tpt.tpe))
+      case Lambda(ps, _)                              => ps.map(p => (p.name, p.tpt.tpe.dealias))
       case Block(List(defdef: DefDef), Closure(_, _)) =>
         defdef.paramss.flatMap {
-          case TermParamClause(ps) => ps.map(p => (p.name, p.tpt.tpe))
+          case TermParamClause(ps) => ps.map(p => (p.name, p.tpt.tpe.dealias))
           case _                   => Nil
         }
       case _                                          => report.errorAndAbort("Handler must be a function literal")
     }
 
-    val contextTypeOf: List[Option[TypeRepr]] = params.map { case (_, tpe) =>
-      if (tpe =:= inputTpe || tpe =:= requestTpe || tpe =:= scopeTpe) None else Some(tpe)
+    val pathFields: List[(String, TypeRepr, Symbol)] = {
+      val sym = pathInputTpe.typeSymbol
+      if (sym.isClassDef && sym.flags.is(Flags.Case))
+        sym.caseFields.map(field => (field.name, pathInputTpe.memberType(field).dealias, field))
+      else Nil
+    }
+
+    val bindings: List[(String, TypeRepr, ArgKind, Int)] = params.map { case (name, tpe) =>
+      if (tpe =:= inputTpe) (name, tpe, ArgKind.Input, -1)
+      else if (tpe =:= requestTpe) (name, tpe, ArgKind.Request, -1)
+      else if (tpe =:= scopeTpe) (name, tpe, ArgKind.Scope, -1)
+      else if (tpe =:= pathInputTpe) (name, tpe, ArgKind.PathFull, -1)
+      else {
+        val pathIndex = pathFields.indexWhere(_._1 == name)
+        if (pathIndex >= 0) {
+          val (_, fieldTpe, _) = pathFields(pathIndex)
+          if (tpe =:= fieldTpe) (name, tpe, ArgKind.PathField, pathIndex)
+          else
+            report.errorAndAbort(
+              s"Handler parameter `$name: ${tpe.show}` does not match PathInput field `$name: ${fieldTpe.show}`. " +
+                s"PathInput field handlers must match each field by name and type.",
+            )
+        } else if (authCredentialType.exists(credentialType => tpe =:= credentialType))
+          (name, tpe, ArgKind.Auth, -1)
+        else (name, tpe, ArgKind.Context, -1)
+      }
     }
 
     val ctxTypes: List[TypeRepr] = {
       val seen = scala.collection.mutable.ListBuffer.empty[TypeRepr]
-      contextTypeOf.flatten.foreach(t => if (!seen.exists(_ =:= t)) seen += t)
+      bindings.foreach { case (_, tpe, kind, _) =>
+        if (kind == ArgKind.Context && !seen.exists(_ =:= tpe)) seen += tpe
+      }
       seen.toList
     }
 
@@ -94,43 +154,62 @@ private[endpoint] object EndpointImplementMacro {
     ctxType.asType match {
       case '[ctxT] =>
         def buildArg(
-          tpe: TypeRepr,
-          maybeCtxTpe: Option[TypeRepr],
+          binding: (String, TypeRepr, ArgKind, Int),
           inputE: Expr[Input],
+          pathE: Expr[PathInput],
           requestE: Expr[Request],
           contextE: Expr[Context[ctxT]],
           scopeE: Expr[Scope],
-        ): Term =
-          if (tpe =:= inputTpe) inputE.asTerm
-          else if (tpe =:= requestTpe) requestE.asTerm
-          else if (tpe =:= scopeTpe) scopeE.asTerm
-          else
-            maybeCtxTpe match {
-              case Some(t) =>
-                t.asType match {
-                  case '[tt] => '{ $contextE.asInstanceOf[Context[tt]].get[tt] }.asTerm
-                }
-              case None    => report.errorAndAbort(s"Cannot classify handler parameter of type ${tpe.show}")
-            }
+          credentialE: Expr[Any],
+        ): Term = {
+          val (_, tpe, kind, index) = binding
+          kind match {
+            case ArgKind.Input     => inputE.asTerm
+            case ArgKind.Request   => requestE.asTerm
+            case ArgKind.Scope     => scopeE.asTerm
+            case ArgKind.PathFull  => pathE.asTerm
+            case ArgKind.PathField =>
+              Select(pathE.asTerm, pathFields(index)._3)
+            case ArgKind.Auth      =>
+              tpe.asType match {
+                case '[tt] => '{ $credentialE.asInstanceOf[tt] }.asTerm
+              }
+            case ArgKind.Context   =>
+              tpe.asType match {
+                case '[tt] => '{ $contextE.asInstanceOf[Context[tt]].get[tt] }.asTerm
+              }
+          }
+        }
 
         val built: Expr[Route[ctxT]] = '{
-          val ep                              = $endpoint
-          val alternator                      = Alternator.fromUnions($unions)
-          val rh                              = $resultHandler
-          val httpHandler: Handler[ctxT, Any] =
-            Handler.extracted[ctxT, Any] { (request, context, _, scope) =>
-              EndpointCodec.decodeRequest(ep.input, request) match {
-                case Left(_)      => Response.badRequest
-                case Right(input) =>
-                  val effect      = ${
-                    val argTerms = params.indices.toList.map { i =>
-                      val (_, tpe) = params(i)
-                      buildArg(tpe, contextTypeOf(i), 'input, 'request, 'context, 'scope)
-                    }
-                    Apply(Select.unique(unwrap(handler.asTerm), "apply"), argTerms).asExprOf[F[Err | Output]]
+          val ep                                    = $endpoint
+          val alternator                            = Alternator.fromUnions($unions)
+          val rh                                    = $resultHandler
+          val httpHandler: Handler[ctxT, PathInput] =
+            Handler.extracted[ctxT, PathInput] { (request, context, pathInput, scope) =>
+              EndpointBridge.handleAuth(ep, request) match {
+                case Left(authFailure) => authFailure
+                case Right(credential) =>
+                  EndpointBridge.decodeRequestOrResponse(ep.input, request) match {
+                    case Left(decodeFailure) => decodeFailure
+                    case Right(input)        =>
+                      val effect      = ${
+                        val argTerms = bindings.map { binding =>
+                          buildArg(
+                            binding,
+                            'input,
+                            'pathInput,
+                            'request,
+                            'context,
+                            'scope,
+                            'credential,
+                          )
+                        }
+                        Apply(Select.unique(unwrap(handler.asTerm), "apply"), argTerms).asExprOf[F[Err | Output]]
+                      }
+                      val unionResult = rh.run(effect)
+                      EndpointBridge.encodeResultPublic(ep, unionResult, alternator, request)
                   }
-                  val unionResult = rh.run(effect)
-                  EndpointBridge.encodeResultPublic(ep, unionResult, alternator)
               }
             }
           Route(ep.route, httpHandler)
