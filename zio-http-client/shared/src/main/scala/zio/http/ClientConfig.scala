@@ -45,6 +45,17 @@ final case class ClientConfig(
    * [[ProxyConfig.fromUrl]] rejects `https://` URLs.
    */
   proxy: Option[ProxyConfig] = None,
+  /**
+   * Response-body decompression policy. `Disabled` (the default) preserves
+   * historical behavior: no `Accept-Encoding` is added and response bodies are
+   * returned untouched. `Strict`/`NonStrict` advertise `gzip` and `deflate`
+   * (unless the caller set `Accept-Encoding`), decode matching
+   * `Content-Encoding` response bodies with `maxDecompressedSize` enforced on
+   * decompressed bytes (never above this config's [[maxResponseBodySize]]), and
+   * differ on unknown encodings (`Strict` fails with `IOException`, `NonStrict`
+   * passes the response through).
+   */
+  responseDecompression: ResponseDecompression = ResponseDecompression.Disabled,
 ) {
   if (maxRedirects < 0)
     throw new IllegalArgumentException(s"ClientConfig.maxRedirects must be >= 0, got $maxRedirects")
