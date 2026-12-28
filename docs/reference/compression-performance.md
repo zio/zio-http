@@ -6,7 +6,7 @@ title: Compression Performance
 # Compression Performance
 
 Benchmark comparing the pre-rewrite pipeline shape (`legacy-gzip`) against the
-new portable streaming engine on JDK 25 (Temurin 25.0.4.1). The legacy arm
+new portable streaming engine on JDK 25.0.2+10-LTS (Temurin). The legacy arm
 mirrors the old code shape: 16 KiB re-chunking, per-chunk `toArray` /
 `ByteArrayOutputStream` / `toByteArray`, fresh JDK `Deflater`/`Inflater` per
 stream, Scala gzip framing with CRC32/ISIZE validation, and
@@ -56,9 +56,11 @@ Observations supported by this run:
   codecs are inside overlapping error intervals and are treated as parity here,
   not as a proven win.
 - Allocation per operation is dominated by the benchmark's input `Chunk` and
-  result collection (~674–684 KiB compress, ~1.27–1.34 MiB decompress);
-  native sessions are pooled (bounded `NativeSessionPool`, `zcc_reset`) and
-  save ~60 KiB/op of session/scratch churn versus the unpooled path.
+  result collection: legacy/JDK arms allocate 684,139 / 674,298 B/op compress
+  and 1,340,369 / 1,337,682 B/op decompress, native arms 593,618–610,722 B/op
+  compress and 1,260,210–1,273,263 B/op decompress. Native sessions are pooled
+  (bounded `NativeSessionPool`, `zcc_reset`) and save ~60–80 kB/op of
+  session/scratch churn versus the unpooled path.
 
 ## Scope and caveats
 

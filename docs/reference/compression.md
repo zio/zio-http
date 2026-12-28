@@ -92,9 +92,11 @@ bash native/build.sh
 The FFM binding uses only JDK 25 API and no reflection or ServiceLoader, so it is
 native-image friendly; bundle the native library with the image and pass
 `--enable-native-access=ALL-UNNAMED`. GraalVM reachability metadata is shipped in
-`META-INF/native-image/zio/zio-http-compression/`. Native libraries are built from
-source by `native/build.sh`; release packaging with per-platform native classifiers
-is a follow-up.
+`META-INF/native-image/zio/zio-http-compression/`. For a native-image build that
+bundles the shared library as a classpath resource, include it with
+`-H:IncludeResources='native/.*/libziohttp_compress\..*'` (or pass an explicit
+`zio.http.compression.native.path`/`ZIO_HTTP_COMPRESSION_NATIVE_PATH` at runtime).
+Release packaging with per-platform native classifiers is a follow-up.
 
 ## Pre-1.0 breaking changes
 
@@ -102,8 +104,9 @@ is a follow-up.
   values (`Gzip`, `Deflate`, `Brotli`, `Zstd`) instead of a single `level`.
 - `RequestDecompression` and `ResponseDecompression` are replaced by the unified
   `DecompressionConfig` (`enabled`, `allowedCodings`, `unknownCoding`,
-  `maxDecompressedSize`, `maxChainLength`, `zstdWindowLogMax`). No compatibility
-  shims or old encoded-config migration are provided.
+  `maxDecompressedSize`, `maxChainLength` defaulting to 4, `zstdWindowLogMax`
+  defaulting to 25). No compatibility shims or old encoded-config migration are
+  provided.
 - Server response compression and request decompression remain disabled by default.
   Client response decompression now defaults to `DecompressionConfig.clientDefault`
   (enabled, all available codings, unknown codings passed through); use
