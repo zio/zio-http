@@ -1,0 +1,92 @@
+---
+id: compression
+title: Compression
+---
+
+# Compression
+
+ZIO HTTP 4 uses a portable streaming compression core with JVM backends. It supports
+`gzip`, `deflate` (zlib-wrapped), `br` (Brotli), and `zstd` (Zstandard), including
+stacked `Content-Encoding` chains on request decompression and client response
+decompression.
+
+## Server response compression
+
+Server response compression is configured per `Connector`:
+
+```scala
+import zio.blocks.chunk.Chunk
+
+import zio.http._
+
+val connector = Connector(
+  bind = BindAddress.localhost(8080),
+  protocol = Protocol.H1C(),
+  responseCompression = ResponseCompressionConfig.default,
+)
+```
+
+`ResponseCompressionConfig.default` enables all codecs in server preference order
+`zstd`, `br`, `gzip`, `deflate`; codecs unavailable on the active backend are skipped.
+Each `CompressionAlgorithm` carries its own settings (`Gzip(level)`,
+`Deflate(level)`, `Brotli(quality, window, mode)`, `Zstd(level)`). `enabled = false`
+(or `ResponseCompressionConfig.disabled`) disables the transform.
+
+The middleware honours `Accept-Encoding` q-values, explicit `q=0`, wildcards and the
+`x-gzip` alias; ties use the configured algorithm order. It adds
+`Vary: Accept-Encoding` to eligible responses, weakens strong ETags when a body is
+transformed, strips stale `Content-Length`, and skips HEAD requests, 1xx/204/206/304
+responses, `Content-Range`, `Cache-Control: no-transform`, `text/event-stream`,
+already-encoded responses, bodies below `minBodyBytes`, and excluded media types.
+
+## Server request decompression
+
+```scala
+val connector = Connector(
+  bind = BindAddress.localhost(8080),
+  protocol = Protocol.H1C(),
+  requestDecompression = DecompressionConfig.serverDefault,
+  maxRequestBodySize = 8L * 1024 * 1024,
+)
+```
+
+Request decompression is disabled by default (`DecompressionConfig.disabled`). When
+enabled, requests with `Content-Encoding: gzip`, `deflate`, `br`, or `zstd` (including
+stacked chains such as `gzip, br`, decoded in reverse order) are decoded lazily before
+handler dispatch. The effective output cap is
+`min(maxDecompressedSize, Connector.maxRequestBodySize, Route.bodyLimit)`. Unknown
+codings reject with `415 Unsupported Media Type` under `UnknownCodingPolicy.Reject`
+(the default) and pass through unchanged under `PassThrough`. Corrupt, truncated, or
+trailing data fail as `RequestBodyException.Malformed` on consumption;
+over-cap output fails as `RequestBodyException.TooLarge`.
+
+## Client response decompression
+
+`ClientConfig.responseDecompression` defaults to `DecompressionConfig.clientDefault`
+(enabled, all available codings, unknown codings passed through). All client legs add
+`Accept-Encoding` using the configured codings the active backend supports unless the
+caller already set the header. Response bodies with single or stacked
+`Content-Encoding` values are decoded up to
+`min(maxDecompressedSize, maxResponseBodySize)`. Use
+`UnknownCodingPolicy.Reject` to fail unknown codings with `IOException`;
+`DecompressionConfig.disabled` restores raw responses and stops advertising codings.
+
+## Backends and performance
+
+The JVM distribution includes a JDK `java.util.zip` backend for `gzip`/`deflate` and an
+optional FFM backend over `libziohttp_compress` (zlib-ng, libbrotli, libzstd). The
+native backend is selected automatically when the shared library is loadable and
+supports all four codecs; otherwise the JDK backend is used. Configure selection with
+`-Dzio.http.compression.backend=auto|jdk|native` and supply the native library via
+`-Dzio.http.compression.native.path`, `ZIO_HTTP_COMPRESSION_NATIVE_PATH`, or a
+classpath resource at `/native/<os>-<arch>/libziohttp_compress.so`.
+
+Build the native library from source with:
+
+```bash
+bash native/build.sh
+```
+
+The FFM binding uses only JDK 25 API and no reflection or ServiceLoader, so it is
+native-image friendly; bundle the native library with the image and pass
+`--enable-native-access=ALL-UNNAMED`.
