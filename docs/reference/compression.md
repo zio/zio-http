@@ -73,13 +73,15 @@ caller already set the header. Response bodies with single or stacked
 
 ## Backends and performance
 
-The JVM distribution includes a JDK `java.util.zip` backend for `gzip`/`deflate` and an
-optional FFM backend over `libziohttp_compress` (zlib-ng, libbrotli, libzstd). The
-native backend is selected automatically when the shared library is loadable and
-supports all four codecs; otherwise the JDK backend is used. Configure selection with
+The JVM implementation includes a JDK `java.util.zip` backend for `gzip`/`deflate`
+and an FFM backend over `libziohttp_compress` (zlib-ng, libbrotli, libzstd). The
+native backend is selected automatically when the shared library is loadable from an
+explicit system property, environment variable, or packaged classpath resource
+(`/native/<os>-<arch>/libziohttp_compress.so`); relative working-directory paths are
+not probed. When the library is unavailable, the JDK backend is used for
+`gzip`/`deflate` and `br`/`zstd` are reported unavailable. Configure selection with
 `-Dzio.http.compression.backend=auto|jdk|native` and supply the native library via
-`-Dzio.http.compression.native.path`, `ZIO_HTTP_COMPRESSION_NATIVE_PATH`, or a
-classpath resource at `/native/<os>-<arch>/libziohttp_compress.so`.
+`-Dzio.http.compression.native.path` or `ZIO_HTTP_COMPRESSION_NATIVE_PATH`.
 
 Build the native library from source with:
 
@@ -89,4 +91,20 @@ bash native/build.sh
 
 The FFM binding uses only JDK 25 API and no reflection or ServiceLoader, so it is
 native-image friendly; bundle the native library with the image and pass
-`--enable-native-access=ALL-UNNAMED`.
+`--enable-native-access=ALL-UNNAMED`. GraalVM reachability metadata is shipped in
+`META-INF/native-image/zio/zio-http-compression/`. Native libraries are built from
+source by `native/build.sh`; release packaging with per-platform native classifiers
+is a follow-up.
+
+## Pre-1.0 breaking changes
+
+- `ResponseCompressionConfig` now uses ordered per-codec `CompressionAlgorithm`
+  values (`Gzip`, `Deflate`, `Brotli`, `Zstd`) instead of a single `level`.
+- `RequestDecompression` and `ResponseDecompression` are replaced by the unified
+  `DecompressionConfig` (`enabled`, `allowedCodings`, `unknownCoding`,
+  `maxDecompressedSize`, `maxChainLength`, `zstdWindowLogMax`). No compatibility
+  shims or old encoded-config migration are provided.
+- Server response compression and request decompression remain disabled by default.
+  Client response decompression now defaults to `DecompressionConfig.clientDefault`
+  (enabled, all available codings, unknown codings passed through); use
+  `DecompressionConfig.disabled` for raw responses and no `Accept-Encoding` injection.
