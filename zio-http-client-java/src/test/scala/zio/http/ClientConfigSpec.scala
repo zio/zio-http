@@ -41,6 +41,15 @@ object ClientConfigSpec extends ZIOSpecDefault {
         requestTimeout = None,
         streamTimeout = Some(Duration.ofSeconds(60)),
       ),
+      proxy = Some(
+        ProxyConfig(
+          host = "proxy.example",
+          port = 8080,
+          username = Some("user"),
+          password = Some("secret"),
+          headers = Map("X-Proxy-Trace" -> "on"),
+        ),
+      ),
     )
 
   /** True only when `thunk` fails fast with IllegalArgumentException. */
@@ -86,6 +95,9 @@ object ClientConfigSpec extends ZIOSpecDefault {
           deadline.streamTimeout.isEmpty,
         )
       },
+      test("proxy defaults to None (direct connections)") {
+        assertTrue(ClientConfig().proxy.isEmpty)
+      },
     ),
     suite("Schema round-trip")(
       test("fully-populated ClientConfig survives toDynamicValue/fromDynamicValue") {
@@ -128,7 +140,15 @@ object ClientConfigSpec extends ZIOSpecDefault {
           dump.contains("idleTimeout"),
           dump.contains("queueSize"),
           dump.contains("streamTimeout"),
+          dump.contains("proxy"),
+          dump.contains("proxy.example"),
+          dump.contains("X-Proxy-Trace"),
         )
+      },
+      test("ProxyConfig round-trips through its Schema") {
+        val proxy = ProxyConfig("proxy.example", 3128, Some("u"), Some("p"), Map("X-One" -> "1"))
+        val back  = ProxyConfig.schema.fromDynamicValue(ProxyConfig.schema.toDynamicValue(proxy))
+        assertTrue(back == Right(proxy))
       },
     ),
     suite("validation rejects invalid values")(
@@ -164,6 +184,48 @@ object ClientConfigSpec extends ZIOSpecDefault {
       },
       test("ClientConfig rejects negative maxRedirects") {
         assertTrue(rejects(ClientConfig(maxRedirects = -1)))
+      },
+      test("ProxyConfig rejects empty or blank host") {
+        assertTrue(
+          rejects(ProxyConfig("", 8080)),
+          rejects(ProxyConfig("   ", 8080)),
+        )
+      },
+      test("ProxyConfig rejects ports outside 1..65535") {
+        assertTrue(
+          rejects(ProxyConfig("proxy", 0)),
+          rejects(ProxyConfig("proxy", -1)),
+          rejects(ProxyConfig("proxy", 65536)),
+        )
+      },
+      test("ProxyConfig accepts boundary ports and http convenience constructor") {
+        val low  = ProxyConfig.http("proxy", 1)
+        val high = ProxyConfig("proxy", 65535)
+        assertTrue(low.host == "proxy", low.port == 1, high.port == 65535)
+      },
+      test("ProxyConfig rejects CRLF header injection") {
+        assertTrue(
+          rejects(ProxyConfig("proxy", 8080, headers = Map("X-Test" -> "ok\r\nEvil: 1"))),
+          rejects(ProxyConfig("proxy", 8080, headers = Map("Bad:Name" -> "value"))),
+        )
+      },
+      test("ProxyConfig.fromUrl rejects https proxy URLs instead of downgrading them to plaintext") {
+        assertTrue(
+          rejects(ProxyConfig.fromUrl("https://proxy.example:8443")),
+          rejects(ProxyConfig.fromUrl("HTTPS://user:pass@proxy.example:443/")),
+          rejects(ProxyConfig.fromUrl("http://proxy.example:notaport")),
+        )
+      },
+      test("ProxyConfig.fromUrl parses host, port and credentials") {
+        val plain = ProxyConfig.fromUrl("http://proxy.example:3128")
+        val auth  = ProxyConfig.fromUrl("http://user:pass@proxy.example:8080/ignored")
+        val deflt = ProxyConfig.fromUrl("http://proxy.example")
+        assertTrue(
+          plain == ProxyConfig("proxy.example", 3128),
+          auth == ProxyConfig("proxy.example", 8080, Some("user"), Some("pass")),
+          deflt == ProxyConfig("proxy.example", 8080),
+          rejects(ProxyConfig.fromUrl("ftp://proxy.example:21")),
+        )
       },
     ),
     suite("ClientAlpnPolicy values")(
