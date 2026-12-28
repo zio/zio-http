@@ -21,6 +21,7 @@ import java.nio.file.{Files, Path, Paths}
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.util.control.NonFatal
@@ -373,16 +374,13 @@ private[http] final class NativeRawEncoder(handles: NativeHandles, algorithm: Co
     case CompressionAlgorithm.Zstd(level)                   => (2, level, 0, 0)
   }
   private val session                = NativeSessionPool.acquire(handles, NativeSessionKey(codec, 0, level, p1, p2))
-  private var released               = false
+  private val released               = new AtomicBoolean(false)
 
   def encode(input: Array[Byte], off: Int, len: Int, sink: ByteSink): Unit =
     if (len > 0) session.encode(input, off, len, sink)
   def finish(sink: ByteSink): Unit                                         = session.finishEncode(sink)
   def close(): Unit                                                        =
-    if (!released) {
-      released = true
-      NativeSessionPool.release(session)
-    }
+    if (released.compareAndSet(false, true)) NativeSessionPool.release(session)
 }
 
 private[http] final class NativeRawDecoder(handles: NativeHandles, coding: Coding, zstdWindowLogMax: Int)
@@ -394,17 +392,14 @@ private[http] final class NativeRawDecoder(handles: NativeHandles, coding: Codin
   }
   private val p1       = if (coding == Coding.Zstd) zstdWindowLogMax else 0
   private val session  = NativeSessionPool.acquire(handles, NativeSessionKey(codec, 1, 0, p1, 0))
-  private var released = false
+  private val released = new AtomicBoolean(false)
 
   def decode(input: Array[Byte], off: Int, len: Int, sink: ByteSink): Int =
     if (len <= 0) 0 else session.decode(input, off, len, sink)
   def isFinished: Boolean                                                 = session.isFinished
   def finish(): Unit                                                      = session.finishDecode()
   def close(): Unit                                                       =
-    if (!released) {
-      released = true
-      NativeSessionPool.release(session)
-    }
+    if (released.compareAndSet(false, true)) NativeSessionPool.release(session)
 }
 
 private[http] object NativeBackend extends CompressionBackend {

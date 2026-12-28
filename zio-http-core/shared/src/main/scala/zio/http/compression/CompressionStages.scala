@@ -195,6 +195,7 @@ private[http] final class DeflateFramingDecoderStage(
         if (raw.isFinished) payloadFinished = true
         else {
           raw.finish()
+          if (!raw.isFinished) throw new CompressionFormatException("Truncated compressed stream")
           payloadFinished = true
         }
       }
