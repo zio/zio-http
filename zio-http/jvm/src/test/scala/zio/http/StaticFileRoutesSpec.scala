@@ -21,7 +21,7 @@ import java.nio.file.{Files, Path => NIOPath}
 import zio._
 import zio.test.Assertion._
 import zio.test.TestAspect.{sequential, withLiveClock}
-import zio.test.{TestAspect, assert, assertZIO}
+import zio.test.{TestAspect, ZTestLogger, assert, assertTrue, assertZIO}
 
 import zio.http.internal.{DynamicServer, RoutesRunnableSpec, serverTestLayer}
 
@@ -63,6 +63,15 @@ object StaticFileRoutesSpec extends RoutesRunnableSpec {
           assertZIO(routes(request).map(_.status))(equalTo(Status.NotFound))
         }
       },
+      test("a request for a non-existing file does not log an error") {
+        for {
+          tempPath <- createAndDeleteTempFile
+          routes  = Routes.serveDirectory(Path.empty / "assets", tempPath.getParent.toFile)
+          request = Request.get(URL(Path.root / "assets" / tempPath.getFileName.toString))
+          response <- routes.runZIO(request)
+          logged   <- ZTestLogger.logOutput
+        } yield assertTrue(response.status == Status.NotFound, !logged.exists(_.logLevel >= LogLevel.Error))
+      },
     ),
     suite("serveResources")(
       test("serve an existing resource") {
@@ -88,6 +97,14 @@ object StaticFileRoutesSpec extends RoutesRunnableSpec {
         val routes      = Routes.serveResources(path, "TestStatic").sandbox.deploy
         val request     = Request.get(URL(path / nonExisting))
         assertZIO(routes(request).map(_.status))(equalTo(Status.NotFound))
+      },
+      test("a request for a non-existing resource does not log an error") {
+        val routes  = Routes.serveResources(Path.empty / "assets", "TestStatic")
+        val request = Request.get(URL(Path.root / "assets" / "Nothing.txt"))
+        for {
+          response <- routes.runZIO(request)
+          logged   <- ZTestLogger.logOutput
+        } yield assertTrue(response.status == Status.NotFound, !logged.exists(_.logLevel >= LogLevel.Error))
       },
       test("insecurely serve a resource from \".\"") {
         val existing = "TestFile.txt"

@@ -15,7 +15,7 @@
  */
 package zio.http
 
-import java.io.File
+import java.io.{File, FileNotFoundException}
 import java.nio.charset.Charset
 
 import scala.annotation.nowarn
@@ -754,7 +754,9 @@ object Middleware extends HandlerAspects {
 
   }
 
-  private def toMiddleware[E](path: Path, staticServe: StaticServe[Any, E])(implicit trace: Trace): Middleware[Any] =
+  private def toMiddleware(path: Path, staticServe: StaticServe[Any, Throwable])(implicit
+    trace: Trace,
+  ): Middleware[Any] =
     new Middleware[Any] {
 
       private def checkFishy(acc: Boolean, segment: String): Boolean = {
@@ -779,7 +781,10 @@ object Middleware extends HandlerAspects {
                 }
                 val unnest = segs.foldLeft(Path.empty)(_ / _).addLeadingSlash
                 val path   = request.path.unnest(unnest).addLeadingSlash
-                staticServe.run(path, request).sandbox
+                staticServe
+                  .run(path, request)
+                  .catchSome { case _: FileNotFoundException => Handler.notFound }
+                  .sandbox
               }
             },
         )
