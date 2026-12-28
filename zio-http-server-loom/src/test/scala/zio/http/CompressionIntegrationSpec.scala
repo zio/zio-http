@@ -174,6 +174,40 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
         )
       }
     },
+    test("H2C request decompression handles compressed request bodies") {
+      val compressed          = encodeBytes(CompressionAlgorithm.Gzip(), BigBytes)
+      val routes: Routes[Any] = Routes(
+        Route(
+          RoutePattern(Method.POST, "/echo"),
+          handler { (req: Request) =>
+            responseAsResult(
+              Response(
+                Status.Ok,
+                Headers("content-type" -> "application/octet-stream"),
+                Body.fromArray(req.body.toArray),
+              ),
+            )
+          },
+        ),
+      )
+      val connector           = Connector(
+        bind = BindAddress.localhost(0),
+        protocol = Protocol.H2C(),
+        requestDecompression = DecompressionConfig.serverDefault,
+        maxRequestBodySize = 4L * 1024L * 1024L,
+      )
+      withServer(connector, routes) { port =>
+        val client = LoomH2ClientDriver(ClientConfig(responseDecompression = DecompressionConfig.disabled))
+        val req    = Request
+          .post(url(port, "/echo"), Body.fromArray(compressed))
+          .addHeader("content-encoding", "gzip")
+        val resp   = client.send(req)
+        assertTrue(
+          resp.status == Status.Ok,
+          resp.body.toArray.sameElements(BigBytes),
+        )
+      }
+    },
     test("H2C response compression works through the raw wire") {
       val connector = Connector(
         bind = BindAddress.localhost(0),
@@ -246,16 +280,16 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
         val driver       = LoomH2ClientDriver(clientConfig)
         val pooled       = PooledLoomH2Client(clientConfig)
         try {
-          val aeResp        = driver.send(Request.get(url(port, "/")))
-          val stackedResp   = driver.send(Request.get(url(port, "/stacked")))
-          val pooledStacked = pooled.send(Request.get(url(port, "/stacked")))
-          val callerSet     = driver.send(Request.get(url(port, "/")).addHeader("accept-encoding", "identity"))
-          val looseConfig   = ClientConfig(responseDecompression = DecompressionConfig.clientDefault)
-          val loose         = LoomH2ClientDriver(looseConfig).send(Request.get(url(port, "/unknown")))
-          val strictConfig  = ClientConfig(
+          val aeResp                 = driver.send(Request.get(url(port, "/")))
+          val stackedResp            = driver.send(Request.get(url(port, "/stacked")))
+          val pooledStacked          = pooled.send(Request.get(url(port, "/stacked")))
+          val callerSet              = driver.send(Request.get(url(port, "/")).addHeader("accept-encoding", "identity"))
+          val looseConfig            = ClientConfig(responseDecompression = DecompressionConfig.clientDefault)
+          val loose                  = LoomH2ClientDriver(looseConfig).send(Request.get(url(port, "/unknown")))
+          val strictConfig           = ClientConfig(
             responseDecompression = DecompressionConfig.clientDefault.copy(unknownCoding = UnknownCodingPolicy.Reject),
           )
-          val strictFailure =
+          val strictFailure          =
             try {
               LoomH2ClientDriver(strictConfig).send(Request.get(url(port, "/unknown")))
               None
@@ -263,6 +297,20 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
               case e: IOException => Some(e)
               case _: Throwable   => None
             }
+          val strictPooled           = PooledLoomH2Client(strictConfig)
+          val pooledErrorAndRecovery =
+            try {
+              val rejected  =
+                try {
+                  strictPooled.send(Request.get(url(port, "/unknown")))
+                  false
+                } catch {
+                  case _: IOException => true
+                  case _: Throwable   => false
+                }
+              val recovered = strictPooled.send(Request.get(url(port, "/stacked")))
+              rejected && recovered.body.toArray.sameElements(BigBytes)
+            } finally strictPooled.close()
           assertTrue(
             expectedAe.isDefined,
             aeResp.body.asString() == expectedAe.get,
@@ -273,6 +321,7 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
             pooledStacked.body.toArray.sameElements(BigBytes),
             loose.body.toArray.sameElements(Array[Byte](1, 2, 3)),
             strictFailure.isDefined,
+            pooledErrorAndRecovery,
           )
         } finally pooled.close()
       }

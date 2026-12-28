@@ -35,6 +35,7 @@ import zio.http.compression.{
   NativeBackend,
   StreamCompression,
 }
+import zio.test.TestAspect.sequential
 import zio.test._
 
 object CompressionCodecSpec extends ZIOSpecDefault {
@@ -315,7 +316,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           tooDeep.isLeft,
         )
       },
-      test("rejects trailing and truncated data, corrupt checksums, and enforces caps for every coding") {
+      test("rejects trailing/truncated data, corrupt checksums, and enforces caps for every coding") {
         val bytes      = Payloads.last.getBytes(StandardCharsets.UTF_8)
         val algorithms = List(
           CompressionAlgorithm.Gzip(),
@@ -425,5 +426,5 @@ object CompressionCodecSpec extends ZIOSpecDefault {
         )
       },
     ),
-  )
+  ) @@ sequential
 }
