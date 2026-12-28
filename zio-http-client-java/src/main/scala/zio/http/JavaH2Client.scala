@@ -2,6 +2,7 @@ package zio.http
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -16,6 +17,8 @@ import javax.net.ssl.SSLHandshakeException
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
+
+import zio.blocks.chunk.Chunk
 
 /**
  * JDK `HttpClient`-backed [[Client]].
@@ -114,7 +117,18 @@ class JavaH2Client(
 
   private def toBodyPublisher(body: Body): HttpRequest.BodyPublisher =
     if (body.isEmpty) HttpRequest.BodyPublishers.noBody()
-    else HttpRequest.BodyPublishers.ofByteArray(body.toArray)
+    else {
+      val stream      = body.toStream
+      val knownLength = stream.knownLength.orElse(stream.knownChunk.map(_.length.toLong)).filter(_ > 0L)
+      // ofInputStream pulls through BodyInputStream lazily (bounded 8 KiB
+      // chunks), so the JDK leg no longer materializes the request body with
+      // Body.toArray; known lengths are preserved via fromPublisher.
+      val source      = HttpRequest.BodyPublishers.ofInputStream(() => new JavaH2Client.BodyInputStream(body))
+      knownLength match {
+        case Some(length) => HttpRequest.BodyPublishers.fromPublisher(source, length)
+        case None         => source
+      }
+    }
 
   private def toHeaders(httpHeaders: java.net.http.HttpHeaders): Headers = {
     val builder = HeadersBuilder.make()
@@ -196,6 +210,63 @@ object JavaH2Client {
       override def apply(responseInfo: HttpResponse.ResponseInfo): HttpResponse.BodySubscriber[Array[Byte]] =
         new BoundedByteArraySubscriber(maxBytes)
     }
+
+  /**
+   * Blocking [[InputStream]] over a request body for the JDK publisher. Pulls
+   * at most 8 KiB at a time from the body stream through [[BodyUpload]] and
+   * closes the body stream when EOF or `close()` is reached.
+   */
+  private final class BodyInputStream(body: Body) extends InputStream {
+    private val upload             = new BodyUpload(body)
+    private var chunk: Chunk[Byte] = Chunk.empty
+    private var position           = 0
+    private var closed             = false
+
+    private def fill(): Boolean = {
+      while (position >= chunk.length) {
+        if (closed) return false
+        chunk = upload.next(8192)
+        position = 0
+        if (chunk.isEmpty) {
+          upload.close()
+          return false
+        }
+      }
+      true
+    }
+
+    override def read(): Int =
+      if (fill()) {
+        val value = chunk.byte(position) & 0xff
+        position += 1
+        value
+      } else -1
+
+    override def read(buffer: Array[Byte], offset: Int, length: Int): Int = {
+      if (buffer == null) throw new NullPointerException("buffer")
+      if (offset < 0 || length < 0 || offset > buffer.length - length)
+        throw new IndexOutOfBoundsException(
+          s"offset=$offset length=$length bufferLength=${buffer.length}",
+        )
+      if (length == 0) 0
+      else if (!fill()) -1
+      else {
+        val count = math.min(length, chunk.length - position)
+        var index = 0
+        while (index < count) {
+          buffer(offset + index) = chunk.byte(position + index)
+          index += 1
+        }
+        position += count
+        count
+      }
+    }
+
+    override def close(): Unit = {
+      closed = true
+      upload.close()
+    }
+  }
 
   private final class BoundedByteArraySubscriber(maxBytes: Long) extends HttpResponse.BodySubscriber[Array[Byte]] {
     private val buffer                          = new ByteArrayOutputStream()
