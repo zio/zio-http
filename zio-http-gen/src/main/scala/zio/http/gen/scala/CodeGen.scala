@@ -1,3 +1,18 @@
+/*
+ * Copyright 2026 the ZIO HTTP contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package zio.http.gen.scala
 
 import java.nio.charset.StandardCharsets
@@ -6,484 +21,504 @@ import java.nio.file._
 
 object CodeGen {
 
-  private val EndpointImports =
-    List(
-      Code.Import("zio.http._"),
-      Code.Import("zio.http.endpoint._"),
-      Code.Import("zio.http.codec._"),
-    )
+  private val EndpointImports: List[Code.Import] = List(
+    Code.Import("zio.blocks.endpoint.*"),
+    Code.Import("zio.blocks.schema.*"),
+    Code.Import("zio.http.{Method, Status}"),
+  )
 
-  def makeFormat(config: Path): (Path, String) => String = {
-    import org.scalafmt.interfaces.Scalafmt
-    val scalafmt = Scalafmt.create(this.getClass.getClassLoader).createSession(config)
-    (file: Path, content: String) => scalafmt.format(file, content)
-  }
+  /**
+   * Writes rendered files under `basePath`. Generated sources are emitted
+   * without invoking an external formatter.
+   */
+  def writeFiles(files: Code.Files, basePath: Path, basePackage: String): Iterable[Path] = {
+    val rendered =
+      renderedFiles(files, basePackage).map { case (relativePath, content) =>
+        relativePath -> content
+      }
 
-  def writeFiles(files: Code.Files, basePath: Path, basePackage: String, scalafmtPath: Option[Path]): Iterable[Path] = {
-
-    val formatCode = scalafmtPath.fold((_: Path, content: String) => content)(makeFormat)
-
-    val rendered = renderedFiles(files, basePackage)
-    rendered.map { case (path, rawContent) =>
-      val content  = formatCode(Paths.get(path), rawContent)
-      val filePath = Paths.get(basePath.toString, path)
+    rendered.map { case (relativePath, rawContent) =>
+      val filePath = Paths.get(basePath.toString, relativePath)
       Files.createDirectories(filePath.getParent)
-      Files.write(filePath, content.getBytes(StandardCharsets.UTF_8), CREATE, TRUNCATE_EXISTING)
+      Files.write(filePath, rawContent.getBytes(StandardCharsets.UTF_8), CREATE, TRUNCATE_EXISTING)
       filePath
     }
   }
 
+  /**
+   * Renders all files to a map keyed by their slash-separated relative path.
+   */
   def renderedFiles(files: Code.Files, basePackage: String): Map[String, String] =
     files.files.map { file =>
-      val (_, rendered) = render(basePackage)(file)
-      file.path.mkString("/") -> rendered
+      file.path.mkString("/") -> renderFile(file, basePackage)
     }.toMap
+
+  /** Renders a single `Code.File` with the given base package prefix. */
+  def renderFile(file: Code.File, basePackage: String): String = {
+    val packageParts            = (splitPackage(basePackage) ++ file.pkgPath).filter(_.nonEmpty).distinct
+    val (childImports, content) = renderChildren(file, basePackage)
+
+    val allImports      = (file.imports ++ childImports).distinct
+    val renderedImports = sortImports(allImports.map(renderImport(basePackage)))
+
+    val header =
+      (if (packageParts.nonEmpty) s"package ${packageParts.mkString(".")}\n\n" else "") +
+        (if (renderedImports.nonEmpty) renderedImports.mkString("\n") + "\n\n" else "")
+    header + content.stripTrailing() + "\n"
+  }
 
   def render(basePackage: String)(structure: Code): (List[Code.Import], String) = structure match {
     case Code.Files(_) =>
       throw new Exception("Files should be rendered separately")
 
-    case Code.File(_, path, imports, objects, caseClasses, enums) =>
-      val (objImports, objContent)   = objects.map(render(basePackage)).unzip
-      val (ccImports, ccContent)     = caseClasses.map(render(basePackage)).unzip
-      val (enumImports, enumContent) = enums.map(render(basePackage)).unzip
-
-      val allImports            = (imports ++ objImports.flatten ++ ccImports.flatten ++ enumImports.flatten).distinct
-      val renderedSortedImports = {
-        val javaImports  = List.newBuilder[String]
-        val scalaImports = List.newBuilder[String]
-        val otherImports = List.newBuilder[String]
-        allImports.foreach { imprt =>
-          val rendered = render(basePackage)(imprt)._2
-          if (rendered.startsWith("import java.")) javaImports += rendered
-          else if (rendered.startsWith("import scala.")) scalaImports += rendered
-          else otherImports += rendered
-        }
-        otherImports.result().sorted ::: javaImports.result().sorted ::: scalaImports.result().sorted
-      }
-      val content               =
-        s"package $basePackage${if (path.exists(_.nonEmpty)) path.mkString(if (basePackage.isEmpty) "" else ".", ".", "")
-          else ""}" +
-          renderedSortedImports.mkString("\n\n", "\n", "\n\n") +
-          objContent.mkString("\n") +
-          ccContent.mkString("\n") +
-          enumContent.mkString("\n")
-      Nil -> content
+    case file: Code.File =>
+      val (imports, content) = renderChildren(file, basePackage)
+      (file.imports ++ imports, content)
 
     case Code.Import.Absolute(path) =>
       Nil -> s"import $path"
 
     case Code.Import.FromBase(path) =>
-      Nil -> s"import $basePackage.$path"
+      Nil -> renderImport(basePackage)(Code.Import.FromBase(path))
 
-    case Code.Object(name, extensions, schema, endpoints, objects, caseClasses, enums) =>
-      val baseImports                      = if (endpoints.nonEmpty) EndpointImports else Nil
-      val (epImports, epContent)           = endpoints.toList.map { case (k, v) =>
-        val (kImports, kContent) = render(basePackage)(k)
-        val (vImports, vContent) = render(basePackage)(v)
-        (kImports ++ vImports, s"$kContent=$vContent")
-      }.unzip
-      val (objectsImports, objectsContent) = objects.map(render(basePackage)).unzip
-      val (ccImports, ccContent)           = caseClasses.map(render(basePackage)).unzip
-      val (enumImports, enumContent)       = enums.map(render(basePackage)).unzip
-      val allImports                       =
-        (baseImports ++ epImports.flatten ++ objectsImports.flatten ++ ccImports.flatten ++ enumImports.flatten).distinct
-      val content                          = {
-        val sb   = new StringBuilder()
-        sb ++= "object "
-        sb ++= name
-        var prex = " extends "
-        extensions.foreach { ext =>
-          sb ++= prex
-          prex = " with "
-          sb ++= ext
-        }
-        sb += '{'
-        allImports.map(render(basePackage)(_)._2).foreach { imp =>
-          sb += '\n'
-          sb ++= imp
-        }
-        epContent.foreach { epc =>
-          sb += '\n'
-          sb ++= epc
-        }
-        sb += '\n'
-        schema.foreach(_.codecLineWithStringBuilder(name, sb))
-        objectsContent.foreach { obj =>
-          sb += '\n'
-          sb ++= obj
-        }
-        ccContent.foreach { cc =>
-          sb += '\n'
-          sb ++= cc
-        }
-        enumContent.foreach { en =>
-          sb += '\n'
-          sb ++= en
-        }
-        sb ++= "\n}"
-        sb.result()
-      }
-      Nil -> content
+    case obj: Code.Object =>
+      renderObject(basePackage, obj)
 
-    case Code.CaseClass(name, fields, companionObject, mixins) =>
-      val (imports, contents)    = fields.map(render(basePackage)).unzip
-      val (coImports, coContent) =
-        companionObject.map { co =>
-          val (coImports, coContent) = render(basePackage)(co)
-          (coImports, s"\n$coContent")
-        }.getOrElse(Nil -> "")
-      val mixinsString           = mixins match {
-        case Nil => ""
-        case _   => mixins.mkString(" extends ", " with ", "")
-      }
-      val content                =
-        s"case class $name(\n" +
-          contents.mkString(",\n").replace("val ", " ") +
-          "\n)" + mixinsString + coContent
-      (imports.flatten ++ coImports).distinct -> content
+    case cc: Code.CaseClass =>
+      renderCaseClass(basePackage, cc, Nil)
 
-    case Code.Enum(name, cases, caseNames, discriminator, noDiscriminator, schema, abstractMembers) =>
-      val discriminatorAnnotation      =
-        if (noDiscriminator) "@noDiscriminator\n" else ""
-      val discriminatorNameAnnotation  =
-        if (discriminator.isDefined) s"""@discriminatorName("${discriminator.get}")\n""" else ""
-      val (casesImports, casesContent) =
-        if (caseNames.nonEmpty) {
-          val (imports, contents) = cases.map(render(basePackage)).unzip
-          val content             =
-            contents
-              .zip(caseNames)
-              .map { case (content, name) => s"""@caseName("$name")\n$content""" }
-              .mkString("\n")
-          imports -> content
-        } else {
-          val (imports, contents) = cases.map(render(basePackage)).unzip
-          imports -> contents.mkString("\n")
-        }
-
-      val (traitBodyImports, traitBody) = {
-        val traitBodyBuilder = new StringBuilder().append(' ')
-        var pre              = '{'
-        val imports          = abstractMembers.foldLeft(List.empty[Code.Import]) {
-          case (importsAcc, Code.Field(name, fieldType, annotations)) =>
-            val (imports, tpe) = render(basePackage)(fieldType)
-            if (tpe.isEmpty) importsAcc
-            else {
-              traitBodyBuilder += pre
-              pre = '\n'
-              annotations.foreach { annotation =>
-                traitBodyBuilder ++= annotation.value
-                traitBodyBuilder += '\n'
-              }
-              traitBodyBuilder ++= "def "
-              traitBodyBuilder ++= name
-              traitBodyBuilder ++= ": "
-              traitBodyBuilder ++= tpe
-
-              annotations.foldRight(imports ::: importsAcc)(_.imports ::: _).distinct
-            }
-        }
-        val body             =
-          if (pre == '{') "\n"
-          else traitBodyBuilder.append("\n}\n").result()
-
-        imports -> body
-      }
-
-      val content =
-        discriminatorAnnotation +
-          discriminatorNameAnnotation +
-          s"sealed trait $name" + traitBody +
-          s"object $name {\n" +
-          (if (schema) s"\n\n implicit val codec: Schema[$name] = DeriveSchema.gen[$name]\n" else "") +
-          casesContent +
-          "\n}"
-      casesImports.foldRight(traitBodyImports)(_ ::: _).distinct -> content
+    case en: Code.Enum =>
+      renderEnum(basePackage, en)
 
     case col: Code.Collection =>
-      col match {
-        case Code.Collection.Seq(elementType, nonEmpty) =>
-          val (imports, tpe) = render(basePackage)(elementType)
-          if (nonEmpty) (Code.Import("zio.NonEmptyChunk") :: imports) -> s"NonEmptyChunk[$tpe]"
-          else (Code.Import("zio.Chunk") :: imports)                  -> s"Chunk[$tpe]"
-        case Code.Collection.Set(elementType, nonEmpty) =>
-          val (imports, tpe) = render(basePackage)(elementType)
-          if (nonEmpty) (Code.Import("zio.prelude.NonEmptySet") :: imports) -> s"NonEmptySet[$tpe]"
-          else imports                                                      -> s"Set[$tpe]"
-        case Code.Collection.Map(elementType, keysType) =>
-          val (vImports, vType) = render(basePackage)(elementType)
-          keysType.fold(vImports -> s"Map[String, $vType]") { keyType =>
-            val (kImports, kType) = render(basePackage)(keyType)
-            (kImports ::: vImports).distinct -> s"Map[$kType, $vType]"
-          }
-        case Code.Collection.Opt(elementType)           =>
-          val (imports, tpe) = render(basePackage)(elementType)
-          imports -> s"Option[$tpe]"
+      renderType(col)
+
+    case field: Code.Field =>
+      val (imports, tpe)        = renderType(field.fieldType)
+      val (annImports, annText) = renderAnnotations(field.annotations)
+      val line                  = if (tpe.isEmpty) field.name else s"${field.name}: $tpe"
+      (imports ++ annImports) -> (if (annText.isEmpty) line else s"$annText\n$line")
+
+    case Code.Primitive.ScalaBoolean   => Nil                                              -> "Boolean"
+    case Code.Primitive.ScalaByte      => Nil                                              -> "Byte"
+    case Code.Primitive.ScalaChar      => Nil                                              -> "Char"
+    case Code.Primitive.ScalaDouble    => Nil                                              -> "Double"
+    case Code.Primitive.ScalaFloat     => Nil                                              -> "Float"
+    case Code.Primitive.ScalaInt       => Nil                                              -> "Int"
+    case Code.Primitive.ScalaLong      => Nil                                              -> "Long"
+    case Code.Primitive.ScalaShort     => Nil                                              -> "Short"
+    case Code.Primitive.ScalaString    => Nil                                              -> "String"
+    case Code.Primitive.ScalaUnit      => Nil                                              -> "Unit"
+    case Code.Primitive.ScalaUUID      => List(Code.Import("java.util.UUID"))              -> "UUID"
+    case Code.Primitive.ScalaLocalDate => List(Code.Import("java.time.LocalDate"))         -> "LocalDate"
+    case Code.Primitive.ScalaInstant   => List(Code.Import("java.time.Instant"))           -> "Instant"
+    case Code.Primitive.ScalaTime      => List(Code.Import("java.time.LocalTime"))         -> "LocalTime"
+    case Code.Primitive.ScalaDuration  => List(Code.Import("java.time.Duration"))          -> "Duration"
+    case Code.ScalaType.Inferred       => Nil                                              -> ""
+    case Code.TypeRef(name)            => Nil                                              -> name
+    case Code.ScalaType.Unit           => Nil                                              -> "Unit"
+    case Code.ScalaType.JsonAST        => List(Code.Import("zio.blocks.schema.json.Json")) -> "Json"
+    case Code.ScalaType.Or(l, r)       =>
+      val (il, ls) = renderType(l)
+      val (ir, rs) = renderType(r)
+      (il ++ ir) -> s"Either[$ls, $rs]"
+
+    case endpoint: Code.EndpointCode =>
+      renderEndpoint(basePackage, endpoint)
+
+    case Code.Annotation(value, imports) =>
+      imports -> value
+
+    case Code.AuthTypeCode(value) =>
+      Nil -> value
+  }
+
+  private def splitPackage(value: String): List[String] =
+    value.split('.').toList.map(_.trim).filter(_.nonEmpty)
+
+  private def renderImport(basePackage: String)(imprt: Code.Import): String = imprt match {
+    case Code.Import.Absolute(path) => s"import $path"
+    case Code.Import.FromBase(path) =>
+      if (basePackage.isEmpty) s"import $path"
+      else s"import $basePackage.$path"
+  }
+
+  private def sortImports(imports: List[String]): List[String] = {
+    val distinct              = imports.distinct
+    val (java, scala)         = distinct.partition(_.startsWith("import java."))
+    val (other, scalaImports) = scala.partition(_.startsWith("import scala."))
+    other.sorted ++ java.sorted ++ scalaImports.sorted
+  }
+
+  private def renderChildren(file: Code.File, basePackage: String): (List[Code.Import], String) = {
+    val objResults   = file.objects.map(renderObject(basePackage, _))
+    val ccResults    = file.caseClasses.map(renderCaseClass(basePackage, _, Nil))
+    val enumResults  = file.enums.map(renderEnum(basePackage, _))
+    val all          = objResults ++ ccResults ++ enumResults
+    val imports      = all.flatMap(_._1)
+    val contentParts = all.map(_._2).filter(_.nonEmpty)
+    imports -> contentParts.mkString("\n\n")
+  }
+
+  private def renderAnnotations(annotations: List[Code.Annotation]): (List[Code.Import], String) =
+    annotations match {
+      case Nil      => Nil -> ""
+      case nonEmpty =>
+        val imports = nonEmpty.flatMap(_.imports)
+        val text    = nonEmpty.map(_.value).mkString("\n")
+        imports -> text
+    }
+
+  private def renderType(sType: Code.ScalaType): (List[Code.Import], String) = sType match {
+    case Code.Collection.Seq(elementType, _) =>
+      val (imports, tpe) = renderType(elementType)
+      (Code.Import("zio.blocks.chunk.Chunk") :: imports) -> s"Chunk[$tpe]"
+
+    case Code.Collection.Set(elementType, _) =>
+      val (imports, tpe) = renderType(elementType)
+      imports -> s"Set[$tpe]"
+
+    case Code.Collection.Map(valueType, keysType) =>
+      val (vImports, vType) = renderType(valueType)
+      keysType match {
+        case Some(keyType) =>
+          val (kImports, kType) = renderType(keyType)
+          (kImports ++ vImports).distinct -> s"Map[$kType, $vType]"
+        case None          =>
+          vImports -> s"Map[String, $vType]"
       }
 
-    case Code.Field(name, fieldType, annotations) =>
-      val (imports, tpe)                        = render(basePackage)(fieldType)
-      val (annotationValues, annotationImports) = annotations.unzip(ann => ann.value -> ann.imports)
-      val allImports                            = annotationImports.foldRight(imports)(_ ::: _).distinct
-      val content                               = if (tpe.isEmpty) s"val $name" else s"val $name: $tpe"
-      val multipleAnnotationsAboveContent       = if (annotationValues.size > 1) "\n" + content else content
-      allImports -> annotationValues.mkString("", "\n", multipleAnnotationsAboveContent)
+    case Code.Collection.Opt(elementType) =>
+      val (imports, tpe) = renderType(elementType)
+      imports -> s"Option[$tpe]"
 
-    case Code.Primitive.ScalaBoolean   => Nil                                      -> "Boolean"
-    case Code.Primitive.ScalaByte      => Nil                                      -> "Byte"
-    case Code.Primitive.ScalaChar      => Nil                                      -> "Char"
-    case Code.Primitive.ScalaDouble    => Nil                                      -> "Double"
-    case Code.Primitive.ScalaFloat     => Nil                                      -> "Float"
-    case Code.Primitive.ScalaInt       => Nil                                      -> "Int"
-    case Code.Primitive.ScalaLong      => Nil                                      -> "Long"
-    case Code.Primitive.ScalaShort     => Nil                                      -> "Short"
-    case Code.Primitive.ScalaString    => Nil                                      -> "String"
-    case Code.Primitive.ScalaUnit      => Nil                                      -> "Unit"
-    case Code.Primitive.ScalaUUID      => List(Code.Import("java.util.UUID"))      -> "UUID"
-    case Code.Primitive.ScalaLocalDate => List(Code.Import("java.time.LocalDate")) -> "LocalDate"
-    case Code.Primitive.ScalaInstant   => List(Code.Import("java.time.Instant"))   -> "Instant"
-    case Code.Primitive.ScalaTime      => List(Code.Import("java.time.LocalTime")) -> "LocalTime"
-    case Code.ScalaType.Inferred       => Nil                                      -> ""
-
-    case Code.EndpointCode(
-          method,
-          pathPatternCode,
-          queryParamsCode,
-          headersCode,
-          inCode,
-          outCodes,
-          errorsCode,
-          authTypeCode,
-        ) =>
-      val (queryImports, queryContent) = queryParamsCode.map(renderQueryCode).unzip
-      val (segments, pathImports)      = pathPatternCode.segments.map(renderSegment).unzip
-      val allImports                   = (pathImports ++ queryImports).flatten.distinct
-      val authCode                     = authTypeCode.map(renderAuthCode).getOrElse("")
-      val content                      =
-        s"""Endpoint(Method.$method / ${segments.mkString(" / ")})
-           |  ${queryContent.mkString("\n")}
-           |  ${headersCode.headers.map(renderHeader).mkString("\n")}
-           |  ${renderInCode(inCode)}
-           |  ${outCodes.map(renderOutCode).mkString("\n")}
-           |  ${errorsCode.map(renderOutErrorCode).mkString("\n")}
-           |  $authCode
-           |""".stripMargin
-      allImports -> content
-
-    case Code.TypeRef(name) =>
-      Nil -> name
-
-    case Code.ScalaType.JsonAST =>
-      List(Code.Import("zio.json.ast.Json")) -> "Json"
-
-    case scalaType =>
-      throw new Exception(s"Unknown ScalaType: $scalaType")
+    case other =>
+      render("")(other)
   }
 
-  def renderSegmentType(name: String, segmentType: Code.CodecType): (String, List[Code.Import]) =
-    segmentType match {
-      case Code.CodecType.Boolean                          => s"""bool("$name")"""      -> Nil
-      case Code.CodecType.Int                              => s"""int("$name")"""       -> Nil
-      case Code.CodecType.Long                             => s"""long("$name")"""      -> Nil
-      case Code.CodecType.String                           => s"""string("$name")"""    -> Nil
-      case Code.CodecType.UUID                             => s"""uuid("$name")"""      -> Nil
-      case Code.CodecType.LocalDate                        => s"""date("$name")"""      -> Nil
-      case Code.CodecType.LocalTime                        => s"""time("$name")"""      -> Nil
-      case Code.CodecType.Instant                          => s"""date-time("$name")""" -> Nil
-      case Code.CodecType.Duration                         => s"""duration("$name")"""  -> Nil
-      case Code.CodecType.Literal                          => s""""$name""""            -> Nil
-      case Code.CodecType.Aliased(underlying, newtypeName) =>
-        val sb              = new StringBuilder()
-        val (code, imports) = renderSegmentType(name, underlying)
-        sb ++= code
-        sb ++= ".transform("
-        sb ++= newtypeName
-        sb ++= ".wrap)("
-        sb ++= newtypeName
-        sb ++= ".unwrap)"
-        sb.result() -> (Code.Import.FromBase("components." + newtypeName) :: imports)
-      case Code.CodecType.SeqOf(_, _)                      =>
-        throw new Exception("Collection path segments are not supported")
-      case Code.CodecType.SetOf(_, _)                      =>
-        throw new Exception("Collection path segments are not supported")
+  private def renderObject(basePackage: String, obj: Code.Object): (List[Code.Import], String) = {
+    val endpointsImports = if (obj.endpoints.nonEmpty) EndpointImports else Nil
+    val endpointResults  = obj.endpoints.toList.sortBy(_._1.name).map { case (field, endpoint) =>
+      val (imports, content) = renderEndpoint(basePackage, endpoint)
+      field.name -> (imports, content, endpoint.doc)
+    }
+    val nestedResults    = obj.objects.map(renderObject(basePackage, _)) ++
+      obj.caseClasses.map(renderCaseClass(basePackage, _, Nil)) ++
+      obj.enums.map(renderEnum(basePackage, _))
+
+    val (schemaImports, schemaText) = obj.schema match {
+      case None                                                   => Nil -> ""
+      case Some(Code.Object.SchemaCode.DeriveSchemaGen)           =>
+        List(Code.Import("zio.blocks.schema.Schema")) ->
+          s"implicit val schema: Schema[${obj.name}] = Schema.derived"
+      case Some(Code.Object.SchemaCode.AliasedNewtype(primitive)) =>
+        List(Code.Import("zio.blocks.schema.Schema")) ->
+          s"opaque type Type = $primitive\n  def apply(value: $primitive): Type = value\n  extension (value: Type) def value: $primitive = value\n  implicit val schema: Schema[Type] = Schema[String].transform(_ => value, _.value)"
     }
 
-  def renderSegment(segment: Code.PathSegmentCode): (String, List[Code.Import]) = segment match {
-    case Code.PathSegmentCode(name, segmentType) =>
-      renderSegmentType(name, segmentType)
-  }
-
-  // currently, we do not support schemas
-  def renderHeader(header: Code.HeaderCode): String = {
-    val headerSelector = header.name.toLowerCase match {
-      case "accept"                           => "HeaderCodec.accept"
-      case "accept-encoding"                  => "HeaderCodec.acceptEncoding"
-      case "accept-language"                  => "HeaderCodec.acceptLanguage"
-      case "accept-ranges"                    => "HeaderCodec.acceptRanges"
-      case "accept-patch"                     => "HeaderCodec.acceptPatch"
-      case "access-control-allow-credentials" => "HeaderCodec.accessControlAllowCredentials"
-      case "access-control-allow-headers"     => "HeaderCodec.accessControlAllowHeaders"
-      case "access-control-allow-methods"     => "HeaderCodec.accessControlAllowMethods"
-      case "access-control-allow-origin"      => "HeaderCodec.accessControlAllowOrigin"
-      case "access-control-expose-headers"    => "HeaderCodec.accessControlExposeHeaders"
-      case "access-control-max-age"           => "HeaderCodec.accessControlMaxAge"
-      case "access-control-request-headers"   => "HeaderCodec.accessControlRequestHeaders"
-      case "access-control-request-method"    => "HeaderCodec.accessControlRequestMethod"
-      case "age"                              => "HeaderCodec.age"
-      case "allow"                            => "HeaderCodec.allow"
-      case "authorization"                    => "HeaderCodec.authorization"
-      case "cache-control"                    => "HeaderCodec.cacheControl"
-      case "clear-site-data"                  => "HeaderCodec.clearSiteData"
-      case "connection"                       => "HeaderCodec.connection"
-      case "content-base"                     => "HeaderCodec.contentBase"
-      case "content-encoding"                 => "HeaderCodec.contentEncoding"
-      case "content-language"                 => "HeaderCodec.contentLanguage"
-      case "content-length"                   => "HeaderCodec.contentLength"
-      case "content-location"                 => "HeaderCodec.contentLocation"
-      case "content-transfer-encoding"        => "HeaderCodec.contentTransferEncoding"
-      case "content-disposition"              => "HeaderCodec.contentDisposition"
-      case "content-md5"                      => "HeaderCodec.contentMd5"
-      case "content-range"                    => "HeaderCodec.contentRange"
-      case "content-security-policy"          => "HeaderCodec.contentSecurityPolicy"
-      case "content-type"                     => "HeaderCodec.contentType"
-      case "cookie"                           => "HeaderCodec.cookie"
-      case "date"                             => "HeaderCodec.date"
-      case "dnt"                              => "HeaderCodec.dnt"
-      case "etag"                             => "HeaderCodec.etag"
-      case "expect"                           => "HeaderCodec.expect"
-      case "expires"                          => "HeaderCodec.expires"
-      case "forwarded"                        => "HeaderCodec.forwarded"
-      case "from"                             => "HeaderCodec.from"
-      case "host"                             => "HeaderCodec.host"
-      case "if-match"                         => "HeaderCodec.ifMatch"
-      case "if-modified-since"                => "HeaderCodec.ifModifiedSince"
-      case "if-none-match"                    => "HeaderCodec.ifNoneMatch"
-      case "if-range"                         => "HeaderCodec.ifRange"
-      case "if-unmodified-since"              => "HeaderCodec.ifUnmodifiedSince"
-      case "last-modified"                    => "HeaderCodec.lastModified"
-      case "link"                             => "HeaderCodec.link"
-      case "location"                         => "HeaderCodec.location"
-      case "max-forwards"                     => "HeaderCodec.maxForwards"
-      case "origin"                           => "HeaderCodec.origin"
-      case "pragma"                           => "HeaderCodec.pragma"
-      case "proxy-authenticate"               => "HeaderCodec.proxyAuthenticate"
-      case "proxy-authorization"              => "HeaderCodec.proxyAuthorization"
-      case "range"                            => "HeaderCodec.range"
-      case "referer"                          => "HeaderCodec.referer"
-      case "retry-after"                      => "HeaderCodec.retryAfter"
-      case "sec-websocket-location"           => "HeaderCodec.secWebSocketLocation"
-      case "sec-websocket-origin"             => "HeaderCodec.secWebSocketOrigin"
-      case "sec-websocket-protocol"           => "HeaderCodec.secWebSocketProtocol"
-      case "sec-websocket-version"            => "HeaderCodec.secWebSocketVersion"
-      case "sec-websocket-key"                => "HeaderCodec.secWebSocketKey"
-      case "sec-websocket-accept"             => "HeaderCodec.secWebSocketAccept"
-      case "sec-websocket-extensions"         => "HeaderCodec.secWebSocketExtensions"
-      case "server"                           => "HeaderCodec.server"
-      case "set-cookie"                       => "HeaderCodec.setCookie"
-      case "te"                               => "HeaderCodec.te"
-      case "trailer"                          => "HeaderCodec.trailer"
-      case "transfer-encoding"                => "HeaderCodec.transferEncoding"
-      case "upgrade"                          => "HeaderCodec.upgrade"
-      case "upgrade-insecure-requests"        => "HeaderCodec.upgradeInsecureRequests"
-      case "user-agent"                       => "HeaderCodec.userAgent"
-      case "vary"                             => "HeaderCodec.vary"
-      case "via"                              => "HeaderCodec.via"
-      case "warning"                          => "HeaderCodec.warning"
-      case "web-socket-location"              => "HeaderCodec.webSocketLocation"
-      case "web-socket-origin"                => "HeaderCodec.webSocketOrigin"
-      case "web-socket-protocol"              => "HeaderCodec.webSocketProtocol"
-      case "www-authenticate"                 => "HeaderCodec.wwwAuthenticate"
-      case "x-frame-options"                  => "HeaderCodec.xFrameOptions"
-      case "x-requested-with"                 => "HeaderCodec.xRequestedWith"
-      case name                               => s"""HeaderCodec.name[String]("$name")"""
+    val endpointText    = endpointResults.map { case (name, (_, content, doc)) =>
+      val docText = doc.flatMap(renderDocComment).map(_ + "\n").getOrElse("")
+      s"${docText}val $name =\n${indent(content, 2)}"
     }
-    s""".header($headerSelector)"""
+    val allChildImports =
+      (endpointsImports ++ endpointResults.flatMap(_._2._1) ++ nestedResults.flatMap(_._1)).distinct
+    val extensionText   = obj.extensions match {
+      case Nil => ""
+      case xs  => xs.mkString(" extends ", " with ", "")
+    }
+    val bodyParts       =
+      (if (schemaText.nonEmpty) List(schemaText) else Nil) ++
+        endpointText ++
+        nestedResults.map(_._2).filter(_.nonEmpty)
+
+    val body =
+      if (bodyParts.isEmpty) s"object ${obj.name}$extensionText {}"
+      else
+        s"object ${obj.name}$extensionText {\n" +
+          indent(bodyParts.mkString("\n\n"), 2) +
+          "\n}"
+    (schemaImports ++ allChildImports) -> body
   }
 
-  def renderQueryCode(queryCode: Code.QueryParamCode): (List[Code.Import], String) = queryCode match {
-    case Code.QueryParamCode(name, queryType) =>
-      val (imports, tpe) = renderQueryCodecType(queryType, name)
-      imports -> s""".query(HttpCodec.query[$tpe]("$name"))"""
-  }
+  private def renderCaseClass(
+    basePackage: String,
+    cc: Code.CaseClass,
+    extraMixins: List[String],
+  ): (List[Code.Import], String) = {
+    val fieldResults  = cc.fields.map { field =>
+      val (imports, tpe)        = renderType(field.fieldType)
+      val (annImports, annText) = renderAnnotations(field.annotations)
+      (imports ++ annImports) -> renderCaseClassField(field.name, tpe, annText)
+    }
+    val fieldImports  = fieldResults.flatMap(_._1)
+    val fieldText     = fieldResults.map(_._2)
+    val mixins        = (cc.mixins ++ extraMixins).distinct
+    val extendsText   = if (mixins.isEmpty) "" else mixins.mkString(" extends ", " with ", "")
+    val fieldsBlock   =
+      if (fieldText.isEmpty) "()"
+      else "(\n" + indent(fieldText.mkString(",\n"), 2) + ",\n)"
+    val caseClassText = s"case class ${cc.name}$fieldsBlock$extendsText"
 
-  private def renderQueryCodecType(queryType: Code.CodecType, name: String): (List[Code.Import], String) =
-    queryType match {
-      case Code.CodecType.Boolean   => Nil                                      -> "Boolean"
-      case Code.CodecType.Int       => Nil                                      -> "Int"
-      case Code.CodecType.Long      => Nil                                      -> "Long"
-      case Code.CodecType.String    => Nil                                      -> "String"
-      case Code.CodecType.UUID      => List(Code.Import("java.util.UUID"))      -> "UUID"
-      case Code.CodecType.LocalDate => List(Code.Import("java.time.LocalDate")) -> "LocalDate"
-      case Code.CodecType.LocalTime => List(Code.Import("java.time.LocalTime")) -> "LocalTime"
-      case Code.CodecType.Instant   => List(Code.Import("java.time.Instant"))   -> "Instant"
-      case Code.CodecType.Duration  => List(Code.Import("java.time.Duration"))  -> "Duration"
-      case Code.CodecType.Literal   => throw new Exception("Literal query params are not supported")
-      case Code.CodecType.Aliased(underlying, newtypeName) =>
-        val (imports, _) = renderQueryCodecType(underlying, name)
-        (Code.Import.FromBase(s"components.$newtypeName") :: imports) -> (newtypeName + ".Type")
-      case Code.CodecType.SeqOf(elementType, nonEmpty)     =>
-        val (imports, elemTpe) = renderQueryCodecType(elementType, name)
-        val chunkImport        = Code.Import("zio.Chunk")
-        val collectionType     = if (nonEmpty) s"NonEmptyChunk[$elemTpe]" else s"Chunk[$elemTpe]"
-        val allImports         =
-          if (nonEmpty) Code.Import("zio.NonEmptyChunk") :: chunkImport :: imports
-          else chunkImport :: imports
-        allImports -> collectionType
-      case Code.CodecType.SetOf(elementType, nonEmpty)     =>
-        val (imports, elemTpe) = renderQueryCodecType(elementType, name)
-        val chunkImport        = Code.Import("zio.Chunk")
-        val collectionType     = if (nonEmpty) s"NonEmptyChunk[$elemTpe]" else s"Chunk[$elemTpe]"
-        val allImports         =
-          if (nonEmpty) Code.Import("zio.NonEmptyChunk") :: chunkImport :: imports
-          else chunkImport :: imports
-        allImports -> collectionType
+    val (compImports, compText) = cc.companionObject match {
+      case Some(comp)                       =>
+        val (imports, content) = renderObject(basePackage, comp)
+        imports -> ("\n\n" + content)
+      case None if !cc.emitDefaultCompanion =>
+        (Nil: List[Code.Import]) -> ""
+      case None                             =>
+        val imports = List(Code.Import("zio.blocks.schema.Schema"))
+        imports -> s"\n\nobject ${cc.name} {\n  implicit val schema: Schema[${cc.name}] = Schema.derived\n}"
     }
 
-  def renderInCode(inCode: Code.InCode): String = {
-    val stream = if (inCode.streaming) "Stream" else ""
-    inCode match {
-      case Code.InCode(inType, Some(name), Some(doc), _) =>
-        s""".in$stream[$inType](name = "$name", doc = md""\"$doc"\"")"""
-      case Code.InCode(inType, Some(name), None, _)      =>
-        s""".in$stream[$inType](name = "$name")"""
-      case Code.InCode(inType, None, Some(doc), _)       =>
-        s""".in$stream[$inType](doc = md""\"$doc"\"")"""
-      case Code.InCode(inType, None, None, _)            =>
-        s".in$stream[$inType]"
+    (fieldImports ++ compImports).distinct -> (caseClassText + compText)
+  }
+
+  private def renderCaseClassField(name: String, tpe: String, annText: String): String =
+    if (annText.isEmpty) s"$name: $tpe"
+    else annText + "\n" + s"$name: $tpe"
+
+  private def renderEnum(basePackage: String, en: Code.Enum): (List[Code.Import], String) = {
+    val discAnnotation =
+      en.discriminator
+        .filter(_ => !en.noDiscriminator)
+        .map(name => s"""@Modifier.discriminator(${Code.Field.escapeScalaString(name)})\n""")
+        .getOrElse("")
+    val discImports    =
+      if (discAnnotation.nonEmpty) List(Code.Import("zio.blocks.schema.Modifier")) else Nil
+
+    val (memberImports, memberText) = en.abstractMembers.map { field =>
+      val (imports, tpe)        = renderType(field.fieldType)
+      val (annImports, annText) = renderAnnotations(field.annotations)
+      val text                  = (if (annText.isEmpty) "" else annText + "\n") + s"def ${field.name}: $tpe"
+      (imports ++ annImports) -> text
+    }.unzip
+
+    val traitBody =
+      if (memberText.isEmpty) ""
+      else " {\n" + indent(memberText.mkString("\n"), 2) + "\n}"
+    val traitText = s"${discAnnotation}sealed trait ${en.name}$traitBody"
+
+    val caseResults = en.cases.zipWithIndex.map { case (cc, index) =>
+      val caseNameAnnotation = en.caseNames.lift(index).map { caseName =>
+        Code.Annotation(
+          s"@Modifier.rename(${Code.Field.escapeScalaString(caseName)})",
+          List(Code.Import("zio.blocks.schema.Modifier")),
+        )
+      }
+      val annotated          = caseNameAnnotation match {
+        case Some(ann) => cc.copy(fields = cc.fields) // annotation handled separately below
+        case None      => cc
+      }
+      val (imports, ccText)  = renderCaseClass(basePackage, cc, Nil)
+      val annotationText     = caseNameAnnotation.map(ann => ann.value + "\n" + ccText).getOrElse(ccText)
+      val annImports         = caseNameAnnotation.toList.flatMap(_.imports)
+      (imports ++ annImports) -> annotationText
+    }
+
+    val schemaLine =
+      if (en.schema) s"implicit val schema: Schema[${en.name}] = Schema.derived" else ""
+    val objectBody =
+      List(schemaLine).filter(_.nonEmpty) ++ caseResults.map(_._2)
+    val objectText =
+      if (objectBody.isEmpty) s"object ${en.name} {}"
+      else s"object ${en.name} {\n" + indent(objectBody.mkString("\n"), 2) + "\n}"
+
+    val allImports =
+      (discImports ++ memberImports.flatten ++ caseResults.flatMap(_._1) ++
+        (if (en.schema) List(Code.Import("zio.blocks.schema.Schema")) else Nil)).distinct
+    allImports -> (traitText + "\n" + objectText)
+  }
+
+  private def renderEndpoint(basePackage: String, endpoint: Code.EndpointCode): (List[Code.Import], String) = {
+    val (pathImports, pathExpr) = renderPath(endpoint.method, endpoint.pathPatternCode)
+
+    val queryResults = endpoint.queryParamsCode.toList.sortBy(_.name).map { query =>
+      val (imports, tpe) = codecTypeToScalaType(query.queryType)
+      imports -> s""".query(${Code.Field.escapeScalaString(query.name)}, Schema[$tpe])"""
+    }
+
+    val headerResults = endpoint.headersCode.headers.sortBy(_.name).map { header =>
+      Nil -> s""".header(${Code.Field.escapeScalaString(header.name)}, Schema[String])"""
+    }
+
+    val (inImports, inText) = renderInCode(endpoint.inCode)
+
+    val outResults = endpoint.outCodes.sortBy(_.status.code).map { out =>
+      val stream  = if (out.streaming) "Chunk[" else ""
+      val end     = if (out.streaming) "]" else ""
+      val tpe     = if (out.outType.trim.isEmpty) "Unit" else out.outType
+      val imports =
+        (if (out.streaming) List(Code.Import("zio.blocks.chunk.Chunk")) else Nil) ++
+          List(Code.Import("zio.blocks.schema.Schema")) ++
+          out.mediaType.toList.flatMap(_ => List(Code.Import("zio.blocks.mediatype.MediaType")))
+      val media   = out.mediaType.flatMap(renderMediaTypeInline)
+      val text    = (out.status.code, media) match {
+        case (_, Some(mt)) => s""".out(Status.fromInt(${out.status.code}), $mt, Schema[$stream$tpe$end])"""
+        case (_, None)     => s""".out(Status.fromInt(${out.status.code}), Schema[$stream$tpe$end])"""
+      }
+      imports -> text
+    }
+
+    val errorResults = endpoint.errorsCode.sortBy(_.status.code).map { err =>
+      val stream  = if (err.streaming) "Chunk[" else ""
+      val end     = if (err.streaming) "]" else ""
+      val tpe     = if (err.outType.trim.isEmpty) "Unit" else err.outType
+      val imports =
+        (if (err.streaming) List(Code.Import("zio.blocks.chunk.Chunk")) else Nil) ++
+          List(Code.Import("zio.blocks.schema.Schema")) ++
+          err.mediaType.toList.flatMap(_ => List(Code.Import("zio.blocks.mediatype.MediaType")))
+      val media   = err.mediaType.flatMap(renderMediaTypeInline)
+      val text    = (err.status.code, media) match {
+        case (_, Some(mt)) => s""".outError(Status.fromInt(${err.status.code}), $mt, Schema[$stream$tpe$end])"""
+        case (_, None)     => s""".outError(Status.fromInt(${err.status.code}), Schema[$stream$tpe$end])"""
+      }
+      imports -> text
+    }
+
+    val authText = endpoint.authTypeCode.map(renderAuth).getOrElse("")
+
+    val chain =
+      (List(s"Endpoint($pathExpr)") ++
+        queryResults.map(_._2) ++
+        headerResults.map(_._2) ++
+        (if (inText.nonEmpty) List(inText) else Nil) ++
+        outResults.map(_._2) ++
+        errorResults.map(_._2) ++
+        (if (authText.nonEmpty) List(authText) else Nil)).mkString("\n")
+
+    val content = chain
+    val imports =
+      (EndpointImports ++ pathImports ++ queryResults.flatMap(_._1) ++
+        inImports ++ outResults.flatMap(_._1) ++ errorResults.flatMap(_._1)).distinct
+    imports -> content
+  }
+
+  private def renderDocComment(raw: String): Option[String] = {
+    val doc = raw.trim
+    if (doc.isEmpty) None
+    else {
+      val lines = doc.split("\n", -1).toList
+      Some(
+        if (lines.length == 1) s"/** ${lines.head} */"
+        else "/**\n" + lines.map(line => s" * $line").mkString("\n") + "\n */",
+      )
     }
   }
 
-  def renderOutCode(outCode: Code.OutCode): String = {
-    val stream = if (outCode.streaming) "Stream" else ""
-    outCode match {
-      case Code.OutCode(outType, status, _, Some(doc), _) =>
-        s""".out$stream[$outType](status = Status.$status, doc = md""\"$doc"\"")"""
-      case Code.OutCode(outType, status, _, None, _)      =>
-        s""".out$stream[$outType](status = Status.$status)"""
+  private def renderPath(method: zio.http.Method, path: Code.PathPatternCode): (List[Code.Import], String) = {
+    val builder    = scala.collection.mutable.ListBuffer.empty[String]
+    val literalRun = scala.collection.mutable.ListBuffer.empty[String]
+    val importsBuf = scala.collection.mutable.ListBuffer.empty[Code.Import]
+
+    def flushLiterals(): Unit = {
+      if (literalRun.nonEmpty) {
+        val joined = literalRun.mkString("/")
+        builder += s"PathCodec(${Code.Field.escapeScalaString(joined)})"
+        literalRun.clear()
+      }
+    }
+
+    path.segments.foreach { segment =>
+      segment.segmentType match {
+        case Code.CodecType.Literal =>
+          literalRun += segment.name
+        case _                      =>
+          flushLiterals()
+          val (imports, expr) = renderSegment(segment)
+          importsBuf ++= imports
+          builder += expr
+      }
+    }
+    flushLiterals()
+
+    val exprs    = builder.toList
+    val pathExpr =
+      if (exprs.isEmpty) s"RoutePattern(Method.${method.toString})"
+      else s"RoutePattern(Method.${method.toString}, ${exprs.mkString(" / ")})"
+    importsBuf.toList.distinct -> pathExpr
+  }
+
+  private def renderSegment(segment: Code.PathSegmentCode): (List[Code.Import], String) = {
+    val name = Code.Field.escapeScalaString(segment.name)
+    segment.segmentType match {
+      case Code.CodecType.Literal => Nil -> s"PathCodec.literal($name)"
+      case Code.CodecType.Int     => Nil -> s"PathCodec.int($name)"
+      case Code.CodecType.Long    => Nil -> s"PathCodec.long($name)"
+      case Code.CodecType.Boolean => Nil -> s"PathCodec.bool($name)"
+      case Code.CodecType.UUID    => Nil -> s"PathCodec.uuid($name)"
+      case Code.CodecType.String  => Nil -> s"PathCodec.string($name)"
+      case Code.CodecType.Instant | Code.CodecType.LocalDate | Code.CodecType.LocalTime | Code.CodecType.Duration =>
+        Nil -> s"PathCodec.string($name)"
+      case Code.CodecType.Aliased(underlying, _) => renderSegment(segment.copy(segmentType = underlying))
+      case Code.CodecType.SeqOf(_, _)                                                                             =>
+        throw new IllegalArgumentException(s"Collection path segments are not supported: ${segment.name}")
+      case Code.CodecType.SetOf(_, _)                                                                             =>
+        throw new IllegalArgumentException(s"Collection path segments are not supported: ${segment.name}")
     }
   }
 
-  def renderOutErrorCode(errOutCode: Code.OutCode): String = {
-    val stream = if (errOutCode.streaming) "Stream" else ""
-    errOutCode match {
-      case Code.OutCode(outType, status, _, Some(doc), _) =>
-        s""".outError$stream[$outType](status = Status.$status, doc = md""\"$doc"\"")"""
-      case Code.OutCode(outType, status, _, None, _)      =>
-        s""".outError$stream[$outType](status = Status.$status)"""
+  private def codecTypeToScalaType(codecType: Code.CodecType): (List[Code.Import], String) = codecType match {
+    case Code.CodecType.Boolean                => Nil                                      -> "Boolean"
+    case Code.CodecType.Int                    => Nil                                      -> "Int"
+    case Code.CodecType.Long                   => Nil                                      -> "Long"
+    case Code.CodecType.String                 => Nil                                      -> "String"
+    case Code.CodecType.UUID                   => List(Code.Import("java.util.UUID"))      -> "UUID"
+    case Code.CodecType.LocalDate              => List(Code.Import("java.time.LocalDate")) -> "LocalDate"
+    case Code.CodecType.LocalTime              => List(Code.Import("java.time.LocalTime")) -> "LocalTime"
+    case Code.CodecType.Instant                => List(Code.Import("java.time.Instant"))   -> "Instant"
+    case Code.CodecType.Duration               => List(Code.Import("java.time.Duration"))  -> "Duration"
+    case Code.CodecType.Literal                => Nil                                      -> "String"
+    case Code.CodecType.Aliased(underlying, _) => codecTypeToScalaType(underlying)
+    case Code.CodecType.SeqOf(elementType, _)  =>
+      val (imports, tpe) = codecTypeToScalaType(elementType)
+      (Code.Import("zio.blocks.chunk.Chunk") :: imports).distinct -> s"Chunk[$tpe]"
+    case Code.CodecType.SetOf(elementType, _)  =>
+      val (imports, tpe) = codecTypeToScalaType(elementType)
+      imports -> s"Set[$tpe]"
+  }
+
+  private def renderMediaTypeInline(value: String): Option[String] = {
+    val base = value.takeWhile(_ != ';').trim
+    base.split("/", 2) match {
+      case Array(main, sub) if main.nonEmpty && sub.nonEmpty =>
+        Some(s"MediaType(${Code.Field.escapeScalaString(main.trim)}, ${Code.Field.escapeScalaString(sub.trim)})")
+      case _                                                 => None
     }
   }
 
-  def renderAuthCode(authCode: Code.AuthTypeCode): String = {
-    authCode match {
-      case Code.AuthTypeCode("Bearer") =>
-        s""".auth(AuthType.Bearer)"""
-      case Code.AuthTypeCode("Basic")  =>
-        s""".auth(AuthType.Basic)"""
-      case Code.AuthTypeCode("Digest") =>
-        s""".auth(AuthType.Digest)"""
-      case _                           =>
-        s""
+  private def renderInCode(inCode: Code.InCode): (List[Code.Import], String) = {
+    val rawType = inCode.inType.trim
+    if (rawType.isEmpty || rawType == "Unit") Nil -> ""
+    else {
+      val stream  = if (inCode.streaming) "Chunk[" else ""
+      val end     = if (inCode.streaming) "]" else ""
+      val imports =
+        (if (inCode.streaming) List(Code.Import("zio.blocks.chunk.Chunk")) else Nil) ++
+          List(Code.Import("zio.blocks.schema.Schema")) ++
+          inCode.mediaType.toList.flatMap(_ => List(Code.Import("zio.blocks.mediatype.MediaType")))
+      val media   = inCode.mediaType.flatMap(renderMediaTypeInline)
+      val text    = media match {
+        case Some(mt) => s".in($mt, Schema[$stream$rawType$end])"
+        case None     => s".in(Schema[$stream$rawType$end])"
+      }
+      imports -> text
     }
+  }
+
+  private def renderAuth(auth: Code.AuthTypeCode): String = auth.authType match {
+    case "Bearer"                             => ".auth(AuthType.Bearer)"
+    case "Basic"                              => ".auth(AuthType.Basic)"
+    case "Digest"                             => ".auth(AuthType.Digest)"
+    case value if value.startsWith("Custom:") =>
+      val header = value.stripPrefix("Custom:")
+      s""".auth(AuthType.Custom(HttpCodec.requestHeader[String](${Code.Field.escapeScalaString(
+          header,
+        )}, Schema[String])))"""
+    case _                                    => ""
+  }
+
+  private def indent(text: String, spaces: Int): String = {
+    val pad = " " * spaces
+    text.split("\n", -1).map(line => if (line.isEmpty) line else pad + line).mkString("\n")
   }
 }

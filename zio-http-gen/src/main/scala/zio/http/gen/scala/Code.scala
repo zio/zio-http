@@ -1,11 +1,23 @@
+/*
+ * Copyright 2026 the ZIO HTTP contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package zio.http.gen.scala
 
-import scala.meta.Term
-import scala.meta.prettyprinters.XtensionSyntax
-
-import zio.http.gen.openapi
-import zio.http.gen.openapi.Config.NormalizeFields
 import zio.http.{Method, Status}
+
+import zio.http.gen.openapi.Config.NormalizeFields
 
 sealed trait Code extends Product with Serializable
 
@@ -58,32 +70,11 @@ object Code {
 
   object Object {
 
-    /**
-     * This is a means to provide implicit codec/schema in different ways. e.g.
-     * deriving with macros, or manual transforming on a primitive type.
-     */
-    sealed trait SchemaCode {
-      def codecLineWithStringBuilder(typeName: String, sb: StringBuilder): Unit
-    }
-    object SchemaCode       {
-      case object DeriveSchemaGen                      extends SchemaCode {
-        override def codecLineWithStringBuilder(typeName: String, sb: StringBuilder): Unit = {
-          sb ++= " implicit val codec: Schema["
-          sb ++= typeName
-          sb ++= "] = DeriveSchema.gen["
-          sb ++= typeName
-          sb += ']'
-        }
-      }
-      case class AliasedNewtype(primitiveType: String) extends SchemaCode {
-        override def codecLineWithStringBuilder(typeName: String, sb: StringBuilder): Unit = {
-          sb ++= " implicit val schema: Schema["
-          sb ++= typeName
-          sb ++= ".Type] = Schema.primitive["
-          sb ++= primitiveType
-          sb ++= "].transform(wrap, unwrap)"
-        }
-      }
+    /** How to emit a companion schema value. */
+    sealed trait SchemaCode
+    object SchemaCode {
+      case object DeriveSchemaGen                      extends SchemaCode
+      case class AliasedNewtype(primitiveType: String) extends SchemaCode
     }
 
     def withDefaultSchemaDerivation(
@@ -96,8 +87,8 @@ object Code {
     ): Object =
       Object(name, extensions, Some(SchemaCode.DeriveSchemaGen), endpoints, objects, caseClasses, enums)
 
-    def schemaCompanion(str: String): Object = withDefaultSchemaDerivation(
-      name = str,
+    def schemaCompanion(name: String): Object = withDefaultSchemaDerivation(
+      name = name,
       extensions = Nil,
       endpoints = Map.empty,
       objects = Nil,
@@ -106,7 +97,7 @@ object Code {
     )
 
     def apply(name: String, endpoints: Map[Field, EndpointCode]): Object =
-      new Object(
+      Object(
         name = name,
         extensions = Nil,
         schema = None,
@@ -117,8 +108,13 @@ object Code {
       )
   }
 
-  final case class CaseClass(name: String, fields: List[Field], companionObject: Option[Object], mixins: List[String])
-      extends ScalaType
+  final case class CaseClass(
+    name: String,
+    fields: List[Field],
+    companionObject: Option[Object],
+    mixins: List[String],
+    emitDefaultCompanion: Boolean = true,
+  ) extends ScalaType
 
   object CaseClass {
     def apply(name: String, mixins: List[String]): CaseClass = CaseClass(name, Nil, None, mixins)
@@ -138,12 +134,66 @@ object Code {
 
   sealed abstract case class Field private (name: String, fieldType: ScalaType, annotations: List[Annotation])
       extends Code {
-    // only allow copy on fieldType, since name is mangled to be valid in smart constructor
     def copy(fieldType: ScalaType = fieldType, annotations: List[Annotation] = annotations): Field =
       new Field(name, fieldType, annotations) {}
   }
 
   object Field {
+
+    private val keywords: Set[String] = Set(
+      "abstract",
+      "case",
+      "catch",
+      "class",
+      "def",
+      "do",
+      "else",
+      "enum",
+      "export",
+      "extends",
+      "false",
+      "final",
+      "finally",
+      "for",
+      "forSome",
+      "given",
+      "if",
+      "implicit",
+      "import",
+      "lazy",
+      "match",
+      "new",
+      "null",
+      "object",
+      "override",
+      "package",
+      "private",
+      "protected",
+      "return",
+      "sealed",
+      "super",
+      "then",
+      "this",
+      "throw",
+      "trait",
+      "true",
+      "try",
+      "type",
+      "val",
+      "var",
+      "while",
+      "with",
+      "yield",
+    )
+
+    private val identifier = "[A-Za-z_][A-Za-z0-9_]*".r
+
+    def mkValidTermName(term: String): String =
+      if (term.nonEmpty && identifier.matches(term) && !keywords.contains(term)) term
+      else {
+        val cleaned = term.filterNot(_ == '`')
+        "`" + (if (cleaned.isEmpty) "_field" else cleaned) + "`"
+      }
 
     def apply(name: String): Field =
       apply(name, ScalaType.Inferred)
@@ -152,7 +202,7 @@ object Code {
       apply(name, ScalaType.Inferred, conf)
 
     def apply(name: String, fieldType: ScalaType): Field =
-      apply(name, fieldType, openapi.Config.default.fieldNamesNormalization)
+      apply(name, fieldType, zio.http.gen.openapi.Config.default.fieldNamesNormalization)
 
     def apply(name: String, fieldType: ScalaType, conf: NormalizeFields): Field =
       apply(name, fieldType, Nil, conf)
@@ -161,46 +211,49 @@ object Code {
       apply(name, fieldType, List(annotation), conf)
 
     def apply(name: String, fieldType: ScalaType, annotations: List[Annotation], conf: NormalizeFields): Field = {
+      val normalized =
+        conf.manualOverrides.get(name).orElse(if (conf.enableAutomatic) normalize(name) else None)
 
-      def mkValidScalaTermName(term: String) = Term.Name(term).syntax
+      val (validName, renameAnnotation) = normalized match {
+        case Some(candidate) if candidate.nonEmpty && !candidate.exists(_.isWhitespace) =>
+          val candidateValid = mkValidTermName(candidate)
+          val originalValid  = mkValidTermName(name)
+          if (candidateValid == originalValid) candidateValid -> None
+          else
+            candidateValid                                    -> Some(
+              Annotation(
+                s"@Modifier.rename(${escapeScalaString(name)})",
+                List(Import("zio.blocks.schema.Modifier")),
+              ),
+            )
+        case _                                                                          =>
+          mkValidTermName(name) -> None
+      }
 
-      val (validScalaTermName, originalFieldNameAnnotation) = conf.manualOverrides
-        .get(name)
-        .orElse(if (conf.enableAutomatic) normalize(name) else None)
-        .fold(mkValidScalaTermName(name) -> Option.empty[Annotation]) { maybeValidScala =>
-          val valid = mkValidScalaTermName(maybeValidScala)
-          // if modified name is an invalid scala term,
-          // then no reason to use backticks wrapped non-original name.
-          // In this case we return the original name,
-          // after possibly wrapping with backticks.
-          if (valid != maybeValidScala) mkValidScalaTermName(name) -> Option.empty[Annotation]
-          else {
-            val annotationString = "@fieldName(\"" + name + "\")"
-            val annotationImport = List(Import("zio.schema.annotation.fieldName"))
-            maybeValidScala -> Some(Annotation(annotationString, annotationImport))
-          }
-        }
-
-      val allAnnotations = originalFieldNameAnnotation.fold(annotations)(annotations.::)
-      new Field(validScalaTermName, fieldType, allAnnotations.sortBy(_.value)) {}
+      val allAnnotations = renameAnnotation.fold(annotations)(annotations.::)
+      new Field(validName, fieldType, allAnnotations.sortBy(_.value)) {}
     }
 
     private val regex = "(?<=[a-z0-9])(?=[A-Z0-9])|(?<=[A-Z0-9])(?=[A-Z0-9][a-z0-9])|[^a-zA-Z0-9]+"
 
-    def normalize(name: String): Option[String] = {
-
+    def normalize(name: String): Option[String] =
       name
         .split(regex)
         .toList match {
         case Nil          => None
         case head :: tail =>
           val normalized = (head.toLowerCase :: tail.map(_.capitalize)).mkString
-          // no need to normalize if the name is already normalized
-          // returning None here will signal there's no need for annotation.
           if (normalized == name) None
           else Some(normalized)
       }
-    }
+
+    def escapeScalaString(value: String): String =
+      "\"" + value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t") + "\""
   }
 
   sealed trait Collection extends ScalaType {
@@ -243,6 +296,7 @@ object Code {
     outCodes: List[OutCode],
     errorsCode: List[OutCode],
     authTypeCode: Option[AuthTypeCode],
+    doc: Option[String] = None,
   ) extends Code
 
   final case class PathPatternCode(segments: List[PathSegmentCode])
@@ -275,6 +329,7 @@ object Code {
     name: Option[String],
     doc: Option[String],
     streaming: Boolean,
+    mediaType: Option[String] = None,
   )
   object InCode          { def apply(inType: String): InCode = InCode(inType, None, None, streaming = false) }
   final case class OutCode(
