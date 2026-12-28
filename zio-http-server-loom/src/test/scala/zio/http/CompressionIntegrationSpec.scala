@@ -297,7 +297,9 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
               case e: IOException => Some(e)
               case _: Throwable   => None
             }
-          val strictPooled           = PooledLoomH2Client(strictConfig)
+          val strictPooled           = PooledLoomH2Client(
+            strictConfig.copy(pool = PoolConfig(maxPerHost = 1, maxTotal = 1)),
+          )
           val pooledErrorAndRecovery =
             try {
               val rejected  =
@@ -308,8 +310,10 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
                   case _: IOException => true
                   case _: Throwable   => false
                 }
+              val released  = strictPooled.stats.checkedOut == 0
               val recovered = strictPooled.send(Request.get(url(port, "/stacked")))
-              rejected && recovered.body.toArray.sameElements(BigBytes)
+              rejected && released && recovered.body.toArray.sameElements(BigBytes) &&
+              strictPooled.stats.checkedOut == 0
             } finally strictPooled.close()
           assertTrue(
             expectedAe.isDefined,

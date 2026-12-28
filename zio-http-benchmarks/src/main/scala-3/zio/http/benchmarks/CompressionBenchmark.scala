@@ -50,9 +50,9 @@ import zio.http.compression.{CompressionEngine, JdkBackend, NativeBackend, Strea
 @BenchmarkMode(Array(Mode.Throughput))
 @OutputTimeUnit(TimeUnit.SECONDS)
 @State(Scope.Thread)
-@Warmup(iterations = 2, time = 1, timeUnit = TimeUnit.SECONDS)
-@Measurement(iterations = 3, time = 1, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 1)
+@Warmup(iterations = 3, time = 500, timeUnit = TimeUnit.MILLISECONDS)
+@Measurement(iterations = 5, time = 500, timeUnit = TimeUnit.MILLISECONDS)
+@Fork(value = 2)
 class CompressionBenchmark {
 
   @Param(Array("legacy-gzip", "jdk-gzip", "native-gzip", "native-deflate", "native-brotli", "native-zstd"))
