@@ -46,16 +46,13 @@ final case class ClientConfig(
    */
   proxy: Option[ProxyConfig] = None,
   /**
-   * Response-body decompression policy. `Disabled` (the default) preserves
-   * historical behavior: no `Accept-Encoding` is added and response bodies are
-   * returned untouched. `Strict`/`NonStrict` advertise `gzip` and `deflate`
-   * (unless the caller set `Accept-Encoding`), decode matching
-   * `Content-Encoding` response bodies with `maxDecompressedSize` enforced on
-   * decompressed bytes (never above this config's [[maxResponseBodySize]]), and
-   * differ on unknown encodings (`Strict` fails with `IOException`, `NonStrict`
-   * passes the response through).
+   * Response-body decompression configuration. Enabled by default: the client
+   * advertises its configured, available codings unless the caller already set
+   * `Accept-Encoding`, decodes single or stacked `Content-Encoding` bodies up
+   * to `min(maxDecompressedSize, maxResponseBodySize)`, and passes unknown
+   * codings through unless configured to reject them.
    */
-  responseDecompression: ResponseDecompression = ResponseDecompression.Disabled,
+  responseDecompression: DecompressionConfig = DecompressionConfig.clientDefault,
 ) {
   if (maxRedirects < 0)
     throw new IllegalArgumentException(s"ClientConfig.maxRedirects must be >= 0, got $maxRedirects")
