@@ -498,13 +498,22 @@ object ConnectorMigration {
   /**
    * Current defaults injected for records written before these fields existed.
    */
-  val defaultTransport: TransportKind       = TransportKind.Tcp
-  val defaultNegotiation: NegotiationPolicy = NegotiationPolicy.Single
-  val defaultPrefaceTimeoutMs: Long         = Connector.DefaultPrefaceTimeoutMs
-  val defaultMaxHalfPrefaceConnections: Int = Connector.DefaultMaxHalfPrefaceConnections
+  val defaultTransport: TransportKind                               = TransportKind.Tcp
+  val defaultNegotiation: NegotiationPolicy                         = NegotiationPolicy.Single
+  val defaultPrefaceTimeoutMs: Long                                 = Connector.DefaultPrefaceTimeoutMs
+  val defaultMaxHalfPrefaceConnections: Int                         = Connector.DefaultMaxHalfPrefaceConnections
+  val defaultResponseCompression: Option[ResponseCompressionConfig] = Connector.DefaultResponseCompression
+  val defaultRequestDecompression: RequestDecompression             = Connector.DefaultRequestDecompression
 
   private val newFieldNames: Set[String] =
-    Set("transport", "negotiation", "prefaceTimeoutMs", "maxHalfPrefaceConnections")
+    Set(
+      "transport",
+      "negotiation",
+      "prefaceTimeoutMs",
+      "maxHalfPrefaceConnections",
+      "responseCompression",
+      "requestDecompression",
+    )
 
   /**
    * Reproduces the exact pre-change encoded shape of `connector`: every field
@@ -545,6 +554,20 @@ object ConnectorMigration {
             if (!names.contains("maxHalfPrefaceConnections"))
               extended = extended :+ (
                 ("maxHalfPrefaceConnections", Schema[Int].toDynamicValue(defaultMaxHalfPrefaceConnections))
+              )
+            if (!names.contains("responseCompression"))
+              extended = extended :+ (
+                (
+                  "responseCompression",
+                  Schema[Option[ResponseCompressionConfig]].toDynamicValue(defaultResponseCompression),
+                )
+              )
+            if (!names.contains("requestDecompression"))
+              extended = extended :+ (
+                (
+                  "requestDecompression",
+                  RequestDecompression.schema.toDynamicValue(defaultRequestDecompression),
+                )
               )
             DynamicValue.Record(extended)
           }
