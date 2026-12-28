@@ -536,26 +536,25 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
           Connector(
             bind = BindAddress.localhost(0),
             protocol = Protocol.H2C(),
-            responseCompression = Some(
-              ResponseCompressionConfig(
-                level = 9,
-                minBodyBytes = 0L,
-                mimeTypes = Some(Set("text/*", "application/json")),
-              ),
+            responseCompression = ResponseCompressionConfig(
+              algorithms = Vector(CompressionAlgorithm.Gzip(level = 9)),
+              minBodyBytes = 0L,
+              mimeTypes = Some(Set("text/*", "application/json")),
             ),
-            requestDecompression = RequestDecompression.Strict(4096L),
+            requestDecompression = DecompressionConfig.serverDefault.copy(maxDecompressedSize = 4096L),
           ),
           Connector(
             bind = BindAddress.localhost(0),
             protocol = Protocol.H1C(),
-            responseCompression = None,
-            requestDecompression = RequestDecompression.NonStrict(2048L),
+            responseCompression = ResponseCompressionConfig.disabled,
+            requestDecompression = DecompressionConfig.serverDefault
+              .copy(unknownCoding = UnknownCodingPolicy.PassThrough, maxDecompressedSize = 2048L),
           ),
           Connector(
             bind = BindAddress.localhost(0),
             protocol = Protocol.H1H2C(),
-            responseCompression = Some(ResponseCompressionConfig.default),
-            requestDecompression = RequestDecompression.Disabled,
+            responseCompression = ResponseCompressionConfig.default,
+            requestDecompression = DecompressionConfig.disabled,
           ),
         )
         assertTrue(
@@ -564,9 +563,9 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
             back == Right(c)
           },
           Connector.default.responseCompression == Connector.DefaultResponseCompression,
-          Connector.default.responseCompression.isEmpty,
+          !Connector.default.responseCompression.enabled,
           Connector.default.requestDecompression == Connector.DefaultRequestDecompression,
-          Connector.default.requestDecompression == RequestDecompression.Disabled,
+          !Connector.default.requestDecompression.enabled,
         )
       },
       test("legacy encoded record migrates to the current connector") {

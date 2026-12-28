@@ -498,12 +498,12 @@ object ConnectorMigration {
   /**
    * Current defaults injected for records written before these fields existed.
    */
-  val defaultTransport: TransportKind                               = TransportKind.Tcp
-  val defaultNegotiation: NegotiationPolicy                         = NegotiationPolicy.Single
-  val defaultPrefaceTimeoutMs: Long                                 = Connector.DefaultPrefaceTimeoutMs
-  val defaultMaxHalfPrefaceConnections: Int                         = Connector.DefaultMaxHalfPrefaceConnections
-  val defaultResponseCompression: Option[ResponseCompressionConfig] = Connector.DefaultResponseCompression
-  val defaultRequestDecompression: RequestDecompression             = Connector.DefaultRequestDecompression
+  val defaultTransport: TransportKind                       = TransportKind.Tcp
+  val defaultNegotiation: NegotiationPolicy                 = NegotiationPolicy.Single
+  val defaultPrefaceTimeoutMs: Long                         = Connector.DefaultPrefaceTimeoutMs
+  val defaultMaxHalfPrefaceConnections: Int                 = Connector.DefaultMaxHalfPrefaceConnections
+  val defaultResponseCompression: ResponseCompressionConfig = Connector.DefaultResponseCompression
+  val defaultRequestDecompression: DecompressionConfig      = Connector.DefaultRequestDecompression
 
   private val newFieldNames: Set[String] =
     Set(
@@ -559,14 +559,14 @@ object ConnectorMigration {
               extended = extended :+ (
                 (
                   "responseCompression",
-                  Schema[Option[ResponseCompressionConfig]].toDynamicValue(defaultResponseCompression),
+                  ResponseCompressionConfig.schema.toDynamicValue(defaultResponseCompression),
                 )
               )
             if (!names.contains("requestDecompression"))
               extended = extended :+ (
                 (
                   "requestDecompression",
-                  RequestDecompression.schema.toDynamicValue(defaultRequestDecompression),
+                  DecompressionConfig.schema.toDynamicValue(defaultRequestDecompression),
                 )
               )
             DynamicValue.Record(extended)

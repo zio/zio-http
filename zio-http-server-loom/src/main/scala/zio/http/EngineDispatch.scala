@@ -24,8 +24,8 @@ private[http] final class EngineDispatch[Ctx](
   context: Context[Ctx],
   defectHandler: DefectHandler,
   trustedProxy: TrustedProxyConfig,
-  responseCompression: Option[ResponseCompressionConfig] = None,
-  requestDecompression: RequestDecompression = RequestDecompression.Disabled,
+  responseCompression: ResponseCompressionConfig = ResponseCompressionConfig.disabled,
+  requestDecompression: DecompressionConfig = DecompressionConfig.disabled,
   maxRequestBodySize: Long = Long.MaxValue,
 ) {
 
@@ -99,10 +99,8 @@ private[http] final class EngineDispatch[Ctx](
    * invoking a handler.
    */
   def applyResponseCompression(request: Request, response: Response): Response =
-    responseCompression match {
-      case Some(config) => Compression.compressResponse(request, response, config)
-      case None         => response
-    }
+    if (responseCompression.enabled) Compression.compressResponse(request, response, responseCompression)
+    else response
 
   /**
    * Decodes the request body lazily when this connector enables request
@@ -114,16 +112,14 @@ private[http] final class EngineDispatch[Ctx](
    * that bounds the wire body.
    */
   private def prepareRequest(request: Request, maxDecompressedBytes: Long): Request | Response =
-    requestDecompression match {
-      case RequestDecompression.Disabled => request
-      case config                        =>
-        Compression.decompressRequest(request, config, maxDecompressedBytes) match {
-          case response: Response => response
-          case decoded: Request   =>
-            val tracked = BodyForwarding.track(decoded.body, request.body)
-            if (tracked eq decoded.body) decoded else decoded.copy(body = tracked)
-        }
-    }
+    if (!requestDecompression.enabled) request
+    else
+      Compression.decompressRequest(request, requestDecompression, maxDecompressedBytes) match {
+        case response: Response => response
+        case decoded: Request   =>
+          val tracked = BodyForwarding.track(decoded.body, request.body)
+          if (tracked eq decoded.body) decoded else decoded.copy(body = tracked)
+      }
 
   /**
    * Wraps request handling in the request span, the request counter, and the
