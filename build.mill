@@ -127,8 +127,59 @@ object core extends Module {
         r / "jvm" / "src" / "main" / "scala",
         r / "shared" / "src" / "main" / "scala-3",
       )
-    override def resources =
-      Task.Sources(r / "shared" / "src" / "main" / "resources", r / "jvm" / "src" / "main" / "resources")
+    def nativeCompressionResources = Task {
+      val nativeRoot = wsRoot / "native"
+      val osName     =
+        Option(System.getProperty("os.name")).getOrElse("").toLowerCase(java.util.Locale.ROOT) match {
+          case n if n.contains("win")                => "windows"
+          case n if n.contains("mac") || n.contains("darwin") => "darwin"
+          case _                                     => "linux"
+        }
+      val archName   =
+        Option(System.getProperty("os.arch")).getOrElse("").toLowerCase(java.util.Locale.ROOT) match {
+          case a if a.contains("aarch64") || a.contains("arm64") => "aarch64"
+          case a if a.contains("amd64") || a.contains("x86_64")  => "x86_64"
+          case a                                                => a
+        }
+      val fileName   =
+        if (osName == "windows") "ziohttp_compress.dll"
+        else if (osName == "darwin") "libziohttp_compress.dylib"
+        else "libziohttp_compress.so"
+      val built      = nativeRoot / "build" / fileName
+      val inputs     = Seq(
+        nativeRoot / "CMakeLists.txt",
+        nativeRoot / "build.sh",
+        nativeRoot / "ziohttp_compress.c",
+        nativeRoot / "ziohttp_compress.h",
+      )
+      def mtime(p: os.Path): Long =
+        java.nio.file.Files.getLastModifiedTime(p.toNIO).toMillis
+      val needsBuild = !os.exists(built) || inputs.exists(p => os.exists(p) && mtime(p) > mtime(built))
+      if (needsBuild) {
+        Task.log.info("Building native compression library via native/build.sh")
+        val result = os.proc("bash", (nativeRoot / "build.sh").toString)
+          .call(cwd = nativeRoot, check = false, mergeErrIntoOut = true)
+        if (result.exitCode != 0) {
+          Task.log.error(result.out.text())
+          throw new RuntimeException(s"native/build.sh failed with exit code ${result.exitCode}")
+        }
+      }
+      val destDir = Task.dest / "native" / s"$osName-$archName"
+      os.makeDir.all(destDir)
+      val copyResult = os.proc("cp", built.toString, (destDir / fileName).toString).call(check = false)
+      if (copyResult.exitCode != 0) {
+        Task.log.error(copyResult.out.text())
+        throw new RuntimeException(s"failed to package native library: exit ${copyResult.exitCode}")
+      }
+      Seq(PathRef(Task.dest))
+    }
+    def baseCompressionResources = Task.Sources(
+      r / "shared" / "src" / "main" / "resources",
+      r / "jvm" / "src" / "main" / "resources",
+    )
+    override def resources = Task {
+      baseCompressionResources() ++ nativeCompressionResources()
+    }
     override def mvnDeps   = super.mvnDeps() ++ Seq(
       mvn"dev.zio::zio:${Versions.Zio}",
       mvn"dev.zio::zio-streams:${Versions.Zio}",
