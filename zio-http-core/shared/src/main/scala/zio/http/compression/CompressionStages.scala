@@ -193,7 +193,10 @@ private[http] final class DeflateFramingDecoderStage(
         throw new CompressionFormatException(if (gzip) "Truncated gzip header" else "Truncated deflate header")
       if (!payloadFinished) {
         if (raw.isFinished) payloadFinished = true
-        else throw new CompressionFormatException("Truncated compressed stream")
+        else {
+          raw.finish()
+          payloadFinished = true
+        }
       }
       if (trailerLen < trailerLength)
         throw new CompressionFormatException(if (gzip) "Truncated gzip trailer" else "Truncated deflate trailer")

@@ -123,7 +123,6 @@ private[http] object Compression {
     if (!config.enabled) request
     else {
       val rawValues = request.headers.rawGetAll("content-encoding").toList.toVector
-      val rawValue  = rawValues.mkString(",").trim
       CompressionEngine.parseContentEncoding(rawValues, config, backend) match {
         case Left(error)                       =>
           config.unknownCoding match {

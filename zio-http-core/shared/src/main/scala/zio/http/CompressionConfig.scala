@@ -15,6 +15,8 @@
  */
 package zio.http
 
+import java.util.Locale
+
 import zio.blocks.schema.Schema
 
 /** A content coding supported by the compression subsystem. */
@@ -36,7 +38,7 @@ object Coding {
   val defaultOrder: Vector[Coding] = Vector(Zstd, Brotli, Gzip, Deflate)
 
   def fromToken(token: String): Option[Coding] =
-    token.toLowerCase match {
+    token.toLowerCase(Locale.ROOT) match {
       case "gzip" | "x-gzip" => Some(Gzip)
       case "deflate"         => Some(Deflate)
       case "br"              => Some(Brotli)
@@ -159,7 +161,7 @@ final case class DecompressionConfig(
   allowedCodings: Vector[Coding] = Coding.defaultOrder,
   unknownCoding: UnknownCodingPolicy = UnknownCodingPolicy.Reject,
   maxDecompressedSize: Long = DecompressionConfig.DefaultMaxDecompressedSize,
-  maxChainLength: Int = 8,
+  maxChainLength: Int = 4,
   zstdWindowLogMax: Int = 25,
 ) {
   if (allowedCodings.distinct.length != allowedCodings.length)

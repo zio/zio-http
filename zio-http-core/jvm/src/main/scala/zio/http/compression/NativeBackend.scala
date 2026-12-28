@@ -19,6 +19,9 @@ import java.lang.foreign.{Arena, FunctionDescriptor, Linker, MemorySegment, Symb
 import java.lang.invoke.MethodHandle
 import java.nio.file.{Files, Path, Paths}
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.util.control.NonFatal
 
@@ -81,9 +84,6 @@ private[http] object NativeLibrary {
     val candidates = Vector(
       Option(System.getProperty("zio.http.compression.native.path")).map(Paths.get(_)),
       Option(System.getenv("ZIO_HTTP_COMPRESSION_NATIVE_PATH")).map(Paths.get(_)),
-      Some(Paths.get("native", "build", fileName)),
-      Some(Paths.get("target", "native", fileName)),
-      Some(Paths.get("..", "native", "build", fileName)),
     ).flatten.filter(p => p.toString.nonEmpty)
     candidates.find(p => Files.isRegularFile(p)).orElse(extractResource(platform, fileName))
   }
@@ -95,8 +95,10 @@ private[http] object NativeLibrary {
         val dir    = Files.createTempDirectory("ziohttp-compress-native")
         val target = dir.resolve(fileName)
         Files.copy(in, target)
-        target.toFile.deleteOnExit()
+        // deleteOnExit runs in reverse registration order: register the
+        // directory first so the extracted file is removed before it.
         dir.toFile.deleteOnExit()
+        target.toFile.deleteOnExit()
         target
       } finally in.close()
     }
@@ -124,7 +126,17 @@ private[http] object NativeLibrary {
   }
 }
 
-private[http] final class NativeSession(handles: NativeHandles, codec: Int, mode: Int, level: Int, p1: Int, p2: Int) {
+private[http] final case class NativeSessionKey(codec: Int, mode: Int, level: Int, p1: Int, p2: Int)
+
+private[http] final class NativeSession(
+  val key: NativeSessionKey,
+  handles: NativeHandles,
+) {
+  private val codec    = key.codec
+  private val mode     = key.mode
+  private val level    = key.level
+  private val p1       = key.p1
+  private val p2       = key.p2
   private val arena    = Arena.ofShared()
   private val errSeg   = arena.allocate(4L, 4L)
   private val inCap    = 64 * 1024
@@ -315,6 +327,37 @@ private[http] final class NativeSession(handles: NativeHandles, codec: Int, mode
     }
 }
 
+/**
+ * Bounded pool of native codec sessions. A session owns its native context,
+ * direct input/output segments, and scratch array; restoring it with
+ * `zcc_reset` avoids reallocating all of that per response/stage. Pooled
+ * sessions remain exclusively owned by one stream between acquire and release.
+ */
+private[http] object NativeSessionPool {
+  private val MaxPooled = 64
+  private val pools     = new ConcurrentHashMap[NativeSessionKey, ConcurrentLinkedQueue[NativeSession]]()
+  private val pooled    = new AtomicInteger(0)
+
+  def acquire(handles: NativeHandles, key: NativeSessionKey): NativeSession = {
+    val queue = pools.computeIfAbsent(key, _ => new ConcurrentLinkedQueue[NativeSession]())
+    val found = queue.poll()
+    if (found ne null) {
+      pooled.decrementAndGet()
+      found
+    } else new NativeSession(key, handles)
+  }
+
+  def release(session: NativeSession): Unit = {
+    if (session.reset()) {
+      if (pooled.incrementAndGet() <= MaxPooled) {
+        pools.computeIfAbsent(session.key, _ => new ConcurrentLinkedQueue[NativeSession]()).offer(session)
+        return
+      } else pooled.decrementAndGet()
+    }
+    session.close()
+  }
+}
+
 private[http] object NativeFlags {
   val NeedsInput: Int = 1
   val OutputFull: Int = 2
@@ -329,29 +372,39 @@ private[http] final class NativeRawEncoder(handles: NativeHandles, algorithm: Co
     case CompressionAlgorithm.Brotli(quality, window, mode) => (1, quality, window, mode.value)
     case CompressionAlgorithm.Zstd(level)                   => (2, level, 0, 0)
   }
-  private val session                = new NativeSession(handles, codec, 0, level, p1, p2)
+  private val session                = NativeSessionPool.acquire(handles, NativeSessionKey(codec, 0, level, p1, p2))
+  private var released               = false
 
   def encode(input: Array[Byte], off: Int, len: Int, sink: ByteSink): Unit =
     if (len > 0) session.encode(input, off, len, sink)
   def finish(sink: ByteSink): Unit                                         = session.finishEncode(sink)
-  def close(): Unit                                                        = session.close()
+  def close(): Unit                                                        =
+    if (!released) {
+      released = true
+      NativeSessionPool.release(session)
+    }
 }
 
 private[http] final class NativeRawDecoder(handles: NativeHandles, coding: Coding, zstdWindowLogMax: Int)
     extends RawDecoder {
-  private val codec   = coding match {
+  private val codec    = coding match {
     case Coding.Gzip | Coding.Deflate => 0
     case Coding.Brotli                => 1
     case Coding.Zstd                  => 2
   }
-  private val p1      = if (coding == Coding.Zstd) zstdWindowLogMax else 0
-  private val session = new NativeSession(handles, codec, 1, 0, p1, 0)
+  private val p1       = if (coding == Coding.Zstd) zstdWindowLogMax else 0
+  private val session  = NativeSessionPool.acquire(handles, NativeSessionKey(codec, 1, 0, p1, 0))
+  private var released = false
 
   def decode(input: Array[Byte], off: Int, len: Int, sink: ByteSink): Int =
     if (len <= 0) 0 else session.decode(input, off, len, sink)
   def isFinished: Boolean                                                 = session.isFinished
   def finish(): Unit                                                      = session.finishDecode()
-  def close(): Unit                                                       = session.close()
+  def close(): Unit                                                       =
+    if (!released) {
+      released = true
+      NativeSessionPool.release(session)
+    }
 }
 
 private[http] object NativeBackend extends CompressionBackend {
