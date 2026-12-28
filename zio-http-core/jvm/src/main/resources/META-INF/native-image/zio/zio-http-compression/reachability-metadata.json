@@ -1,4 +1,9 @@
 {
+  "resources": [
+    { "glob": "native/**/libziohttp_compress.so" },
+    { "glob": "native/**/libziohttp_compress.dylib" },
+    { "glob": "native/**/ziohttp_compress.dll" }
+  ],
   "foreign": {
     "downcalls": [
       {
