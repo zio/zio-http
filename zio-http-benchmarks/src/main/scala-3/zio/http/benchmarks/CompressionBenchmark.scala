@@ -98,6 +98,7 @@ class CompressionBenchmark {
         StreamCompression.encode(backend, algorithm, stream(payload)),
       ).toArray
     }
+    System.err.println(s"[CompressionBenchmark] arm=$arm payload=${payload.length} compressed=${compressed.length}")
   }
 
   @Benchmark
@@ -210,12 +211,33 @@ class CompressionBenchmark {
 
   private def legacyGzipDecompress(input: Stream[Nothing, Byte]): Stream[Nothing, Byte] =
     Stream.suspend {
-      val inflater   = new Inflater(true)
-      val outBuf     = new Array[Byte](LegacyOutBuffer)
-      var headerDone = false
-      var headerPos  = 0
-      var ended      = false
-      var trailer    = 0
+      val inflater    = new Inflater(true)
+      val crc         = new CRC32
+      val outBuf      = new Array[Byte](LegacyOutBuffer)
+      val trailerBuf  = new Array[Byte](8)
+      var headerDone  = false
+      var headerPos   = 0
+      var payloadDone = false
+      var trailerLen  = 0
+      var finished    = false
+      var totalOut    = 0L
+
+      def collectTrailer(bytes: Array[Byte], start: Int, end: Int): Unit = {
+        var pos = start
+        while (pos < end && trailerLen < 8) {
+          trailerBuf(trailerLen) = bytes(pos)
+          trailerLen += 1
+          pos += 1
+        }
+        if (trailerLen == 8) {
+          val expectedCrc  = readIntLE(trailerBuf, 0) & 0xffffffffL
+          val expectedSize = readIntLE(trailerBuf, 4) & 0xffffffffL
+          if (expectedCrc != (crc.getValue & 0xffffffffL)) throw new IllegalStateException("gzip CRC mismatch")
+          if (expectedSize != (totalOut & 0xffffffffL)) throw new IllegalStateException("gzip size mismatch")
+          finished = true
+          if (pos < end) throw new IllegalStateException("trailing bytes after gzip stream")
+        }
+      }
 
       def feed(chunk: Chunk[Byte]): Chunk[Byte] = {
         if (chunk.isEmpty) Chunk.empty
@@ -225,39 +247,56 @@ class CompressionBenchmark {
           var off   = 0
           if (!headerDone) {
             while (off < bytes.length && headerPos < 10) {
+              val b = bytes(off) & 0xff
+              if (headerPos == 0 && b != 0x1f) throw new IllegalStateException("invalid gzip magic")
+              if (headerPos == 1 && b != 0x8b) throw new IllegalStateException("invalid gzip magic")
+              if (headerPos == 2 && b != 0x08) throw new IllegalStateException("invalid gzip method")
               headerPos += 1
               off += 1
             }
             if (headerPos == 10) headerDone = true
           }
-          if (off < bytes.length && !ended) {
+          if (off < bytes.length && !payloadDone) {
             inflater.setInput(bytes, off, bytes.length - off)
             var more = true
             while (more) {
               val n = inflater.inflate(outBuf)
-              if (n > 0) out.write(outBuf, 0, n)
-              else if (inflater.finished()) {
-                ended = true
+              if (n > 0) {
+                out.write(outBuf, 0, n)
+                crc.update(outBuf, 0, n)
+                totalOut += n.toLong
+              } else if (inflater.finished()) {
+                payloadDone = true
                 val remaining = inflater.getRemaining
-                trailer = remaining
+                collectTrailer(bytes, bytes.length - remaining, bytes.length)
                 more = false
               } else if (inflater.needsInput()) more = false
               else if (inflater.needsDictionary()) throw new IllegalStateException("dictionary")
               else throw new IllegalStateException("stalled")
             }
-          }
+          } else if (payloadDone && off < bytes.length) collectTrailer(bytes, off, bytes.length)
           Chunk.fromArray(out.toByteArray)
         }
       }
 
-      val chunks = input.chunked(LegacyChunkSize).mapAccum(())((_, chunk) => ((), feed(chunk)))
-      chunks
-        .flatMap((chunk: Chunk[Byte]) => Stream.fromChunk(chunk))
-        .ensuring {
-          inflater.end()
-          val _ = trailer
-        }
+      def finish(): Chunk[Byte] = {
+        if (!headerDone) throw new IllegalStateException("truncated gzip header")
+        if (!payloadDone) throw new IllegalStateException("truncated gzip stream")
+        if (trailerLen < 8 || !finished) throw new IllegalStateException("truncated gzip trailer")
+        Chunk.empty
+      }
+
+      val chunks   =
+        input.chunked(LegacyChunkSize).mapAccum(())((_, chunk) => ((), feed(chunk)))
+      val withTail = chunks.concat(Stream.suspend(Stream.fromChunk(Chunk.single(finish()))))
+      withTail.flatMap((chunk: Chunk[Byte]) => Stream.fromChunk(chunk)).ensuring(inflater.end())
     }
+
+  private def readIntLE(bytes: Array[Byte], offset: Int): Int =
+    (bytes(offset) & 0xff) |
+      ((bytes(offset + 1) & 0xff) << 8) |
+      ((bytes(offset + 2) & 0xff) << 16) |
+      ((bytes(offset + 3) & 0xff) << 24)
 }
 
 object CompressionBenchmark {
