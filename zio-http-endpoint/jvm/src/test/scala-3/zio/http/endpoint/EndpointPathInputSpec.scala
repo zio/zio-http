@@ -39,6 +39,7 @@ object EndpointPathInputSpec extends ZIOSpecDefault {
 
   final case class PetId(value: Int)
   final case class Greeter(prefix: String)
+  final case class Note(body: String) derives Schema
 
   private def emptyInput: HttpCodec[CodecKind.Request, Unit] =
     HttpCodec.empty[CodecKind.Request]
@@ -83,6 +84,16 @@ object EndpointPathInputSpec extends ZIOSpecDefault {
       Doc.empty,
     )
 
+  private val partialInputEndpoint: Endpoint[Int, Note, Int, String, AuthType.None.type] =
+    Endpoint(
+      Method.POST / "partial-pets" / PathCodec.int("petId"),
+      HttpCodec.requestBody(Schema[Note]),
+      HttpCodec.responseBody(Schema[Int]),
+      HttpCodec.responseBody(Schema[String]),
+      AuthType.None,
+      Doc.empty,
+    )
+
   private val intRoute = intEndpoint.implement[EndpointResultHandler.Id] { (petId: Int) =>
     petId * 2
   }
@@ -104,6 +115,10 @@ object EndpointPathInputSpec extends ZIOSpecDefault {
       (petId: Int, body: String, basic: Header.Authorization.Basic, greeter: Greeter) =>
         s"${greeter.prefix}:${basic.username}:$petId:$body"
     }
+
+  private val partialInputRoute = partialInputEndpoint.implement[EndpointResultHandler.Id] {
+    (petId: Int, body: String) => s"$petId:$body"
+  }
 
   private def requestFor[P, I, E, O, A <: AuthType](
     endpoint: Endpoint[P, I, E, O, A],
@@ -165,6 +180,14 @@ object EndpointPathInputSpec extends ZIOSpecDefault {
       assertTrue(
         response.status == Status.Ok,
         EndpointCodec.decodeResponse(combinedEndpoint.output, response) == Right("ctx:alice:9:hello"),
+      )
+    },
+    test("path capture combines with a partial Input field handler") {
+      val request  = requestFor(partialInputEndpoint, 11, Note("hello"))
+      val response = InProcessDispatcher.dispatch(partialInputRoute, request)
+      assertTrue(
+        response.status == Status.Ok,
+        EndpointCodec.decodeResponse(partialInputEndpoint.output, response) == Right("11:hello"),
       )
     },
   )
