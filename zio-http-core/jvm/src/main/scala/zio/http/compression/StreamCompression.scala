@@ -43,7 +43,7 @@ private[http] object StreamCompression {
 
   def decode(
     backend: CompressionBackend,
-    wireCodings: Vector[Coding],
+    wireCodings: Chunk[Coding],
     zstdWindowLogMax: Int,
     cap: Long,
     onTooLarge: Long => Throwable,
@@ -121,7 +121,7 @@ private[http] object StreamCompression {
 
   private final class DecodeReader(
     backend: CompressionBackend,
-    wireCodings: Vector[Coding],
+    wireCodings: Chunk[Coding],
     zstdWindowLogMax: Int,
     cap: Long,
     onTooLarge: Long => Throwable,

@@ -17,7 +17,7 @@ package zio.http.compression
 
 import java.util.Locale
 
-import zio.blocks.chunk.Chunk
+import zio.blocks.chunk.{Chunk, ChunkBuilder}
 import zio.http.{Coding, CompressionAlgorithm, DecompressionConfig, ResponseCompressionConfig}
 
 /** Reusable growing sink used by the streaming transform; reset per feed. */
@@ -144,11 +144,11 @@ private[http] object CompressionEngine {
   def availableAlgorithms(
     backend: CompressionBackend,
     config: ResponseCompressionConfig,
-  ): Vector[CompressionAlgorithm] =
-    if (!config.enabled) Vector.empty else config.algorithms.filter(a => backend.supports(a.coding))
+  ): Chunk[CompressionAlgorithm] =
+    if (!config.enabled) Chunk.empty else config.algorithms.filter(a => backend.supports(a.coding))
 
-  def availableCodings(backend: CompressionBackend, config: DecompressionConfig): Vector[Coding] =
-    if (!config.enabled) Vector.empty else config.allowedCodings.filter(c => backend.supports(c))
+  def availableCodings(backend: CompressionBackend, config: DecompressionConfig): Chunk[Coding] =
+    if (!config.enabled) Chunk.empty else config.allowedCodings.filter(c => backend.supports(c))
 
   /**
    * Parses `Accept-Encoding` headers and returns the best configured, available
@@ -158,7 +158,7 @@ private[http] object CompressionEngine {
   def selectAlgorithm(
     backend: CompressionBackend,
     config: ResponseCompressionConfig,
-    acceptEncodingValues: Vector[String],
+    acceptEncodingValues: Chunk[String],
   ): Option[CompressionAlgorithm] = {
     if (acceptEncodingValues.isEmpty) return None
     val explicit = scala.collection.mutable.HashMap.empty[String, Double]
@@ -244,13 +244,13 @@ private[http] object CompressionEngine {
    * descriptive error.
    */
   def parseContentEncoding(
-    rawValues: Vector[String],
+    rawValues: Chunk[String],
     config: DecompressionConfig,
     backend: CompressionBackend,
-  ): Either[String, Vector[Coding]] = {
-    val tokens = rawValues.flatMap(_.split(",", -1).toVector).map(_.trim.toLowerCase(Locale.ROOT)).filter(_.nonEmpty)
-    val result = Vector.newBuilder[Coding]
-    var count  = 0
+  ): Either[String, Chunk[Coding]] = {
+    val tokens        = rawValues.flatMap(_.split(",", -1)).map(_.trim.toLowerCase(Locale.ROOT)).filter(_.nonEmpty)
+    val result        = ChunkBuilder.make[Coding]()
+    var count         = 0
     var error: String = null
     var i             = 0
     while (i < tokens.length && (error eq null)) {
@@ -261,7 +261,7 @@ private[http] object CompressionEngine {
             count += 1
             if (count > config.maxChainLength)
               error = s"Content-Encoding chain exceeds the maximum length of ${config.maxChainLength}"
-            else result += coding
+            else result.addOne(coding)
           case _                                                                                  =>
             error = s"Unsupported Content-Encoding: $token"
         }
@@ -297,7 +297,7 @@ private[http] object CompressionEngine {
   /** Buffered decode of a complete compressed payload. */
   def decodeBytes(
     backend: CompressionBackend,
-    wireCodings: Vector[Coding],
+    wireCodings: Chunk[Coding],
     zstdWindowLogMax: Int,
     cap: Long,
     input: Array[Byte],

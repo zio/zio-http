@@ -35,7 +35,7 @@ private[http] object Compression {
 
   private[http] def codingAvailable(coding: Coding): Boolean = backend.supports(coding)
 
-  private[http] def availableCodings(config: DecompressionConfig): Vector[Coding] =
+  private[http] def availableCodings(config: DecompressionConfig): Chunk[Coding] =
     CompressionEngine.availableCodings(backend, config)
 
   private[http] def acceptEncodingValue(config: DecompressionConfig): Option[String] = {
@@ -50,7 +50,7 @@ private[http] object Compression {
     StreamCompression.encode(backend, algorithm, input)
 
   private[http] def decodeStream(
-    codings: Vector[Coding],
+    codings: Chunk[Coding],
     config: DecompressionConfig,
     cap: Long,
     input: Stream[Nothing, Byte],
@@ -68,7 +68,7 @@ private[http] object Compression {
     )
 
   private[http] def decodeBytes(
-    codings: Vector[Coding],
+    codings: Chunk[Coding],
     config: DecompressionConfig,
     cap: Long,
     input: Array[Byte],
@@ -86,9 +86,9 @@ private[http] object Compression {
     )
 
   private[http] def parseContentEncoding(
-    rawValues: Vector[String],
+    rawValues: Chunk[String],
     config: DecompressionConfig,
-  ): Either[String, Vector[Coding]] =
+  ): Either[String, Chunk[Coding]] =
     CompressionEngine.parseContentEncoding(rawValues, config, backend)
 
   private[http] def compressResponse(
@@ -122,7 +122,7 @@ private[http] object Compression {
     require(maxDecompressedBytes >= 0L, s"maxDecompressedBytes must be non-negative, got $maxDecompressedBytes")
     if (!config.enabled) request
     else {
-      val rawValues = request.headers.rawGetAll("content-encoding").toList.toVector
+      val rawValues = request.headers.rawGetAll("content-encoding")
       CompressionEngine.parseContentEncoding(rawValues, config, backend) match {
         case Left(error)                       =>
           config.unknownCoding match {
@@ -158,12 +158,12 @@ private[http] object Compression {
     response: Response,
     config: DecompressionConfig,
     maxResponseBodySize: Long,
-  ): Either[Response, (Vector[Coding], Long)] = {
+  ): Either[Response, (Chunk[Coding], Long)] = {
     val status = response.status.code
     if (!config.enabled || (status >= 100 && status < 200) || status == 204 || status == 304 || response.body.isEmpty)
       Left(response)
     else {
-      val rawValues = response.headers.rawGetAll("content-encoding").toList.toVector
+      val rawValues = response.headers.rawGetAll("content-encoding")
       val rawValue  = rawValues.mkString(",").trim
       parseContentEncoding(rawValues, config) match {
         case Left(error)                       =>
@@ -181,7 +181,7 @@ private[http] object Compression {
 
   private[http] def decodeClientBody(
     response: Response,
-    codings: Vector[Coding],
+    codings: Chunk[Coding],
     config: DecompressionConfig,
     cap: Long,
     buffered: Boolean,
@@ -205,8 +205,8 @@ private[http] object Compression {
     )
   }
 
-  private def acceptEncodingValues(request: Request): Vector[String] =
-    request.headers.rawGetAll(Header.AcceptEncoding.name).toList.toVector
+  private def acceptEncodingValues(request: Request): Chunk[String] =
+    request.headers.rawGetAll(Header.AcceptEncoding.name)
 
   private def isCompressible(
     request: Request,

@@ -24,7 +24,7 @@ import zio.blocks.streams.Stream
 object CompressionNativeImageSmoke {
   def main(args: Array[String]): Unit = {
     val payload = ("zio-http native-image compression smoke " * 200).getBytes(StandardCharsets.UTF_8)
-    val codings = Vector(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd)
+    val codings = Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd)
     if (Compression.backendId != "native") {
       throw new IllegalStateException("expected native compression backend, got " + Compression.backendId)
     }
@@ -41,7 +41,7 @@ object CompressionNativeImageSmoke {
         .getOrElse(Chunk.empty)
         .toArray
       val decoded   = Compression.decodeBytes(
-        Vector(coding),
+        Chunk(coding),
         DecompressionConfig.default,
         1L << 20,
         encoded,

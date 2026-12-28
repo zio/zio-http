@@ -79,7 +79,7 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
       case Left(error)  => throw error
     }
 
-  private def decodeBytes(codings: Vector[Coding], bytes: Array[Byte]): Array[Byte] =
+  private def decodeBytes(codings: Chunk[Coding], bytes: Array[Byte]): Array[Byte] =
     Compression.decodeBytes(
       codings,
       DecompressionConfig.default,
@@ -99,8 +99,8 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
     }
   }
 
-  private def availableResponseCodings: Vector[Coding] =
-    Vector(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
+  private def availableResponseCodings: Chunk[Coding] =
+    Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
 
   def spec = suite("CompressionIntegrationSpec")(
     test("H1 negotiation picks each available coding and returns decodable bodies") {
@@ -118,7 +118,7 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
             case Some(value) if value == coding.token =>
               val body = resp.body.toArray
               Compression.decodeBytes(
-                Vector(coding),
+                Chunk(coding),
                 DecompressionConfig.default,
                 1L << 24,
                 body,
@@ -149,7 +149,7 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
       withServer(connector, textRoutes) { port =>
         val client      = JavaH2Client.h11(ClientConfig(responseDecompression = DecompressionConfig.disabled))
         val codings     =
-          Vector(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
+          Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
         val encoded     = codings.foldLeft(BigBytes) { (current, coding) =>
           val algo = coding match {
             case Coding.Gzip    => CompressionAlgorithm.Gzip()
@@ -219,7 +219,7 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
         val resp    = client.send(Request.get(url(port, "/")).addHeader("accept-encoding", "gzip, deflate"))
         val coding  = resp.headers.rawGet("content-encoding").toOption.flatMap(Coding.fromToken)
         val body    = resp.body.toArray
-        val decoded = coding.map(c => decodeBytes(Vector(c), body))
+        val decoded = coding.map(c => decodeBytes(Chunk(c), body))
         assertTrue(
           resp.status == Status.Ok,
           coding.isDefined,
@@ -229,7 +229,7 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
       }
     },
     test("client trusts decode stacked responses; all H2 legs advertise available codings") {
-      val codings = Vector(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
+      val codings = Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
       val stacked = codings.foldLeft(BigBytes) { (current, coding) =>
         val algo = coding match {
           case Coding.Gzip    => CompressionAlgorithm.Gzip()
@@ -388,8 +388,8 @@ object CompressionIntegrationSpec extends ZIOSpecDefault {
       }
     },
     test("H1 client leg decodes stacked responses and preserves caller Accept-Encoding") {
-      val codings = Vector(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
-      val stacked = codings.foldLeft(BigBytes) { (current, coding) =>
+      val codings   = Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(Compression.codingAvailable)
+      val stacked   = codings.foldLeft(BigBytes) { (current, coding) =>
         val algo = coding match {
           case Coding.Gzip    => CompressionAlgorithm.Gzip()
           case Coding.Deflate => CompressionAlgorithm.Deflate()

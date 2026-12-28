@@ -17,6 +17,7 @@ package zio.http
 
 import java.util.Locale
 
+import zio.blocks.chunk.Chunk
 import zio.blocks.schema.Schema
 
 /** A content coding supported by the compression subsystem. */
@@ -30,12 +31,12 @@ object Coding {
   case object Brotli  extends Coding { val token: String = "br"      }
   case object Zstd    extends Coding { val token: String = "zstd"    }
 
-  val all: Vector[Coding] = Vector(Gzip, Deflate, Brotli, Zstd)
+  val all: Chunk[Coding] = Chunk(Gzip, Deflate, Brotli, Zstd)
 
   /**
    * Server preference order when q-values tie, and client advertisement order.
    */
-  val defaultOrder: Vector[Coding] = Vector(Zstd, Brotli, Gzip, Deflate)
+  val defaultOrder: Chunk[Coding] = Chunk(Zstd, Brotli, Gzip, Deflate)
 
   def fromToken(token: String): Option[Coding] =
     token.toLowerCase(Locale.ROOT) match {
@@ -98,7 +99,7 @@ object CompressionAlgorithm {
     def coding: Coding = Coding.Zstd
   }
 
-  val defaultOrder: Vector[CompressionAlgorithm] = Vector(Zstd(), Brotli(), Gzip(), Deflate())
+  val defaultOrder: Chunk[CompressionAlgorithm] = Chunk(Zstd(), Brotli(), Gzip(), Deflate())
 
   implicit val schema: Schema[CompressionAlgorithm] = Schema.derived[CompressionAlgorithm]
 }
@@ -113,7 +114,7 @@ object CompressionAlgorithm {
  */
 final case class ResponseCompressionConfig(
   enabled: Boolean = true,
-  algorithms: Vector[CompressionAlgorithm] = CompressionAlgorithm.defaultOrder,
+  algorithms: Chunk[CompressionAlgorithm] = CompressionAlgorithm.defaultOrder,
   minBodyBytes: Long = 1024L,
   mimeTypes: Option[Set[String]] = None,
 ) {
@@ -158,7 +159,7 @@ object UnknownCodingPolicy {
  */
 final case class DecompressionConfig(
   enabled: Boolean = true,
-  allowedCodings: Vector[Coding] = Coding.defaultOrder,
+  allowedCodings: Chunk[Coding] = Coding.defaultOrder,
   unknownCoding: UnknownCodingPolicy = UnknownCodingPolicy.Reject,
   maxDecompressedSize: Long = DecompressionConfig.DefaultMaxDecompressedSize,
   maxChainLength: Int = 4,

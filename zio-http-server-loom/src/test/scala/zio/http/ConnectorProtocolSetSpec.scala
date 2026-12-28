@@ -1,5 +1,6 @@
 package zio.http
 
+import zio.blocks.chunk.Chunk
 import zio.blocks.config.Secret
 import zio.blocks.schema.DynamicValue
 import zio.test._
@@ -537,7 +538,7 @@ object ConnectorProtocolSetSpec extends ZIOSpecDefault {
             bind = BindAddress.localhost(0),
             protocol = Protocol.H2C(),
             responseCompression = ResponseCompressionConfig(
-              algorithms = Vector(CompressionAlgorithm.Gzip(level = 9)),
+              algorithms = Chunk(CompressionAlgorithm.Gzip(level = 9)),
               minBodyBytes = 0L,
               mimeTypes = Some(Set("text/*", "application/json")),
             ),

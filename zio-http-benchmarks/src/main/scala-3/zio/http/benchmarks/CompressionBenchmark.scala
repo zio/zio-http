@@ -121,7 +121,7 @@ class CompressionBenchmark {
         collect(
           StreamCompression.decode(
             backend,
-            Vector(coding),
+            Chunk(coding),
             CompressionEngine.effectiveZstdWindowLog(zio.http.DecompressionConfig.default),
             64L * 1024L * 1024L,
             limit => new RuntimeException("too large " + limit),

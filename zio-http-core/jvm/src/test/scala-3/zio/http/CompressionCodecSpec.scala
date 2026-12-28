@@ -62,7 +62,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
     collect(Compression.encodeStream(algorithm, streamOf(bytes)))
 
   private def decode(
-    codings: Vector[Coding],
+    codings: Chunk[Coding],
     config: DecompressionConfig,
     cap: Long,
     bytes: Array[Byte],
@@ -79,7 +79,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
     )
 
   private def decodeBytes(
-    codings: Vector[Coding],
+    codings: Chunk[Coding],
     config: DecompressionConfig,
     cap: Long,
     bytes: Array[Byte],
@@ -135,7 +135,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
     suite("config")(
       test("validates parameters and round-trips schemas") {
         val config = ResponseCompressionConfig(
-          algorithms = Vector(
+          algorithms = Chunk(
             CompressionAlgorithm.Zstd(level = 5),
             CompressionAlgorithm.Brotli(quality = 6, window = 20, mode = BrotliMode.Text),
             CompressionAlgorithm.Gzip(level = 9),
@@ -145,7 +145,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           mimeTypes = Some(Set("text/*", "application/json")),
         )
         val dec    = DecompressionConfig(
-          allowedCodings = Vector(Coding.Zstd, Coding.Brotli, Coding.Gzip),
+          allowedCodings = Chunk(Coding.Zstd, Coding.Brotli, Coding.Gzip),
           unknownCoding = UnknownCodingPolicy.Reject,
           maxDecompressedSize = 4096L,
           maxChainLength = 3,
@@ -160,14 +160,14 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           thrown(CompressionAlgorithm.Brotli(quality = 12)).exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(CompressionAlgorithm.Zstd(level = 0)).exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(
-            ResponseCompressionConfig(algorithms = Vector(CompressionAlgorithm.Gzip(), CompressionAlgorithm.Gzip())),
+            ResponseCompressionConfig(algorithms = Chunk(CompressionAlgorithm.Gzip(), CompressionAlgorithm.Gzip())),
           )
             .exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(DecompressionConfig(maxDecompressedSize = 0L)).exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(DecompressionConfig(maxChainLength = 0)).exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(DecompressionConfig(zstdWindowLogMax = 9)).exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(DecompressionConfig(zstdWindowLogMax = 32)).exists(_.isInstanceOf[IllegalArgumentException]),
-          thrown(DecompressionConfig(allowedCodings = Vector(Coding.Gzip, Coding.Gzip)))
+          thrown(DecompressionConfig(allowedCodings = Chunk(Coding.Gzip, Coding.Gzip)))
             .exists(_.isInstanceOf[IllegalArgumentException]),
           thrown(ResponseCompressionConfig(minBodyBytes = -1L)).exists(_.isInstanceOf[IllegalArgumentException]),
           Coding.fromToken("x-gzip") == Some(Coding.Gzip),
@@ -204,8 +204,8 @@ object CompressionCodecSpec extends ZIOSpecDefault {
         } yield {
           val bytes  = text.getBytes(StandardCharsets.UTF_8)
           val coded  = encode(algo, bytes)
-          val stream = decode(Vector(algo.coding), DecompressionConfig.default, 1L << 20, coded)
-          val direct = decodeBytes(Vector(algo.coding), DecompressionConfig.default, 1L << 20, coded)
+          val stream = decode(Chunk(algo.coding), DecompressionConfig.default, 1L << 20, coded)
+          val direct = decodeBytes(Chunk(algo.coding), DecompressionConfig.default, 1L << 20, coded)
           stream.sameElements(bytes) && direct.sameElements(bytes)
         }
         assertTrue(
@@ -218,7 +218,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
       },
       test("round-trips stacked mixed codings when the backend supports them") {
         val bytes         = Payloads.last.getBytes(StandardCharsets.UTF_8)
-        val list          = Vector(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(backend.supports)
+        val list          = Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(backend.supports)
         val encoded       = list.foldLeft(bytes) { (current, coding) =>
           val algo = coding match {
             case Coding.Gzip    => CompressionAlgorithm.Gzip()
@@ -229,7 +229,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           encode(algo, current)
         }
         val parsed        =
-          Compression.parseContentEncoding(Vector(list.map(_.token).mkString(", ")), DecompressionConfig.default)
+          Compression.parseContentEncoding(Chunk(list.map(_.token).mkString(", ")), DecompressionConfig.default)
         val throughBytes  = parsed match {
           case Right(codings) => decodeBytes(codings, DecompressionConfig.default, 1L << 20, encoded)
           case Left(error)    => throw new AssertionError(error)
@@ -278,8 +278,8 @@ object CompressionCodecSpec extends ZIOSpecDefault {
         val df    = encode(CompressionAlgorithm.Deflate(), bytes)
         val jdkGz = gzipJdk(bytes)
         val jdkDf = deflateJdk(bytes)
-        val ourGz = decodeBytes(Vector(Coding.Gzip), DecompressionConfig.default, 1L << 20, jdkGz)
-        val ourDf = decodeBytes(Vector(Coding.Deflate), DecompressionConfig.default, 1L << 20, jdkDf)
+        val ourGz = decodeBytes(Chunk(Coding.Gzip), DecompressionConfig.default, 1L << 20, jdkGz)
+        val ourDf = decodeBytes(Chunk(Coding.Deflate), DecompressionConfig.default, 1L << 20, jdkDf)
         assertTrue(
           gunzipJdk(gz).sameElements(bytes),
           inflateJdk(df).sameElements(bytes),
@@ -287,7 +287,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           ourDf.sameElements(bytes),
           collect(
             Compression.decodeStream(
-              Vector(Coding.Gzip),
+              Chunk(Coding.Gzip),
               DecompressionConfig.default,
               1L << 20,
               streamOf(jdkGz),
@@ -301,17 +301,17 @@ object CompressionCodecSpec extends ZIOSpecDefault {
         val bytes   = Payloads.last.getBytes(StandardCharsets.UTF_8)
         val first   = gzipJdk(bytes)
         val stacked = deflateJdk(first) // Content-Encoding: gzip, deflate
-        val parsed  = Compression.parseContentEncoding(Vector("gzip, deflate"), DecompressionConfig.default)
+        val parsed  = Compression.parseContentEncoding(Chunk("gzip, deflate"), DecompressionConfig.default)
         val out     = parsed match {
           case Right(codings) => decodeBytes(codings, DecompressionConfig.default, 1L << 20, stacked)
           case Left(error)    => throw new AssertionError(error)
         }
         val tooDeep = Compression.parseContentEncoding(
-          Vector("gzip, deflate"),
+          Chunk("gzip, deflate"),
           DecompressionConfig.default.copy(maxChainLength = 1),
         )
         assertTrue(
-          parsed == Right(Vector(Coding.Gzip, Coding.Deflate)),
+          parsed == Right(Chunk(Coding.Gzip, Coding.Deflate)),
           out.sameElements(bytes),
           tooDeep.isLeft,
         )
@@ -329,10 +329,10 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           val trailing  = coded ++ Array[Byte](1, 2, 3)
           val truncated = coded.dropRight(1)
           val malformed = (input: Array[Byte]) =>
-            thrown(decodeBytes(Vector(algo.coding), DecompressionConfig.default, 1L << 20, input))
+            thrown(decodeBytes(Chunk(algo.coding), DecompressionConfig.default, 1L << 20, input))
           val tooLarge  = thrown(
             decodeBytes(
-              Vector(algo.coding),
+              Chunk(algo.coding),
               DecompressionConfig.default.copy(maxDecompressedSize = 64L),
               64L,
               coded,
@@ -350,7 +350,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           val coded   = encode(algo, bytes)
           val corrupt = coded.clone()
           corrupt(corrupt.length - 1) = (corrupt(corrupt.length - 1) ^ 0xff).toByte
-          thrown(decodeBytes(Vector(algo.coding), DecompressionConfig.default, 1L << 20, corrupt))
+          thrown(decodeBytes(Chunk(algo.coding), DecompressionConfig.default, 1L << 20, corrupt))
             .exists(_.isInstanceOf[RequestBodyException])
         }
         assertTrue(
@@ -364,15 +364,16 @@ object CompressionCodecSpec extends ZIOSpecDefault {
     ),
     suite("backend conformance")(
       test("JDK and native backends satisfy the same codec matrix") {
-        val backends: Vector[CompressionBackend] =
-          Vector(JdkBackend) ++ (if (NativeBackend.available) Vector(NativeBackend) else Vector.empty)
-        val algorithms                           = List(
+        val backends: Chunk[CompressionBackend] =
+          Chunk[CompressionBackend](JdkBackend) ++
+            (if (NativeBackend.available) Chunk[CompressionBackend](NativeBackend) else Chunk.empty)
+        val algorithms                          = List(
           CompressionAlgorithm.Gzip(),
           CompressionAlgorithm.Deflate(level = 1),
           CompressionAlgorithm.Brotli(quality = 4),
           CompressionAlgorithm.Zstd(level = 3),
         )
-        val results                              = for {
+        val results                             = for {
           b    <- backends
           algo <- algorithms if b.supports(algo.coding)
           text <- Payloads
@@ -386,7 +387,7 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           val decoded = StreamCompression
             .decode(
               b,
-              Vector(algo.coding),
+              Chunk(algo.coding),
               CompressionEngine.effectiveZstdWindowLog(DecompressionConfig.default),
               1L << 20,
               _ => new RuntimeException("too large"),
@@ -398,8 +399,8 @@ object CompressionCodecSpec extends ZIOSpecDefault {
             .toArray
           decoded.sameElements(bytes)
         }
-        val jdkOnly = CompressionEngine.selectAlgorithm(JdkBackend, ResponseCompressionConfig.default, Vector("br"))
-        val jdkGzip = CompressionEngine.selectAlgorithm(JdkBackend, ResponseCompressionConfig.default, Vector("gzip"))
+        val jdkOnly = CompressionEngine.selectAlgorithm(JdkBackend, ResponseCompressionConfig.default, Chunk("br"))
+        val jdkGzip = CompressionEngine.selectAlgorithm(JdkBackend, ResponseCompressionConfig.default, Chunk("gzip"))
         assertTrue(
           backends.exists(_ eq JdkBackend),
           results.forall(identity),
@@ -412,17 +413,17 @@ object CompressionCodecSpec extends ZIOSpecDefault {
       test("selects by q-value, server order, aliases and wildcard") {
         val config         = ResponseCompressionConfig.default
         val select         =
-          (values: Vector[String]) => CompressionEngine.selectAlgorithm(backend, config, values).map(_.coding)
+          (values: Chunk[String]) => CompressionEngine.selectAlgorithm(backend, config, values).map(_.coding)
         val wildcardWinner = if (backend.supports(Coding.Zstd)) Some(Coding.Zstd) else Some(Coding.Deflate)
         val brExpected     = if (backend.supports(Coding.Brotli)) Some(Coding.Brotli) else None
         assertTrue(
-          select(Vector("gzip, deflate")) == Some(Coding.Gzip),
-          select(Vector("deflate;q=0.9, gzip;q=0.8")) == Some(Coding.Deflate),
-          select(Vector("x-gzip;q=0.5, deflate;q=0.5")) == Some(Coding.Gzip),
-          select(Vector("gzip;q=0, *;q=0.5")) == wildcardWinner,
-          select(Vector("*;q=0")) == None,
-          select(Vector.empty) == None,
-          select(Vector("br")) == brExpected,
+          select(Chunk("gzip, deflate")) == Some(Coding.Gzip),
+          select(Chunk("deflate;q=0.9, gzip;q=0.8")) == Some(Coding.Deflate),
+          select(Chunk("x-gzip;q=0.5, deflate;q=0.5")) == Some(Coding.Gzip),
+          select(Chunk("gzip;q=0, *;q=0.5")) == wildcardWinner,
+          select(Chunk("*;q=0")) == None,
+          select(Chunk.empty) == None,
+          select(Chunk("br")) == brExpected,
         )
       },
     ),
