@@ -149,7 +149,8 @@ jobs:
           chmod +x "$dest" 2>/dev/null || true
           chmod +x ./mill
           ./mill --no-server "core.jvm[3.9.0].test.compile"
-          ./mill --no-server show "core.jvm[3.9.0].test.runClasspath" > "$RUNNER_TEMP/classpath.json"
+          ./mill --no-server show "core.jvm[3.9.0].test.runClasspath" 2>/dev/null \
+            | sed -n '/^\[/,$p' > "$RUNNER_TEMP/classpath.json"
           cp="$(jq -r '.[]' "$RUNNER_TEMP/classpath.json" \
             | sed -E 's/^[^:]*ref:v[0-9]+:[0-9a-f]+://' \
             | paste -sd: -)"
