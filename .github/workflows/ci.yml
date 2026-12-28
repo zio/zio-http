@@ -74,7 +74,15 @@ jobs:
           key: ${{ runner.os }}-coursier-${{ hashFiles('build.mill') }}
           restore-keys: |
             ${{ runner.os }}-coursier-
+      - name: Build native compression backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc libc6-dev
+          bash native/build.sh
       - name: Run JVM release tests and validate coverage minimums
+        env:
+          ZIO_HTTP_COMPRESSION_NATIVE_PATH: ${{ github.workspace }}/native/build/libziohttp_compress.so
+          JAVA_TOOL_OPTIONS: --enable-native-access=ALL-UNNAMED
         run: |
           # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
           # is rate limited (HTTP 429). Seed its cache from Google's Central
