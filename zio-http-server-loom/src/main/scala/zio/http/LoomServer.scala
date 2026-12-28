@@ -21,10 +21,20 @@ class LoomServer private (
   connector: Connector,
   additionalConnectors: List[Connector],
   defectHandler: DefectHandler,
+  shutdownTimeout: java.time.Duration,
 ) extends Server {
 
   def withDefectHandler(h: DefectHandler): LoomServer =
-    new LoomServer(connector, additionalConnectors, h)
+    new LoomServer(connector, additionalConnectors, h, shutdownTimeout)
+
+  /**
+   * Configure the default graceful drain timeout used by `shutdown()`. A
+   * negative timeout is rejected with [[IllegalArgumentException]].
+   */
+  def withShutdownTimeout(timeout: java.time.Duration): LoomServer = {
+    ServerHandle.validateTimeout(timeout)
+    new LoomServer(connector, additionalConnectors, defectHandler, timeout)
+  }
 
   override def serve[Ctx](routes: Routes[Ctx], context: Context[Ctx]): ServerHandle = {
     val allConnectors = connector :: additionalConnectors
@@ -38,10 +48,23 @@ class LoomServer private (
         case Right(_)      => ()
       }
     }
-    val bound         = allConnectors.map { c =>
-      HttpEngine.bind(routes, context, c, defectHandler)
+    LoomServer.rejectBindConflicts(allConnectors)
+    val bound         = List.newBuilder[BoundConnectorHandle]
+    try {
+      allConnectors.foreach { c =>
+        bound += HttpEngine.bind(routes, context, c, defectHandler)
+      }
+    } catch {
+      case bindFailure: Throwable =>
+        // Transactional startup: release every connector already bound (latest
+        // first) so a later bind failure never leaks a listener/socket.
+        bound.result().reverse.foreach { handle =>
+          try handle.close0()
+          catch { case rollbackFailure: Throwable => bindFailure.addSuppressed(rollbackFailure) }
+        }
+        throw bindFailure
     }
-    ServerHandle.live(bound)
+    ServerHandle.live(bound.result(), shutdownTimeout)
   }
 }
 
@@ -49,7 +72,26 @@ object LoomServer {
 
   /** List one or more connectors; engines are selected internally at serve. */
   def apply(connector: Connector, additional: Connector*): LoomServer =
-    new LoomServer(connector, additional.toList, DefectHandler.default)
+    new LoomServer(connector, additional.toList, DefectHandler.default, ServerHandle.DefaultShutdownTimeout)
+
+  private[http] def rejectBindConflicts(connectors: List[Connector]): Unit = {
+    var i = 0
+    while (i < connectors.length) {
+      var j = i + 1
+      while (j < connectors.length) {
+        val first  = connectors(i)
+        val second = connectors(j)
+        if (Connector.bindConflicts(first, second))
+          throw InvalidConnector(
+            ConnectorFailure.BindConflict(
+              s"connectors $i and $j both bind ${first.bind} (${first.protocol} vs ${second.protocol})",
+            ),
+          )
+        j += 1
+      }
+      i += 1
+    }
+  }
 }
 
 /**

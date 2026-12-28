@@ -1,5 +1,6 @@
 package zio.http
 
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{ConcurrentHashMap, Semaphore, TimeUnit}
 
@@ -128,11 +129,27 @@ private[http] object H1H2CleartextEngine extends HttpServerEngine {
         BoundConnectorHandle(
           BoundConnector(BoundAddress.Tcp(bound.host, bound.port), connector.protocol),
           () => {
-            try bound.close()
-            finally admissions.remove(bound.port, admission)
+            try {
+              h1.closeNow()
+              h2.closeAll()
+            } finally {
+              admissions.remove(bound.port, admission)
+              bound.close()
+            }
           },
           bound.isRunning,
           bound.stopAccepting,
+          () => {
+            h1.drain()
+            h2.drainAll()
+          },
+          timeout => {
+            val deadline  = System.nanoTime() + timeout.toNanos
+            val h1Settled = h1.awaitQuiescent(timeout)
+            val remaining = Duration.ofNanos(math.max(0L, deadline - System.nanoTime()))
+            val h2Settled = h2.awaitQuiescent(remaining)
+            h1Settled && h2Settled
+          },
         )
       case BindAddress.Unix(path)      =>
         throw new UnsupportedOperationException("Unix domain sockets are not implemented yet: " + path)

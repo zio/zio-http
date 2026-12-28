@@ -65,6 +65,10 @@ final class H2ConnectionControl(
   private val effectiveWriteLock: Object =
     if (writeLock != null) writeLock else new Object
   private val goingAwayState             = new AtomicBoolean(false)
+  // Serializes going-away publication and last-stream-id sampling with
+  // H2Connection's new-stream admission: a stream either opens before the
+  // GOAWAY sample (and is advertised) or observes going-away and is refused.
+  private val admissionLock              = new Object
   private val closedState                = new AtomicBoolean(false)
   private val lastActivityNanos          = new AtomicLong(System.nanoTime())
   private val lastStreamIdState          = new AtomicInteger(Int.MaxValue)
@@ -80,6 +84,54 @@ final class H2ConnectionControl(
     goingAwayState.set(true)
     recordLastStreamId(lastStreamId)
   }
+
+  /**
+   * Runs `body` while holding the stream-admission gate shared with the
+   * connection's reader: a GOAWAY transition cannot publish going-away or
+   * sample the highest stream id midway through new-stream admission.
+   */
+  private[h2] def withAdmissionGate[A](body: => A): A = admissionLock.synchronized(body)
+
+  /**
+   * Publishes the going-away flag and samples the advertised `lastStreamId`
+   * atomically with new-stream admission, exactly once. Returns the sampled id
+   * to the caller that won the transition (which must then write the GOAWAY via
+   * [[writeGoAwayClaimed]]), or `None` when a GOAWAY was already sent/handled.
+   * The by-name id is evaluated after the flag is set, still inside the gate,
+   * so every stream admitted before the transition is included and every later
+   * admission observes going-away and is refused.
+   */
+  private[h2] def claimGoAwayOnce(lastStreamId: => Int): Option[Int] =
+    admissionLock.synchronized {
+      if (goingAwayState.compareAndSet(false, true)) Some(lastStreamId)
+      else None
+    }
+
+  /** Writes the GOAWAY for a transition won through [[claimGoAwayOnce]]. */
+  private[h2] def writeGoAwayClaimed(
+    lastStreamId: Int,
+    errorCode: H2Error.Code,
+    debug: Chunk[Byte] = Chunk.empty,
+  ): Unit = {
+    writeFrame(H2Frame.GoAway(lastStreamId, errorCode, debug), flush = true)
+    recordLastStreamId(lastStreamId)
+  }
+
+  /**
+   * Sends exactly one GOAWAY for the graceful/idle paths. Returns true when
+   * this call won the atomic transition and wrote the frame; false when a
+   * GOAWAY was already sent/handled. The going-away state is published before
+   * the write so a racing graceful drain or idle timeout cannot emit a second
+   * GOAWAY; the transition is serialized with connection-side stream admission
+   * via [[claimGoAwayOnce]].
+   */
+  def sendGoAwayOnce(lastStreamId: Int, errorCode: H2Error.Code, debug: Chunk[Byte] = Chunk.empty): Boolean =
+    claimGoAwayOnce(lastStreamId) match {
+      case Some(sampled) =>
+        writeGoAwayClaimed(sampled, errorCode, debug)
+        true
+      case None          => false
+    }
 
   def handleGoAway(frame: H2Frame.GoAway): Unit = {
     goingAwayState.set(true)
@@ -248,10 +300,12 @@ final class H2ConnectionControl(
       .ofVirtual()
       .name("zio-http-h2-idle-shutdown")
       .unstarted(runnable {
-        if (goingAwayState.compareAndSet(false, true)) {
-          try sendGoAway(lastStreamId(), H2Error.Code.NO_ERROR)
-          catch { case NonFatal(_) => () }
-        }
+        try
+          claimGoAwayOnce(lastStreamId()) match {
+            case Some(sampled) => writeGoAwayClaimed(sampled, H2Error.Code.NO_ERROR)
+            case None          => ()
+          }
+        catch { case NonFatal(_) => () }
         try onGracefulShutdown()
         catch { case NonFatal(_) => () }
         try closeConnection(MuxError.Cancelled("connection", "idle timeout"))
