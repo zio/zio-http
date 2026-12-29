@@ -9,6 +9,9 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+option(ZIOHTTP_BUILD_SMOKE
+       "Build standalone native codec smoke executable" OFF)
+
 add_library(ziohttp_compress SHARED ziohttp_compress.c)
 target_compile_definitions(ziohttp_compress PRIVATE ZCC_BUILD_SHARED)
 target_include_directories(ziohttp_compress
@@ -109,5 +112,16 @@ if(UNIX AND NOT APPLE)
     target_link_options(ziohttp_compress PRIVATE
         "-Wl,--exclude-libs,ALL"
         "-Wl,--no-undefined"
+    )
+endif()
+
+if(ZIOHTTP_BUILD_SMOKE)
+    add_executable(ziohttp_compress_smoke smoke.c)
+    target_link_libraries(ziohttp_compress_smoke PRIVATE ziohttp_compress)
+    set_target_properties(ziohttp_compress_smoke PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED YES
+        C_EXTENSIONS NO
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     )
 endif()
