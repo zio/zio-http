@@ -107,14 +107,14 @@ import zio.http.codec._
 val acceptHeaderCodec: HeaderCodec[Header.Accept] = HttpCodec.header(Header.Accept)
 ```
 
-Or we can use the `HttpCodec.name`, which takes the name of the header as a parameter, which is useful for custom headers:
+Or we can use `HttpCodec.headerAs`, which takes the name of the header as a parameter, which is useful for custom headers:
 
 ```scala mdoc:compile-only
 import zio.http._
 import zio.http.codec._
 import java.util.UUID
 
-val acceptHeaderCodec: HeaderCodec[UUID] = HttpCodec.name[UUID]("X-Correlation-ID")
+val acceptHeaderCodec: HeaderCodec[UUID] = HttpCodec.headerAs[UUID]("X-Correlation-ID")
 ```
 
 We can also create a codec that encode/decode multiple headers by combining them with `++`:
@@ -268,7 +268,7 @@ import zio._
 import zio.http._
 import zio.http.codec._
 
-val expectHeaderValueCodec: HeaderCodec[Unit] = HttpCodec.name[String]("X-Custom-Header").expect("specific-value")
+val expectHeaderValueCodec: HeaderCodec[Unit] = HttpCodec.headerAs[String]("X-Custom-Header").expect("specific-value")
 val request: Request = Request(headers = Headers("X-Custom-Header" -> "specific-value"))
 val response: Task[Unit] = expectHeaderValueCodec.decodeRequest(request)
 ```
