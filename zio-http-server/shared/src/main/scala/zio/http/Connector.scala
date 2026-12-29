@@ -160,26 +160,19 @@ case class Connector(
    */
   maxHalfPrefaceConnections: Int = 100,
   /**
-   * Optional response-compression configuration for this connector.
-   *
-   * When `Some(config)`, eligible responses (honoring `Accept-Encoding`
-   * q-values, media-type and size rules, and skip conditions from
-   * [[Compression.middleware]]) are compressed on the shared protocol-neutral
-   * dispatch path. `None` leaves responses untouched. Default `None`.
+   * Response-compression configuration for this connector. Disabled by default.
+   * When enabled, eligible responses are negotiated against `Accept-Encoding`
+   * across the configured algorithms and compressed on the shared
+   * protocol-neutral dispatch path.
    */
-  responseCompression: Option[ResponseCompressionConfig] = None,
+  responseCompression: ResponseCompressionConfig = ResponseCompressionConfig.disabled,
   /**
-   * Request-body decompression policy for this connector.
-   *
-   * When `Strict` or `NonStrict`, `gzip`/`deflate` request bodies are decoded
-   * lazily before handler dispatch; `Strict` rejects unknown `Content-Encoding`
-   * with `415`. Decompressed output is capped at
-   * `min(policy.maxDecompressedSize, maxRequestBodySize, Route#bodyLimit)` for
-   * the matched route (the connector body limit always applies; a route limit
-   * can narrow it further). Default `Disabled`, which leaves request bodies
-   * untouched.
+   * Request-body decompression configuration for this connector. Disabled by
+   * default. When enabled, request bodies are decoded lazily before handler
+   * dispatch; the decompressed output cap is
+   * `min(maxDecompressedSize, maxRequestBodySize, Route#bodyLimit)`.
    */
-  requestDecompression: RequestDecompression = RequestDecompression.Disabled,
+  requestDecompression: DecompressionConfig = DecompressionConfig.disabled,
 ) {
   if (maxRequestBodySize < 0L)
     throw new IllegalArgumentException("maxRequestBodySize must be non-negative")
@@ -453,10 +446,10 @@ object Connector {
   val DefaultMaxHalfPrefaceConnections: Int = 100
 
   /** Default response-compression configuration: disabled. */
-  val DefaultResponseCompression: Option[ResponseCompressionConfig] = None
+  val DefaultResponseCompression: ResponseCompressionConfig = ResponseCompressionConfig.disabled
 
-  /** Default request-decompression policy: disabled. */
-  val DefaultRequestDecompression: RequestDecompression = RequestDecompression.Disabled
+  /** Default request-decompression configuration: disabled. */
+  val DefaultRequestDecompression: DecompressionConfig = DecompressionConfig.disabled
 
   implicit val schema: Schema[Connector] = Schema.derived[Connector]
 }

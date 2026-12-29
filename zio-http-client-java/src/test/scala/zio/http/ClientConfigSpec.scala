@@ -50,7 +50,10 @@ object ClientConfigSpec extends ZIOSpecDefault {
           headers = Map("X-Proxy-Trace" -> "on"),
         ),
       ),
-      responseDecompression = ResponseDecompression.Strict(maxDecompressedSize = 8192L),
+      responseDecompression = DecompressionConfig(
+        unknownCoding = UnknownCodingPolicy.Reject,
+        maxDecompressedSize = 8192L,
+      ),
     )
 
   /** True only when `thunk` fails fast with IllegalArgumentException. */
@@ -99,8 +102,8 @@ object ClientConfigSpec extends ZIOSpecDefault {
       test("proxy defaults to None (direct connections)") {
         assertTrue(ClientConfig().proxy.isEmpty)
       },
-      test("responseDecompression defaults to Disabled") {
-        assertTrue(ClientConfig().responseDecompression == ResponseDecompression.Disabled)
+      test("responseDecompression defaults to clientDefault") {
+        assertTrue(ClientConfig().responseDecompression == DecompressionConfig.clientDefault)
       },
     ),
     suite("Schema round-trip")(
@@ -148,7 +151,7 @@ object ClientConfigSpec extends ZIOSpecDefault {
           dump.contains("proxy.example"),
           dump.contains("X-Proxy-Trace"),
           dump.contains("responseDecompression"),
-          dump.contains("Strict"),
+          dump.contains("Reject"),
           dump.contains("maxDecompressedSize"),
         )
       },
@@ -157,16 +160,16 @@ object ClientConfigSpec extends ZIOSpecDefault {
         val back  = ProxyConfig.schema.fromDynamicValue(ProxyConfig.schema.toDynamicValue(proxy))
         assertTrue(back == Right(proxy))
       },
-      test("every ResponseDecompression value round-trips through its Schema") {
-        val policies: List[ResponseDecompression] = List(
-          ResponseDecompression.Disabled,
-          ResponseDecompression.Strict(4096L),
-          ResponseDecompression.NonStrict(2048L),
+      test("every DecompressionConfig value round-trips through its Schema") {
+        val policies: List[DecompressionConfig] = List(
+          DecompressionConfig.disabled,
+          DecompressionConfig(unknownCoding = UnknownCodingPolicy.Reject, maxDecompressedSize = 4096L),
+          DecompressionConfig(unknownCoding = UnknownCodingPolicy.PassThrough, maxDecompressedSize = 2048L),
         )
         assertTrue(
           policies.forall { policy =>
-            val back = ResponseDecompression.schema.fromDynamicValue(
-              ResponseDecompression.schema.toDynamicValue(policy),
+            val back = DecompressionConfig.schema.fromDynamicValue(
+              DecompressionConfig.schema.toDynamicValue(policy),
             )
             back == Right(policy)
           },
@@ -207,18 +210,19 @@ object ClientConfigSpec extends ZIOSpecDefault {
       test("ClientConfig rejects negative maxRedirects") {
         assertTrue(rejects(ClientConfig(maxRedirects = -1)))
       },
-      test("ResponseDecompression rejects non-positive maxDecompressedSize") {
+      test("DecompressionConfig rejects invalid limits and window bounds") {
         assertTrue(
-          rejects(ResponseDecompression.Strict(0L)),
-          rejects(ResponseDecompression.Strict(-1L)),
-          rejects(ResponseDecompression.NonStrict(0L)),
-          rejects(ResponseDecompression.NonStrict(-100L)),
+          rejects(DecompressionConfig(maxDecompressedSize = 0L)),
+          rejects(DecompressionConfig(maxDecompressedSize = -1L)),
+          rejects(DecompressionConfig(maxChainLength = 0)),
+          rejects(DecompressionConfig(zstdWindowLogMax = 9)),
+          rejects(DecompressionConfig(zstdWindowLogMax = 40)),
         )
       },
-      test("ResponseDecompression defaults maxDecompressedSize to 16 MiB") {
+      test("DecompressionConfig defaults maxDecompressedSize to 32 MiB") {
         assertTrue(
-          ResponseDecompression.Strict().maxDecompressedSize == 16L * 1024L * 1024L,
-          ResponseDecompression.NonStrict().maxDecompressedSize == ResponseDecompression.DefaultMaxDecompressedSize,
+          DecompressionConfig.clientDefault.maxDecompressedSize == 32L * 1024L * 1024L,
+          DecompressionConfig.clientDefault.maxDecompressedSize == DecompressionConfig.DefaultMaxDecompressedSize,
         )
       },
       test("ProxyConfig rejects empty or blank host") {

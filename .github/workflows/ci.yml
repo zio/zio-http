@@ -74,6 +74,10 @@ jobs:
           key: ${{ runner.os }}-coursier-${{ hashFiles('build.mill') }}
           restore-keys: |
             ${{ runner.os }}-coursier-
+      - name: Ensure native compression build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc libc6-dev
       - name: Run JVM release tests and validate coverage minimums
         run: |
           # ./mill downloads mill-dist from a hardcoded repo1.maven.org URL, which
@@ -105,17 +109,149 @@ jobs:
       - name: Build docs site
         run: ./build.sh
 
+  nativeArtifacts:
+    name: Native compression artifacts
+    uses: ./.github/workflows/native.yml
+
+  nativePackaging:
+    name: Verify all-platform native packaging
+    needs: nativeArtifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Setup JDK
+        uses: coursier/setup-action@v3
+        with:
+          jvm: temurin:25
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2/
+            https://repo1.maven.org/maven2/=https://maven-central.storage-download.googleapis.com/maven2/
+      - name: Cache Coursier dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: ${{ runner.os }}-coursier-${{ hashFiles('build.mill') }}
+          restore-keys: |
+            ${{ runner.os }}-coursier-
+      - name: Download native linux-x86_64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-linux-x86_64
+          path: native/prebuilt/native/linux-x86_64
+      - name: Download native linux-aarch64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-linux-aarch64
+          path: native/prebuilt/native/linux-aarch64
+      - name: Download native darwin-x86_64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-darwin-universal
+          path: native/prebuilt/native/darwin-x86_64
+      - name: Download native darwin-aarch64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-darwin-universal
+          path: native/prebuilt/native/darwin-aarch64
+      - name: Download native windows-x86_64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-windows-x86_64
+          path: native/prebuilt/native/windows-x86_64
+      - name: Package prebuilt native libraries into core jar
+        run: |
+          set -euo pipefail
+          mkdir -p target/logs
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
+          chmod +x ./mill
+          ./mill --no-server 'core.jvm[3.9.0].jar' 2>&1 | tee target/logs/native-packaging.txt
+          jar tf out/core/jvm/3.9.0/jar.dest/out.jar \
+            | grep -E '^native/[^/]+/[^/]+$' \
+            | sort > target/logs/native-jar-entries.txt
+          cat target/logs/native-jar-entries.txt
+          printf '%s\n' \
+            native/darwin-aarch64/libziohttp_compress.dylib \
+            native/darwin-x86_64/libziohttp_compress.dylib \
+            native/linux-aarch64/libziohttp_compress.so \
+            native/linux-x86_64/libziohttp_compress.so \
+            native/windows-x86_64/ziohttp_compress.dll \
+            | sort > target/logs/native-jar-expected.txt
+          diff -u target/logs/native-jar-expected.txt target/logs/native-jar-entries.txt
+
+  nativeImageSmoke:
+    name: GraalVM native-image compression smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Cache Coursier dependencies
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: ${{ runner.os }}-coursier-native-image-${{ hashFiles('build.mill') }}
+          restore-keys: |
+            ${{ runner.os }}-coursier-
+      - name: Install native build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc libc6-dev zlib1g-dev
+      - name: Download GraalVM CE 25.0.2
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/graalvm.tar.gz" \
+            "https://github.com/graalvm/graalvm-ce-builds/releases/download/jdk-25.0.2/graalvm-community-jdk-25.0.2_linux-x64_bin.tar.gz"
+          tar -xzf "$RUNNER_TEMP/graalvm.tar.gz" -C "$RUNNER_TEMP"
+          graal_home="$(ls -d "$RUNNER_TEMP"/graalvm-community-openjdk-*)"
+          echo "JAVA_HOME=$graal_home" >> "$GITHUB_ENV"
+          echo "GRAALVM_HOME=$graal_home" >> "$GITHUB_ENV"
+          echo "$graal_home/bin" >> "$GITHUB_PATH"
+      - name: Build and run native-image compression smoke
+        run: |
+          set -euo pipefail
+          version="$(cat .mill-version)"
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/mill/download/${version}-native-linux-amd64"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL -o "$dest" \
+            "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
+            || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
+          chmod +x "$dest" 2>/dev/null || true
+          chmod +x ./mill
+          ./mill --no-server "core.jvm[3.9.0].test.compile"
+          ./mill --no-server show "core.jvm[3.9.0].test.runClasspath" 2>/dev/null \
+            | sed -n '/^\[/,$p' > "$RUNNER_TEMP/classpath.json"
+          cp="$(jq -r '.[]' "$RUNNER_TEMP/classpath.json" \
+            | sed -E 's/^[^:]*ref:v[0-9]+:[0-9a-f]+://' \
+            | paste -sd: -)"
+          "$GRAALVM_HOME/bin/native-image" \
+            --enable-native-access=ALL-UNNAMED \
+            -cp "$cp" \
+            -o "$RUNNER_TEMP/compression-smoke" \
+            zio.http.CompressionNativeImageSmoke
+          "$RUNNER_TEMP/compression-smoke"
+
   ci:
     name: CI
     runs-on: ubuntu-latest
     if: always()
-    needs: [lint, testJvm, docsSite]
+    needs: [lint, testJvm, docsSite, nativeArtifacts, nativePackaging, nativeImageSmoke]
     steps:
       - name: Check results
         run: |
           if [[ "${{ needs.lint.result }}" == "failure" || \
                 "${{ needs.testJvm.result }}" == "failure" || \
-                "${{ needs.docsSite.result }}" == "failure" ]]; then
+                "${{ needs.docsSite.result }}" == "failure" || \
+                "${{ needs.nativeArtifacts.result }}" == "failure" || \
+                "${{ needs.nativePackaging.result }}" == "failure" || \
+                "${{ needs.nativeImageSmoke.result }}" == "failure" ]]; then
             echo "One or more jobs failed"
             exit 1
           fi

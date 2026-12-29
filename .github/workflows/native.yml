@@ -1,0 +1,119 @@
+name: Native compression artifacts
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Native ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            lib: libziohttp_compress.so
+            args: ""
+            apt: ""
+          - os: ubuntu-latest
+            platform: linux-aarch64
+            lib: libziohttp_compress.so
+            args: "-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc"
+            apt: "gcc-aarch64-linux-gnu qemu-user"
+          - os: macos-latest
+            platform: darwin-universal
+            lib: libziohttp_compress.dylib
+            args: ""
+            apt: ""
+          - os: windows-latest
+            platform: windows-x86_64
+            lib: ziohttp_compress.dll
+            args: "-G Ninja"
+            apt: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Install Linux toolchain
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc libc6-dev ${{ matrix.apt }}
+      - name: Ensure macOS toolchain
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+      - name: Ensure Windows toolchain
+        if: startsWith(matrix.os, 'windows')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --version
+          ninja --version
+      - name: Build and smoke-test native library
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          cd native
+          rm -rf build/ci build/ci-arm64 build/ci-x86_64
+          case "${PLATFORM}" in
+            darwin-universal)
+              host_arch="$(uname -m)"
+              smoke_arm64="OFF"
+              smoke_x86_64="OFF"
+              if [ "${host_arch}" = "arm64" ]; then smoke_arm64="ON"; else smoke_x86_64="ON"; fi
+              BUILD_DIR=build/ci-arm64 ZIOHTTP_BUILD_SMOKE="${smoke_arm64}" \
+                bash build.sh -G Ninja -DCMAKE_OSX_ARCHITECTURES=arm64
+              BUILD_DIR=build/ci-x86_64 ZIOHTTP_BUILD_SMOKE="${smoke_x86_64}" \
+                bash build.sh -G Ninja -DCMAKE_OSX_ARCHITECTURES=x86_64
+              mkdir -p build/ci
+              lipo -create \
+                build/ci-arm64/libziohttp_compress.dylib \
+                build/ci-x86_64/libziohttp_compress.dylib \
+                -output build/ci/libziohttp_compress.dylib
+              if [ "${host_arch}" = "arm64" ]; then
+                ./build/ci-arm64/ziohttp_compress_smoke
+              else
+                ./build/ci-x86_64/ziohttp_compress_smoke
+              fi
+              ;;
+            *)
+              # shellcheck disable=SC2086
+              BUILD_DIR=build/ci ZIOHTTP_BUILD_SMOKE=ON bash build.sh ${BUILD_ARGS}
+              case "${PLATFORM}" in
+                linux-x86_64)
+                  ./build/ci/ziohttp_compress_smoke
+                  ;;
+                linux-aarch64)
+                  # Cross-compiled: run the smoke binary under user-mode emulation.
+                  LD_LIBRARY_PATH="$PWD/build/ci" \
+                    qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/ci/ziohttp_compress_smoke
+                  ;;
+                windows-x86_64)
+                  ./build/ci/ziohttp_compress_smoke.exe
+                  ;;
+                *)
+                  echo "Unknown platform: ${PLATFORM}" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+          esac
+      - name: Upload native library artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.platform }}
+          path: native/build/ci/${{ matrix.lib }}
+          if-no-files-found: error

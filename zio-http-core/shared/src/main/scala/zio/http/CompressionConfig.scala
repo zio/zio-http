@@ -15,109 +15,189 @@
  */
 package zio.http
 
+import java.util.Locale
+
+import zio.blocks.chunk.Chunk
 import zio.blocks.schema.Schema
 
+/** A content coding supported by the compression subsystem. */
+sealed trait Coding extends Product with Serializable {
+  def token: String
+}
+
+object Coding {
+  case object Gzip    extends Coding { val token: String = "gzip"    }
+  case object Deflate extends Coding { val token: String = "deflate" }
+  case object Brotli  extends Coding { val token: String = "br"      }
+  case object Zstd    extends Coding { val token: String = "zstd"    }
+
+  val all: Chunk[Coding] = Chunk(Gzip, Deflate, Brotli, Zstd)
+
+  /**
+   * Server preference order when q-values tie, and client advertisement order.
+   */
+  val defaultOrder: Chunk[Coding] = Chunk(Zstd, Brotli, Gzip, Deflate)
+
+  def fromToken(token: String): Option[Coding] =
+    token.toLowerCase(Locale.ROOT) match {
+      case "gzip" | "x-gzip" => Some(Gzip)
+      case "deflate"         => Some(Deflate)
+      case "br"              => Some(Brotli)
+      case "zstd"            => Some(Zstd)
+      case _                 => None
+    }
+
+  implicit val schema: Schema[Coding] = Schema.derived[Coding]
+}
+
+/** Brotli encoder mode. */
+sealed trait BrotliMode extends Product with Serializable {
+  def value: Int
+}
+
+object BrotliMode {
+  case object Generic extends BrotliMode { val value: Int = 0 }
+  case object Text    extends BrotliMode { val value: Int = 1 }
+  case object Font    extends BrotliMode { val value: Int = 2 }
+
+  implicit val schema: Schema[BrotliMode] = Schema.derived[BrotliMode]
+}
+
+/** Per-coding encoder settings. Instances validate their own ranges. */
+sealed trait CompressionAlgorithm extends Product with Serializable {
+  def coding: Coding
+}
+
+object CompressionAlgorithm {
+  final case class Gzip(level: Int = 6) extends CompressionAlgorithm {
+    if (level < 0 || level > 9)
+      throw new IllegalArgumentException(s"Gzip level must be in [0, 9], got $level")
+    def coding: Coding = Coding.Gzip
+  }
+
+  final case class Deflate(level: Int = 6) extends CompressionAlgorithm {
+    if (level < 0 || level > 9)
+      throw new IllegalArgumentException(s"Deflate level must be in [0, 9], got $level")
+    def coding: Coding = Coding.Deflate
+  }
+
+  final case class Brotli(
+    quality: Int = 4,
+    window: Int = 22,
+    mode: BrotliMode = BrotliMode.Generic,
+  ) extends CompressionAlgorithm {
+    if (quality < 0 || quality > 11)
+      throw new IllegalArgumentException(s"Brotli quality must be in [0, 11], got $quality")
+    if (window < 10 || window > 24)
+      throw new IllegalArgumentException(s"Brotli window must be in [10, 24], got $window")
+    def coding: Coding = Coding.Brotli
+  }
+
+  final case class Zstd(level: Int = 3) extends CompressionAlgorithm {
+    if (level < 1 || level > 22)
+      throw new IllegalArgumentException(s"Zstd level must be in [1, 22], got $level")
+    def coding: Coding = Coding.Zstd
+  }
+
+  val defaultOrder: Chunk[CompressionAlgorithm] = Chunk(Zstd(), Brotli(), Gzip(), Deflate())
+
+  implicit val schema: Schema[CompressionAlgorithm] = Schema.derived[CompressionAlgorithm]
+}
+
 /**
- * Configuration for response body compression middleware.
+ * Server response-compression configuration.
  *
- * @param level
- *   Deflate compression level, from `0` (no compression) to `9` (best
- *   compression). Defaults to `6`.
- * @param minBodyBytes
- *   Minimum declared body length to compress. A body with a known length below
- *   this threshold is left unchanged; an unknown-length body is compressed.
- *   Defaults to `1024`.
- * @param mimeTypes
- *   Optional media-type patterns eligible for compression. An entry can be an
- *   exact type such as `application/json` or a wildcard pattern that ends in a
- *   subtype wildcard (for example a `text` main type with `*` as its subtype,
- *   or a full wildcard). Matching is case-insensitive and ignores parameters.
- *   When `None`, the default exclusion policy is used (images, audio, video,
- *   fonts, and already-compressed formats are skipped). When `Some`, only
- *   matching media types are compressed. `text/event-stream` is always skipped.
- *   Partial responses (206 / `Content-Range`), `Cache-Control: no-transform`,
- *   and responses that already carry `Content-Encoding` are always skipped.
- *   Every eligible response gets `Vary: Accept-Encoding` whether or not the
- *   request negotiates a coding, and a transformed response's strong `ETag` is
- *   weakened (`W/`).
+ * `algorithms` is both the set of enabled encoders and the server preference
+ * order used when `Accept-Encoding` q-values tie. Codings unavailable on the
+ * active backend are skipped during negotiation. `level` values and qualities
+ * are validated on each [[CompressionAlgorithm]].
  */
 final case class ResponseCompressionConfig(
-  level: Int = 6,
+  enabled: Boolean = true,
+  algorithms: Chunk[CompressionAlgorithm] = CompressionAlgorithm.defaultOrder,
   minBodyBytes: Long = 1024L,
   mimeTypes: Option[Set[String]] = None,
 ) {
-  if (level < 0 || level > 9)
-    throw new IllegalArgumentException(s"ResponseCompressionConfig.level must be in [0, 9], got $level")
   if (minBodyBytes < 0L)
     throw new IllegalArgumentException(
       s"ResponseCompressionConfig.minBodyBytes must be non-negative, got $minBodyBytes",
     )
+  if (algorithms.map(_.coding).distinct.length != algorithms.length)
+    throw new IllegalArgumentException(
+      s"ResponseCompressionConfig.algorithms must not contain duplicate codings, got ${algorithms.map(_.coding.token).mkString(",")}",
+    )
 }
 
 object ResponseCompressionConfig {
-
-  /**
-   * Default configuration: level `6`, threshold `1024` bytes, default media
-   * exclusions.
-   */
-  val default: ResponseCompressionConfig = ResponseCompressionConfig()
+  val default: ResponseCompressionConfig  = ResponseCompressionConfig()
+  val disabled: ResponseCompressionConfig = ResponseCompressionConfig(enabled = false)
 
   implicit val schema: Schema[ResponseCompressionConfig] = Schema.derived[ResponseCompressionConfig]
 }
 
+/** Policy for a `Content-Encoding` token the decoder cannot handle. */
+sealed trait UnknownCodingPolicy extends Product with Serializable
+
+object UnknownCodingPolicy {
+  case object Reject      extends UnknownCodingPolicy
+  case object PassThrough extends UnknownCodingPolicy
+
+  implicit val schema: Schema[UnknownCodingPolicy] = Schema.derived[UnknownCodingPolicy]
+}
+
 /**
- * Request-body decompression policy.
+ * Request- and response-body decompression configuration.
  *
- * `Disabled` leaves request bodies untouched. `Strict` and `NonStrict` decode
- * `gzip` and `deflate` request bodies, enforce an output-size cap (measured in
- * decompressed bytes) to bound zip bombs, and differ only in how an unknown
- * `Content-Encoding` is handled: `Strict` rejects it, while `NonStrict` passes
- * the request through unchanged.
+ * `allowedCodings` lists the codings the decoder may process, in client
+ * advertisement preference order. `maxDecompressedSize` bounds the output of
+ * every stage in a coding chain as well as the final output. `maxChainLength`
+ * bounds the number of stacked non-identity codings accepted.
  *
- * On the server path the effective decompressed cap is
- * `min(maxDecompressedSize, Connector.maxRequestBodySize, Route.bodyLimit)`:
- * the policy selects explicit decompression semantics, while operator body
- * limits still bound decompressed output (a route limit can narrow but never
- * raise the connector cap). Calling [[Compression.decompressRequest]] directly
- * with its two-argument form applies only `maxDecompressedSize`. Trailing data
- * after a complete compressed stream or after a gzip stream is rejected as
- * malformed.
+ * `zstdWindowLogMax` caps the ZStd decoder window (default 25, a 32 MiB
+ * window), keeping a malicious frame from forcing an unbounded window
+ * allocation; frames requiring a larger window are rejected.
  */
-sealed trait RequestDecompression
+final case class DecompressionConfig(
+  enabled: Boolean = true,
+  allowedCodings: Chunk[Coding] = Coding.defaultOrder,
+  unknownCoding: UnknownCodingPolicy = UnknownCodingPolicy.Reject,
+  maxDecompressedSize: Long = DecompressionConfig.DefaultMaxDecompressedSize,
+  maxChainLength: Int = 4,
+  zstdWindowLogMax: Int = 25,
+) {
+  if (allowedCodings.distinct.length != allowedCodings.length)
+    throw new IllegalArgumentException(
+      s"DecompressionConfig.allowedCodings must not contain duplicates, got ${allowedCodings.map(_.token).mkString(",")}",
+    )
+  if (maxDecompressedSize <= 0L)
+    throw new IllegalArgumentException(
+      s"DecompressionConfig.maxDecompressedSize must be positive, got $maxDecompressedSize",
+    )
+  if (maxChainLength < 1)
+    throw new IllegalArgumentException(
+      s"DecompressionConfig.maxChainLength must be at least 1, got $maxChainLength",
+    )
+  if (zstdWindowLogMax < 10 || zstdWindowLogMax > 31)
+    throw new IllegalArgumentException(
+      s"DecompressionConfig.zstdWindowLogMax must be in [10, 31], got $zstdWindowLogMax",
+    )
+}
 
-object RequestDecompression {
-
-  /** Default decompressed-output cap: 32 MiB per request. */
+object DecompressionConfig {
   val DefaultMaxDecompressedSize: Long = 32L * 1024L * 1024L
 
-  /** Leave request bodies untouched. */
-  case object Disabled extends RequestDecompression
+  val default: DecompressionConfig = DecompressionConfig()
 
-  /** Decode supported encodings and reject an unknown `Content-Encoding`. */
-  final case class Strict(maxDecompressedSize: Long = DefaultMaxDecompressedSize) extends RequestDecompression {
-    if (maxDecompressedSize < 0L)
-      throw new IllegalArgumentException(
-        s"RequestDecompression.Strict.maxDecompressedSize must be non-negative, got $maxDecompressedSize",
-      )
-  }
+  /** Default server policy: decode known codings, reject unknown ones. */
+  val serverDefault: DecompressionConfig = DecompressionConfig(unknownCoding = UnknownCodingPolicy.Reject)
 
   /**
-   * Decode supported encodings and let an unknown `Content-Encoding` pass
+   * Default client policy: advertise/decode available codings, pass unknown
    * through.
    */
-  final case class NonStrict(maxDecompressedSize: Long = DefaultMaxDecompressedSize) extends RequestDecompression {
-    if (maxDecompressedSize < 0L)
-      throw new IllegalArgumentException(
-        s"RequestDecompression.NonStrict.maxDecompressedSize must be non-negative, got $maxDecompressedSize",
-      )
-  }
+  val clientDefault: DecompressionConfig = DecompressionConfig(unknownCoding = UnknownCodingPolicy.PassThrough)
 
-  val disabled: RequestDecompression  = Disabled
-  val strict: RequestDecompression    = Strict()
-  val nonStrict: RequestDecompression = NonStrict()
+  val disabled: DecompressionConfig = DecompressionConfig(enabled = false)
 
-  implicit val disabledSchema: Schema[Disabled.type] = Schema.derived[Disabled.type]
-  implicit val strictSchema: Schema[Strict]          = Schema.derived[Strict]
-  implicit val nonStrictSchema: Schema[NonStrict]    = Schema.derived[NonStrict]
-  implicit val schema: Schema[RequestDecompression]  = Schema.derived[RequestDecompression]
+  implicit val schema: Schema[DecompressionConfig] = Schema.derived[DecompressionConfig]
 }

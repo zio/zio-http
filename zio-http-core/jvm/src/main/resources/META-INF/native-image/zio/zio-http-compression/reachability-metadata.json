@@ -1,0 +1,35 @@
+{
+  "resources": [
+    { "glob": "native/**/libziohttp_compress.so" },
+    { "glob": "native/**/libziohttp_compress.dylib" },
+    { "glob": "native/**/ziohttp_compress.dll" }
+  ],
+  "foreign": {
+    "downcalls": [
+      {
+        "returnType": "int",
+        "parameterTypes": []
+      },
+      {
+        "returnType": "void*",
+        "parameterTypes": ["int"]
+      },
+      {
+        "returnType": "void*",
+        "parameterTypes": ["int", "int", "int", "int", "int", "void*"]
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": ["void*"]
+      },
+      {
+        "returnType": "void",
+        "parameterTypes": ["void*"]
+      },
+      {
+        "returnType": "int",
+        "parameterTypes": ["void*", "void*", "size_t", "void*", "size_t", "int", "void*"]
+      }
+    ]
+  }
+}

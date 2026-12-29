@@ -19,9 +19,13 @@ jobs:
   # skips publishSnapshot.
   perf:
     uses: ./.github/workflows/perf.yml
+  nativeArtifacts:
+    name: Native compression artifacts
+    uses: ./.github/workflows/native.yml
+
   publishSnapshot:
     name: Publish Snapshot
-    needs: perf
+    needs: [perf, nativeArtifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -36,6 +40,31 @@ jobs:
           jvm: temurin:25
       - name: Cache
         uses: coursier/cache-action@v8
+      - name: Download native linux-x86_64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-linux-x86_64
+          path: native/prebuilt/native/linux-x86_64
+      - name: Download native linux-aarch64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-linux-aarch64
+          path: native/prebuilt/native/linux-aarch64
+      - name: Download native darwin-x86_64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-darwin-universal
+          path: native/prebuilt/native/darwin-x86_64
+      - name: Download native darwin-aarch64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-darwin-universal
+          path: native/prebuilt/native/darwin-aarch64
+      - name: Download native windows-x86_64
+        uses: actions/download-artifact@v8
+        with:
+          name: native-windows-x86_64
+          path: native/prebuilt/native/windows-x86_64
       - name: Publish snapshot
         run: |
           chmod +x ./mill && ./mill mill.javalib.SonatypeCentralPublishModule/publishAll \
