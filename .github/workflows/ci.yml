@@ -109,6 +109,10 @@ jobs:
       - name: Build docs site
         run: ./build.sh
 
+  nativeArtifacts:
+    name: Native compression artifacts
+    uses: ./.github/workflows/native.yml
+
   nativeImageSmoke:
     name: GraalVM native-image compression smoke
     runs-on: ubuntu-latest
@@ -165,13 +169,14 @@ jobs:
     name: CI
     runs-on: ubuntu-latest
     if: always()
-    needs: [lint, testJvm, docsSite, nativeImageSmoke]
+    needs: [lint, testJvm, docsSite, nativeArtifacts, nativeImageSmoke]
     steps:
       - name: Check results
         run: |
           if [[ "${{ needs.lint.result }}" == "failure" || \
                 "${{ needs.testJvm.result }}" == "failure" || \
                 "${{ needs.docsSite.result }}" == "failure" || \
+                "${{ needs.nativeArtifacts.result }}" == "failure" || \
                 "${{ needs.nativeImageSmoke.result }}" == "failure" ]]; then
             echo "One or more jobs failed"
             exit 1

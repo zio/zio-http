@@ -38,3 +38,4 @@ project/.bloop
 profiling/src/main/scala/Main.scala
 out/
 native/build/
+native/prebuilt/

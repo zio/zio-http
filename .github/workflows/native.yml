@@ -1,0 +1,96 @@
+name: Native compression artifacts
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Native ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            lib: libziohttp_compress.so
+            args: ""
+            apt: ""
+          - os: ubuntu-latest
+            platform: linux-aarch64
+            lib: libziohttp_compress.so
+            args: "-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc"
+            apt: "gcc-aarch64-linux-gnu"
+          - os: macos-latest
+            platform: darwin-universal
+            lib: libziohttp_compress.dylib
+            args: "-G Ninja -DCMAKE_OSX_ARCHITECTURES=x86_64;arm64"
+            apt: ""
+          - os: windows-latest
+            platform: windows-x86_64
+            lib: ziohttp_compress.dll
+            args: "-G Ninja"
+            apt: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Install Linux toolchain
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc libc6-dev ${{ matrix.apt }}
+      - name: Ensure macOS toolchain
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+      - name: Ensure Windows toolchain
+        if: startsWith(matrix.os, 'windows')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --version
+          ninja --version
+      - name: Build and smoke-test native library
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_ARGS: ${{ matrix.args }}
+        run: |
+          set -euo pipefail
+          cd native
+          rm -rf build/ci
+          # shellcheck disable=SC2086
+          BUILD_DIR=build/ci ZIOHTTP_BUILD_SMOKE=ON bash build.sh ${BUILD_ARGS}
+          case "${PLATFORM}" in
+            linux-x86_64)
+              ./build/ci/ziohttp_compress_smoke
+              ;;
+            linux-aarch64)
+              # Cross-compiled: cannot execute on the x86_64 host.
+              ;;
+            darwin-universal)
+              ./build/ci/ziohttp_compress_smoke
+              ;;
+            windows-x86_64)
+              ./build/ci/ziohttp_compress_smoke.exe
+              ;;
+            *)
+              echo "Unknown platform: ${PLATFORM}" >&2
+              exit 1
+              ;;
+          esac
+      - name: Upload native library artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: native/build/ci/${{ matrix.lib }}
+          if-no-files-found: error
