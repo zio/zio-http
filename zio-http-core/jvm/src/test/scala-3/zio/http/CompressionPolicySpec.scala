@@ -121,6 +121,25 @@ object CompressionPolicySpec extends ZIOSpecDefault {
           inflate(bodyBytes(dfResp)).sameElements(BigBytes),
         )
       },
+      test("strips stale representation digest headers when compressing") {
+        val resp = response().copy(headers =
+          Headers(
+            "content-type"   -> "text/plain",
+            "content-md5"    -> "stale-md5",
+            "digest"         -> "sha-256=stale",
+            "content-digest" -> "sha-256=:stale:",
+            "repr-digest"    -> "sha-256=:stale:",
+          ),
+        )
+        val out  = compress(get("gzip"), resp)
+        assertTrue(
+          out.headers.rawGet("content-encoding").toOption == Some("gzip"),
+          !out.headers.has("content-md5"),
+          !out.headers.has("digest"),
+          !out.headers.has("content-digest"),
+          !out.headers.has("repr-digest"),
+        )
+      },
       test("unavailable codings are not selected, eligible responses still vary") {
         val resp = compress(get("compress"), response())
         val id   = compress(Request.get(URL.root), response())
@@ -223,11 +242,25 @@ object CompressionPolicySpec extends ZIOSpecDefault {
       },
     ),
     suite("client policy")(
+      test("does not decode 206 partial responses") {
+        val gz       = gzip(BigBytes)
+        val response =
+          Response(Status.PartialContent, Headers("content-encoding" -> "gzip"), Body.fromArray(gz))
+        val plan     = Compression.clientDecodePlan(response, DecompressionConfig.clientDefault, 1L << 20)
+        assertTrue(plan == Left(response))
+      },
       test("advertises available codings and plans decoding") {
         val cfg                   = DecompressionConfig.clientDefault
         val gz                    = gzip(BigBytes)
-        val response              =
-          Response(Status.Ok, Headers("content-type" -> "text/plain", "content-encoding" -> "gzip"), Body.fromArray(gz))
+        val response              = Response(
+          Status.Ok,
+          Headers(
+            "content-type"     -> "text/plain",
+            "content-encoding" -> "gzip",
+            "content-md5"      -> "stale-md5",
+          ),
+          Body.fromArray(gz),
+        )
         val plan                  = Compression.clientDecodePlan(response, cfg, 1L << 20)
         val strict                = thrown(
           Compression.clientDecodePlan(
@@ -256,6 +289,7 @@ object CompressionPolicySpec extends ZIOSpecDefault {
           plan.isRight,
           strict.exists(_.isInstanceOf[IOException]),
           decoded.headers.has("content-encoding") == false,
+          decoded.headers.has("content-md5") == false,
           bodyBytes(decoded).sameElements(BigBytes),
         )
       },

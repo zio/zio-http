@@ -62,8 +62,21 @@ private[http] object StreamCompression {
     input: Stream[Nothing, Byte],
   ) extends Reader.SyncReader[Byte] {
     private val opened               = Scope.global.open()
-    private val upstream             = open(input, opened.scope)
-    private val chain                = new EncoderChain(CompressionEngine.encoderStage(backend, algorithm))
+    private val upstream             =
+      try open(input, opened.scope)
+      catch {
+        case t: Throwable =>
+          closeScope(opened)
+          throw t
+      }
+    private val chain                =
+      try new EncoderChain(CompressionEngine.encoderStage(backend, algorithm))
+      catch {
+        case t: Throwable =>
+          closeReader(upstream)
+          closeScope(opened)
+          throw t
+      }
     private var pending: Chunk[Byte] = Chunk.empty
     private var pos                  = 0
     private var eof                  = false
@@ -129,9 +142,21 @@ private[http] object StreamCompression {
     input: Stream[Nothing, Byte],
   ) extends Reader.SyncReader[Byte] {
     private val opened               = Scope.global.open()
-    private val upstream             = open(input, opened.scope)
+    private val upstream             =
+      try open(input, opened.scope)
+      catch {
+        case t: Throwable =>
+          closeScope(opened)
+          throw t
+      }
     private val stages               =
-      wireCodings.reverse.map(c => CompressionEngine.decoderStage(backend, c, zstdWindowLogMax)).toArray
+      try CompressionEngine.decoderStages(backend, wireCodings, zstdWindowLogMax)
+      catch {
+        case t: Throwable =>
+          closeReader(upstream)
+          closeScope(opened)
+          throw t
+      }
     private val sink                 = new ChunkAccumulatingSink(CompressionEngine.OutputChunkSize)
     private val chain                = new DecoderChain(stages, sink, cap, onTooLarge)
     private var pending: Chunk[Byte] = Chunk.empty
@@ -205,6 +230,12 @@ private[http] object StreamCompression {
     implicit val implicitScope: Scope = scope
     input.start.asInstanceOf[Reader.SyncReader[Byte]]
   }
+
+  private def closeReader(reader: Reader.SyncReader[Byte]): Unit =
+    try reader.close()
+    catch {
+      case NonFatal(_) => ()
+    }
 
   private def closeScope(opened: Scope.OpenScope): Unit =
     try {

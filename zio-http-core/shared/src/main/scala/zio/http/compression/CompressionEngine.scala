@@ -17,6 +17,8 @@ package zio.http.compression
 
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import zio.blocks.chunk.{Chunk, ChunkBuilder}
 import zio.http.{Coding, CompressionAlgorithm, DecompressionConfig, ResponseCompressionConfig}
 
@@ -294,6 +296,36 @@ private[http] object CompressionEngine {
     }
   }
 
+  /**
+   * Builds the decoder chain in reverse wire order, closing already-created
+   * stages if a later stage fails to initialize.
+   */
+  def decoderStages(
+    backend: CompressionBackend,
+    wireCodings: Chunk[Coding],
+    zstdWindowLogMax: Int,
+  ): Array[DecoderStage] = {
+    val reversed = wireCodings.reverse
+    val stages   = new Array[DecoderStage](reversed.length)
+    var i        = 0
+    try {
+      while (i < reversed.length) {
+        stages(i) = decoderStage(backend, reversed(i), zstdWindowLogMax)
+        i += 1
+      }
+      stages
+    } catch {
+      case t: Throwable =>
+        var j = 0
+        while (j < i) {
+          try stages(j).close()
+          catch { case NonFatal(_) => () }
+          j += 1
+        }
+        throw t
+    }
+  }
+
   /** Buffered decode of a complete compressed payload. */
   def decodeBytes(
     backend: CompressionBackend,
@@ -306,7 +338,7 @@ private[http] object CompressionEngine {
   ): Array[Byte] =
     if (wireCodings.isEmpty) input
     else {
-      val stages = wireCodings.reverse.map(c => decoderStage(backend, c, zstdWindowLogMax)).toArray
+      val stages = decoderStages(backend, wireCodings, zstdWindowLogMax)
       val sink   = new GrowingByteSink(cap, onTooLarge)
       val chain  = new DecoderChain(stages, sink, cap, onTooLarge)
       try {

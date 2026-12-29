@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.util.control.NonFatal
 
-import zio.http.{Coding, CompressionAlgorithm}
+import zio.http.{Coding, CompressionAlgorithm, DecompressionConfig}
 
 private[http] final class NativeHandles(
   val create: MethodHandle,
@@ -371,7 +371,11 @@ private[http] final class NativeRawEncoder(handles: NativeHandles, algorithm: Co
     case CompressionAlgorithm.Gzip(level)                   => (0, level, 0, 0)
     case CompressionAlgorithm.Deflate(level)                => (0, level, 0, 0)
     case CompressionAlgorithm.Brotli(quality, window, mode) => (1, quality, window, mode.value)
-    case CompressionAlgorithm.Zstd(level)                   => (2, level, 0, 0)
+    // ZStd levels above 20 default to windows > 32 MiB in streaming mode. Cap the
+    // encoder window to the default decoder window so every valid level round-trips
+    // with default decompression settings.
+    case CompressionAlgorithm.Zstd(level)                   =>
+      (2, level, DecompressionConfig.default.zstdWindowLogMax, 0)
   }
   private val session                = NativeSessionPool.acquire(handles, NativeSessionKey(codec, 0, level, p1, p2))
   private val released               = new AtomicBoolean(false)

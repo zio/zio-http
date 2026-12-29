@@ -107,8 +107,10 @@ private[http] object Compression {
             Body.fromStream(encodeStream(selected, original.stream), original.contentType),
             original,
           )
-          val outHeaders = weakenStrongEtag(
-            headers.remove(Header.ContentLength.name).set("content-encoding", selected.coding.token),
+          val outHeaders = removeDigestHeaders(
+            weakenStrongEtag(
+              headers.remove(Header.ContentLength.name).set("content-encoding", selected.coding.token),
+            ),
           )
           response.copy(headers = outHeaders, body = compressed)
       }
@@ -143,7 +145,7 @@ private[http] object Compression {
           )
           request.copy(
             body = Body.fromStream(decompressed, request.body.contentType),
-            headers = request.headers.remove("content-encoding").remove("content-length"),
+            headers = removeDigestHeaders(request.headers.remove("content-encoding").remove("content-length")),
           )
       }
     }
@@ -160,7 +162,10 @@ private[http] object Compression {
     maxResponseBodySize: Long,
   ): Either[Response, (Chunk[Coding], Long)] = {
     val status = response.status.code
-    if (!config.enabled || (status >= 100 && status < 200) || status == 204 || status == 304 || response.body.isEmpty)
+    if (
+      !config.enabled || (status >= 100 && status < 200) || status == 204 || status == 206 || status == 304 ||
+      response.body.isEmpty
+    )
       Left(response)
     else {
       val rawValues = response.headers.rawGetAll("content-encoding")
@@ -201,7 +206,7 @@ private[http] object Compression {
         )
     response.copy(
       body = decodedBody,
-      headers = response.headers.remove("content-encoding").remove("content-length"),
+      headers = removeDigestHeaders(response.headers.remove("content-encoding").remove("content-length")),
     )
   }
 
@@ -237,6 +242,17 @@ private[http] object Compression {
         val name      = if (eq >= 0) directive.substring(0, eq).trim else directive
         name == "no-transform"
       })
+
+  /**
+   * Representation digests describe the wire body; drop them once the body is
+   * re-encoded or decoded.
+   */
+  private def removeDigestHeaders(headers: Headers): Headers =
+    headers
+      .remove("content-md5")
+      .remove("digest")
+      .remove("content-digest")
+      .remove("repr-digest")
 
   private def weakenStrongEtag(headers: Headers): Headers =
     headers.rawGet("etag").toOption match {

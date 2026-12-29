@@ -216,6 +216,35 @@ object CompressionCodecSpec extends ZIOSpecDefault {
           results.forall(identity),
         )
       },
+      test("round-trips ZStd levels 20-22 within the default decoder window") {
+        if (!backend.supports(Coding.Zstd)) assertTrue(true)
+        else {
+          val bytes   = Payloads.last.getBytes(StandardCharsets.UTF_8)
+          val results = (20 to 22).map { level =>
+            val coded     = encode(CompressionAlgorithm.Zstd(level = level), bytes)
+            val viaStream = decode(Chunk(Coding.Zstd), DecompressionConfig.default, 1L << 20, coded)
+            val viaBytes  = decodeBytes(Chunk(Coding.Zstd), DecompressionConfig.default, 1L << 20, coded)
+            viaStream.sameElements(bytes) && viaBytes.sameElements(bytes)
+          }
+          assertTrue(results.forall(identity))
+        }
+      },
+      test("rejects ZStd frames whose window exceeds zstdWindowLogMax") {
+        if (!backend.supports(Coding.Zstd)) assertTrue(true)
+        else {
+          val bytes = Payloads.last.getBytes(StandardCharsets.UTF_8)
+          val coded = encode(CompressionAlgorithm.Zstd(level = 3), bytes)
+          val error = thrown(
+            decodeBytes(
+              Chunk(Coding.Zstd),
+              DecompressionConfig.default.copy(zstdWindowLogMax = 10),
+              1L << 20,
+              coded,
+            ),
+          )
+          assertTrue(error.exists(_.isInstanceOf[RequestBodyException]))
+        }
+      },
       test("round-trips stacked mixed codings when the backend supports them") {
         val bytes         = Payloads.last.getBytes(StandardCharsets.UTF_8)
         val list          = Chunk(Coding.Gzip, Coding.Deflate, Coding.Brotli, Coding.Zstd).filter(backend.supports)
