@@ -157,6 +157,10 @@ jobs:
             "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
             || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
           chmod +x "$dest" 2>/dev/null || true
+      - name: Install native compression build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc libc6-dev
       - name: Compile benchmarks module
         run: |
           set -euo pipefail
@@ -310,6 +314,10 @@ jobs:
             "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
             || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
           chmod +x "$dest" 2>/dev/null || true
+      - name: Install native compression build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc libc6-dev
       - name: H2 flow-control conformance + 2 GiB cumulative load
         timeout-minutes: 20
         env:
@@ -396,6 +404,10 @@ jobs:
             "https://maven-central.storage-download.googleapis.com/maven2/com/lihaoyi/mill-dist-native-linux-amd64/${version}/mill-dist-native-linux-amd64-${version}.exe" \
             || { rm -f "$dest"; echo "::warning::Mill mirror download failed; falling back to the launcher URL"; }
           chmod +x "$dest" 2>/dev/null || true
+      - name: Install native compression build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc libc6-dev
       - name: Mixed H1/H2 soak with aborted uploads
         timeout-minutes: 12
         env:

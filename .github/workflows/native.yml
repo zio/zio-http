@@ -24,7 +24,7 @@ jobs:
             platform: linux-aarch64
             lib: libziohttp_compress.so
             args: "-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc"
-            apt: "gcc-aarch64-linux-gnu"
+            apt: "gcc-aarch64-linux-gnu qemu-user"
           - os: macos-latest
             platform: darwin-universal
             lib: libziohttp_compress.dylib
@@ -97,7 +97,9 @@ jobs:
                   ./build/ci/ziohttp_compress_smoke
                   ;;
                 linux-aarch64)
-                  # Cross-compiled: cannot execute on the x86_64 host.
+                  # Cross-compiled: run the smoke binary under user-mode emulation.
+                  LD_LIBRARY_PATH="$PWD/build/ci" \
+                    qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/ci/ziohttp_compress_smoke
                   ;;
                 windows-x86_64)
                   ./build/ci/ziohttp_compress_smoke.exe

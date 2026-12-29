@@ -73,4 +73,3 @@ jobs:
         env:
           SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
           SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
-          ZIO_HTTP_NATIVE_PREBUILT_DIR: ${{ github.workspace }}/native/prebuilt
