@@ -28,7 +28,7 @@ jobs:
           - os: macos-latest
             platform: darwin-universal
             lib: libziohttp_compress.dylib
-            args: "-G Ninja -DCMAKE_OSX_ARCHITECTURES=x86_64;arm64"
+            args: ""
             apt: ""
           - os: windows-latest
             platform: windows-x86_64
@@ -67,29 +67,50 @@ jobs:
         run: |
           set -euo pipefail
           cd native
-          rm -rf build/ci
-          # shellcheck disable=SC2086
-          BUILD_DIR=build/ci ZIOHTTP_BUILD_SMOKE=ON bash build.sh ${BUILD_ARGS}
+          rm -rf build/ci build/ci-arm64 build/ci-x86_64
           case "${PLATFORM}" in
-            linux-x86_64)
-              ./build/ci/ziohttp_compress_smoke
-              ;;
-            linux-aarch64)
-              # Cross-compiled: cannot execute on the x86_64 host.
-              ;;
             darwin-universal)
-              ./build/ci/ziohttp_compress_smoke
-              ;;
-            windows-x86_64)
-              ./build/ci/ziohttp_compress_smoke.exe
+              host_arch="$(uname -m)"
+              smoke_arm64="OFF"
+              smoke_x86_64="OFF"
+              if [ "${host_arch}" = "arm64" ]; then smoke_arm64="ON"; else smoke_x86_64="ON"; fi
+              BUILD_DIR=build/ci-arm64 ZIOHTTP_BUILD_SMOKE="${smoke_arm64}" \
+                bash build.sh -G Ninja -DCMAKE_OSX_ARCHITECTURES=arm64
+              BUILD_DIR=build/ci-x86_64 ZIOHTTP_BUILD_SMOKE="${smoke_x86_64}" \
+                bash build.sh -G Ninja -DCMAKE_OSX_ARCHITECTURES=x86_64
+              mkdir -p build/ci
+              lipo -create \
+                build/ci-arm64/libziohttp_compress.dylib \
+                build/ci-x86_64/libziohttp_compress.dylib \
+                -output build/ci/libziohttp_compress.dylib
+              if [ "${host_arch}" = "arm64" ]; then
+                ./build/ci-arm64/ziohttp_compress_smoke
+              else
+                ./build/ci-x86_64/ziohttp_compress_smoke
+              fi
               ;;
             *)
-              echo "Unknown platform: ${PLATFORM}" >&2
-              exit 1
+              # shellcheck disable=SC2086
+              BUILD_DIR=build/ci ZIOHTTP_BUILD_SMOKE=ON bash build.sh ${BUILD_ARGS}
+              case "${PLATFORM}" in
+                linux-x86_64)
+                  ./build/ci/ziohttp_compress_smoke
+                  ;;
+                linux-aarch64)
+                  # Cross-compiled: cannot execute on the x86_64 host.
+                  ;;
+                windows-x86_64)
+                  ./build/ci/ziohttp_compress_smoke.exe
+                  ;;
+                *)
+                  echo "Unknown platform: ${PLATFORM}" >&2
+                  exit 1
+                  ;;
+              esac
               ;;
           esac
       - name: Upload native library artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.platform }}
           path: native/build/ci/${{ matrix.lib }}
