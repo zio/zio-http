@@ -127,70 +127,106 @@ object core extends Module {
         r / "jvm" / "src" / "main" / "scala",
         r / "shared" / "src" / "main" / "scala-3",
       )
+    def nativeBuildIsCi = Task.Input {
+      sys.env.get("CI").exists(_.nonEmpty).toString
+    }
+    def nativeCompressionSources = Task.Sources(
+      wsRoot / "native" / "CMakeLists.txt",
+      wsRoot / "native" / "build.sh",
+      wsRoot / "native" / "ziohttp_compress.c",
+      wsRoot / "native" / "ziohttp_compress.h",
+      wsRoot / "native" / "smoke.c",
+      wsRoot / "native" / "prebuilt",
+    )
+
+    private val nativePrebuiltManifest: Seq[String] = Seq(
+      "native/linux-x86_64/libziohttp_compress.so",
+      "native/linux-aarch64/libziohttp_compress.so",
+      "native/darwin-x86_64/libziohttp_compress.dylib",
+      "native/darwin-aarch64/libziohttp_compress.dylib",
+      "native/windows-x86_64/ziohttp_compress.dll",
+    )
+
     def nativeCompressionResources = Task {
-      val prebuilt = Option(System.getenv("ZIO_HTTP_NATIVE_PREBUILT_DIR"))
-        .map(_.trim)
-        .filter(_.nonEmpty)
-        .map(os.Path(_))
-        .filter(os.exists(_))
-      prebuilt match {
-        case Some(dir) =>
-          Task.log.info(s"Packaging prebuilt native compression libraries from $dir")
-          val dest   = Task.dest
-          os.makeDir.all(dest)
-          val result = os.proc("cp", "-R", s"${dir}/.", dest.toString)
-            .call(check = false, mergeErrIntoOut = true)
-          if (result.exitCode != 0) {
-            Task.log.error(result.out.text())
-            throw new RuntimeException(s"failed to copy prebuilt native libraries: exit ${result.exitCode}")
+      val inputFiles  = nativeCompressionSources()
+      val prebuiltDir = wsRoot / "native" / "prebuilt"
+      val prebuilt    = nativePrebuiltManifest.map(rel => prebuiltDir / os.RelPath(rel))
+      if (prebuilt.exists(p => os.exists(p))) {
+        val missing = prebuilt.filterNot(os.exists)
+        if (missing.nonEmpty) {
+          val message =
+            s"native/prebuilt is missing required native libraries: ${missing.map(_.relativeTo(wsRoot)).mkString(", ")}"
+          Task.log.error(message)
+          throw new RuntimeException(message)
+        }
+        Task.log.info(s"Packaging prebuilt native compression libraries from $prebuiltDir")
+        val out = Task.dest / "out"
+        if (os.exists(out)) os.remove.all(out)
+        os.makeDir.all(out)
+        nativePrebuiltManifest.foreach { rel =>
+          val target = out / os.RelPath(rel)
+          os.makeDir.all(target / os.up)
+          os.copy(prebuiltDir / os.RelPath(rel), target, replaceExisting = true)
+        }
+        Seq(PathRef(out))
+      } else {
+        val nativeRoot = wsRoot / "native"
+        val osName     =
+          Option(System.getProperty("os.name")).getOrElse("").toLowerCase(java.util.Locale.ROOT) match {
+            case n if n.contains("win")                         => "windows"
+            case n if n.contains("mac") || n.contains("darwin") => "darwin"
+            case _                                              => "linux"
           }
-          Seq(PathRef(dest))
-        case None      =>
-          val nativeRoot = wsRoot / "native"
-          val osName     =
-            Option(System.getProperty("os.name")).getOrElse("").toLowerCase(java.util.Locale.ROOT) match {
-              case n if n.contains("win")                         => "windows"
-              case n if n.contains("mac") || n.contains("darwin") => "darwin"
-              case _                                              => "linux"
-            }
-          val archName   =
-            Option(System.getProperty("os.arch")).getOrElse("").toLowerCase(java.util.Locale.ROOT) match {
-              case a if a.contains("aarch64") || a.contains("arm64") => "aarch64"
-              case a if a.contains("amd64") || a.contains("x86_64")  => "x86_64"
-              case a                                                => a
-            }
-          val fileName   =
-            if (osName == "windows") "ziohttp_compress.dll"
-            else if (osName == "darwin") "libziohttp_compress.dylib"
-            else "libziohttp_compress.so"
-          val built      = nativeRoot / "build" / fileName
-          val inputs     = Seq(
-            nativeRoot / "CMakeLists.txt",
-            nativeRoot / "build.sh",
-            nativeRoot / "ziohttp_compress.c",
-            nativeRoot / "ziohttp_compress.h",
-            nativeRoot / "smoke.c",
-          )
-          def mtime(p: os.Path): Long =
-            java.nio.file.Files.getLastModifiedTime(p.toNIO).toMillis
-          val needsBuild = !os.exists(built) || inputs.exists(p => os.exists(p) && mtime(p) > mtime(built))
-          if (needsBuild) {
+        val archName   =
+          Option(System.getProperty("os.arch")).getOrElse("").toLowerCase(java.util.Locale.ROOT) match {
+            case a if a.contains("aarch64") || a.contains("arm64") => "aarch64"
+            case a if a.contains("amd64") || a.contains("x86_64")  => "x86_64"
+            case a                                                => a
+          }
+        val fileName   =
+          if (osName == "windows") "ziohttp_compress.dll"
+          else if (osName == "darwin") "libziohttp_compress.dylib"
+          else "libziohttp_compress.so"
+        val buildDir   = Task.dest / ".native-build"
+        val built      = buildDir / fileName
+        def mtime(p: os.Path): Long =
+          java.nio.file.Files.getLastModifiedTime(p.toNIO).toMillis
+        val needsBuild = !os.exists(built) ||
+          inputFiles.exists(ref => os.exists(ref.path) && mtime(ref.path) > mtime(built))
+        val builtOk    =
+          if (!needsBuild) true
+          else {
             Task.log.info("Building native compression library via native/build.sh")
             val result = os.proc("bash", (nativeRoot / "build.sh").toString)
-              .call(cwd = nativeRoot, check = false, mergeErrIntoOut = true)
-            if (result.exitCode != 0) {
+              .call(
+                cwd = nativeRoot,
+                env = Map("BUILD_DIR" -> buildDir.toString),
+                check = false,
+                mergeErrIntoOut = true,
+              )
+            if (result.exitCode == 0) true
+            else {
               Task.log.error(result.out.text())
-              throw new RuntimeException(s"native/build.sh failed with exit code ${result.exitCode}")
+              if (nativeBuildIsCi() == "true")
+                throw new RuntimeException(s"native/build.sh failed with exit code ${result.exitCode}")
+              else {
+                Task.log.warn(
+                  "Skipping native compression library build; falling back to JDK gzip/deflate codecs. " +
+                    s"Install CMake and a C toolchain to enable Brotli/ZStd locally (exit ${result.exitCode}).",
+                )
+                false
+              }
             }
           }
-          val destDir = Task.dest / "native" / s"$osName-$archName"
+        if (!builtOk) Seq.empty[PathRef]
+        else {
+          val out = Task.dest / "out"
+          if (os.exists(out)) os.remove.all(out)
+          val destDir = out / "native" / s"$osName-$archName"
           os.makeDir.all(destDir)
-          val copyResult = os.proc("cp", built.toString, (destDir / fileName).toString).call(check = false)
-          if (copyResult.exitCode != 0) {
-            Task.log.error(copyResult.out.text())
-            throw new RuntimeException(s"failed to package native library: exit ${copyResult.exitCode}")
-          }
-          Seq(PathRef(Task.dest))
+          os.copy(built, destDir / fileName, createFolders = true, replaceExisting = true)
+          Seq(PathRef(out))
+        }
       }
     }
     def baseCompressionResources = Task.Sources(

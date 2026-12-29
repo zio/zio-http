@@ -67,9 +67,8 @@ else()
     set(WITH_GZFILEOP OFF CACHE BOOL "" FORCE)
     set(WITH_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(zlib_ng
-        GIT_REPOSITORY https://github.com/zlib-ng/zlib-ng.git
-        GIT_TAG 2.3.3
-        GIT_SHALLOW TRUE
+        URL https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz
+        URL_HASH SHA256=f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1
     )
 
     # Google Brotli, static encoder/decoder.
@@ -77,9 +76,8 @@ else()
     set(BROTLI_BUILD_FOR_PACKAGE OFF CACHE BOOL "" FORCE)
     set(BROTLI_DISABLE_TESTS ON CACHE BOOL "" FORCE)
     FetchContent_Declare(brotli
-        GIT_REPOSITORY https://github.com/google/brotli.git
-        GIT_TAG v1.2.1
-        GIT_SHALLOW TRUE
+        URL https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz
+        URL_HASH SHA256=98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f
     )
 
     # Facebook Zstd, static, single-threaded library build.
@@ -95,9 +93,8 @@ else()
     set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
     set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(zstd
-        GIT_REPOSITORY https://github.com/facebook/zstd.git
-        GIT_TAG v1.6.0
-        GIT_SHALLOW TRUE
+        URL https://github.com/facebook/zstd/archive/refs/tags/v1.6.0.tar.gz
+        URL_HASH SHA256=289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e
         SOURCE_SUBDIR build/cmake
     )
 

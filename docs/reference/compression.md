@@ -103,12 +103,23 @@ per supported platform (`linux-x86_64`, `linux-aarch64`, macOS universal
 `darwin-x86_64`/`darwin-aarch64`, and `windows-x86_64`) and packages all of them
 into the single `zio-http-core` jar; the pure Scala/JVM code is compiled only once.
 At runtime the suitable library is selected from `/native/<os>-<arch>/`.
-`native/build.sh` remains available for manual builds.
+`native/build.sh` remains available for manual builds. Local source builds attempt
+the host native build and fall back to the JDK `gzip`/`deflate` backend with a
+warning if CMake or a C toolchain is missing; CI and published artifacts are strict
+and require all native libraries. The Linux native libraries are built on Ubuntu
+24.04 and require glibc 2.29 or newer; older distributions fall back to the JDK
+`gzip`/`deflate` backend. ZStd encoding caps the encoder window at the default
+decoder cap (`zstdWindowLogMax = 25`, 32 MiB), so every supported ZStd level
+(1–22) round-trips with default decompression settings.
 
 ## Pre-1.0 breaking changes
 
 - `ResponseCompressionConfig` now uses ordered per-codec `CompressionAlgorithm`
   values (`Gzip`, `Deflate`, `Brotli`, `Zstd`) instead of a single `level`.
+- The `Compression` middleware facade (`Compression.middleware`,
+  `Compression.decompressRequest`) is no longer public. Configure the server
+  `Connector` fields `responseCompression` / `requestDecompression` instead, or use
+  `ClientConfig.responseDecompression` for client decoding.
 - `RequestDecompression` and `ResponseDecompression` are replaced by the unified
   `DecompressionConfig` (`enabled`, `allowedCodings`, `unknownCoding`,
   `maxDecompressedSize`, `maxChainLength` defaulting to 4, `zstdWindowLogMax`
