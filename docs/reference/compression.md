@@ -95,11 +95,15 @@ native-image friendly. GraalVM reachability metadata is shipped in
 and includes the packaged `/native/<os>-<arch>/` resource. Pass
 `--enable-native-access=ALL-UNNAMED` when building/running the image.
 
-The Mill build compiles `native/build.sh` on demand and packages the host-platform
-library under `/native/<os>-<arch>/` in `zio-http-core`'s JVM resources, so a normal
-`./mill` build/test or published host-platform jar finds it automatically without
-environment variables. `native/build.sh` remains available for manual or
-cross-platform artifact builds.
+The Mill build compiles `native/build.sh` on demand for local source builds and
+packages the host-platform library under `/native/<os>-<arch>/` in `zio-http-core`'s
+JVM resources, so a normal `./mill` build/test finds it automatically without
+environment variables. For published artifacts, CI builds the native library once
+per supported platform (`linux-x86_64`, `linux-aarch64`, macOS universal
+`darwin-x86_64`/`darwin-aarch64`, and `windows-x86_64`) and packages all of them
+into the single `zio-http-core` jar; the pure Scala/JVM code is compiled only once.
+At runtime the suitable library is selected from `/native/<os>-<arch>/`.
+`native/build.sh` remains available for manual builds.
 
 ## Pre-1.0 breaking changes
 
