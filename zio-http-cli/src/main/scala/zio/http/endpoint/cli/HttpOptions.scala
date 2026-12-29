@@ -45,6 +45,16 @@ private[cli] sealed trait HttpOptions {
 
 private[cli] object HttpOptions {
 
+  private def withDoc[A](options: Options[A], doc: Doc): Options[A] =
+    if (doc.isEmpty) options
+    else {
+      // Doc.fromCommonMark does not support plain-text rendering.
+      val text =
+        try doc.toPlaintext(color = false).trim
+        catch { case _: IllegalArgumentException => doc.toCommonMark.trim }
+      if (text.isEmpty) options else options ?? text
+    }
+
   /**
    * An option with a fixed value (`HeaderConstant` and `QueryConstant`). It
    * adds its value to the request and parses nothing from the command line.
@@ -222,7 +232,7 @@ private[cli] object HttpOptions {
       extends HeaderOptions {
     self =>
 
-    def options: Options[_] = optionsFromTextCodec(textCodec)(name)
+    def options: Options[_] = withDoc(optionsFromTextCodec(textCodec)(name), doc)
 
     override def ??(doc: Doc): Header = self.copy(doc = self.doc + doc)
 
@@ -265,7 +275,21 @@ private[cli] object HttpOptions {
       .filter(_ != "")
       .mkString("-")
 
-    def options: zio.Chunk[Options[String]] = pathCodec.segments.map(optionsFromSegment)
+    def options: Chunk[Options[String]] = {
+      // Follow PathCodec.segments, keeping documentation scoped to its branch.
+      def loop(path: PathCodec[_], inherited: Doc): Chunk[Options[String]] =
+        path match {
+          case PathCodec.Annotated(codec, annotations) =>
+            val local = annotations.collectFirst { case PathCodec.MetaData.Documented(value) => value }
+            loop(codec, local.getOrElse(Doc.empty) + inherited)
+          case PathCodec.Segment(segment)              => Chunk(withDoc(optionsFromSegment(segment), inherited))
+          case PathCodec.Concat(left, right, _)        => loop(left, inherited) ++ loop(right, inherited)
+          case PathCodec.TransformOrFail(codec, _, _)  => loop(codec, inherited)
+          case PathCodec.Fallback(left, _)             => loop(left, inherited)
+        }
+
+      loop(pathCodec, doc)
+    }
 
     override def ??(doc: Doc): Path = self.copy(doc = self.doc + doc)
 
@@ -283,7 +307,7 @@ private[cli] object HttpOptions {
   final case class Query(codec: PrimitiveCodec[_], name: String, doc: Doc = Doc.empty) extends URLOptions {
     self =>
     override val tag        = "?" + name
-    def options: Options[_] = optionsFromSchema(codec.schema)(name)
+    def options: Options[_] = withDoc(optionsFromSchema(codec.schema)(name), doc)
 
     override def ??(doc: Doc): Query = self.copy(doc = self.doc + doc)
 

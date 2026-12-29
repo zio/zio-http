@@ -152,6 +152,49 @@ object CliSpec extends ZIOSpecDefault {
         } @@ ignore, // TODO: evaluate if this is a good testing strategy.
         //  The generators seem to have to much fragile logic that breaks instead of revealing bugs
       ),
+      test("option help includes documentation from the corresponding endpoint inputs") {
+        val endpoint =
+          Endpoint(
+            Method.GET / "teams" / (int("team") ?? Doc.p("Team number")) / (string("user") ?? Doc.p("User name")),
+          )
+            .query(HttpCodec.query[Boolean]("active") ?? Doc.p("Show active users"))
+            .header(HttpCodec.headerAs[String]("region") ?? Doc.p("Preferred region"))
+            .out[String]
+
+        val help = HttpCommand.getCommand(endpoint, cliStyle = true).helpDoc.toPlaintext(color = false)
+        assertTrue(
+          help.contains("--team"),
+          help.indexOf("--team") < help.indexOf("Team number"),
+          help.indexOf("Team number") < help.indexOf("--user"),
+          help.indexOf("--user") < help.indexOf("User name"),
+          help.indexOf("User name") < help.indexOf("--active"),
+          help.indexOf("--active") < help.indexOf("Show active users"),
+          help.indexOf("Show active users") < help.indexOf("--region"),
+          help.indexOf("--region") < help.indexOf("Preferred region"),
+          help.indexOf("Team number") == help.lastIndexOf("Team number"),
+          help.indexOf("User name") == help.lastIndexOf("User name"),
+        )
+      },
+      test("option help does not encode path examples") {
+        val path = int("id").transformOrFailRight[Int](i => i)(_ => Left("cannot encode")).example("id", 1)
+        val help = HttpOptions.Path(path).options.head.helpDoc.toPlaintext(color = false)
+        assertTrue(help.contains("--id"))
+      },
+      test("a documented path parameter appears in help for the endpoint") {
+        val endpoint = Endpoint(Method.GET / "todos" / int("id") ?? Doc.p("The ID of the item")).out[String]
+        val help     = HttpCommand.getCommand(endpoint, cliStyle = true).helpDoc.toPlaintext(color = false)
+        assertTrue(help.contains("The ID of the item"))
+      },
+      test("option help keeps raw CommonMark without changing undocumented options") {
+        val header     = HttpOptions.Header("region", TextCodec.string)
+        val documented = header ?? Doc.fromCommonMark("Preferred **region**")
+        val rendered   = documented.options.helpDoc.toPlaintext(color = false)
+        val plain      = header.options.helpDoc
+        assertTrue(
+          rendered.contains("Preferred **region**"),
+          plain == Options.text("region").helpDoc,
+        )
+      },
       suite("Correct behaviour of CliApp")(
         test("Simple endpoint") {
           for {

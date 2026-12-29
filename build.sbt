@@ -315,7 +315,7 @@ lazy val zioHttpBenchmarks = (project in file("zio-http-benchmarks"))
 //      "com.softwaremill.sttp.tapir" %% "tapir-akka-http-server" % "1.1.0",
       "com.softwaremill.sttp.tapir"   %% "tapir-http4s-server" % "1.14.5",
       "com.softwaremill.sttp.tapir"   %% "tapir-json-circe"    % "1.14.5",
-      "com.softwaremill.sttp.client3" %% "core"                % "3.11.0",
+      "com.softwaremill.sttp.client3" %% "core"                % "3.11.1",
 //      "dev.zio"                     %% "zio-interop-cats"    % "3.3.0",
       "org.slf4j"                      % "slf4j-api"           % "2.0.20",
       "org.slf4j"                      % "slf4j-simple"        % "2.0.20",
@@ -470,7 +470,7 @@ lazy val sbtZioHttpGrpc = (project in file("sbt-zio-http-grpc"))
     libraryDependencies ++= Seq(
       "com.thesamet.scalapb" %% "compilerplugin"  % "0.11.22",
       "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.22" % "protobuf",
-      "com.google.protobuf"   % "protobuf-java"   % "4.36.2"  % "protobuf",
+      "com.google.protobuf"   % "protobuf-java"   % "4.37.1"  % "protobuf",
     ),
   )
   .settings(
@@ -494,7 +494,7 @@ lazy val sbtZioHttpGrpcTests = (project in file("sbt-zio-http-grpc-tests"))
     libraryDependencies ++= Seq(
       `zio-test-sbt`,
       `zio-test`,
-      "com.google.protobuf"   % "protobuf-java"   % "4.36.2"  % "protobuf",
+      "com.google.protobuf"   % "protobuf-java"   % "4.37.1"  % "protobuf",
       "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.22" % "protobuf",
     ),
     Compile / run / fork := true,

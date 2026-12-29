@@ -21,6 +21,8 @@ import scala.util.Try
 
 import zio._
 
+import zio.stream.ZStream
+
 import zio.http.Header.Accept.MediaTypeWithQFactor
 import zio.http._
 import zio.http.codec._
@@ -187,7 +189,7 @@ private[codec] object EncoderDecoder {
       decodeStatus(status, inputsBuilder.status)
       decodeMethod(method, inputsBuilder.method)
       decodeHeaders(headers, inputsBuilder.header)
-      decodeBody(config, body, inputsBuilder.content).as(constructor(inputsBuilder))
+      decodeBody(config, headers, body, inputsBuilder.content).as(constructor(inputsBuilder))
     }
 
     override def encodeWith[Z](config: CodecConfig, value: Value, outputTypes: Chunk[MediaTypeWithQFactor])(
@@ -276,11 +278,69 @@ private[codec] object EncoderDecoder {
           },
       )
 
-    private def decodeBody(config: CodecConfig, body: Body, inputs: Array[Any])(implicit
+    private def decodeBody(config: CodecConfig, headers: Headers, body: Body, inputs: Array[Any])(implicit
       trace: Trace,
     ): Task[Unit] = {
-      val isNonMultiPart = inputs.length < 2
-      if (isNonMultiPart) {
+      // The body's content type is authoritative, but in-process requests may
+      // carry the Content-Type header without it being copied to the body.
+      val contentType =
+        body.contentType.orElse(headers.header(Header.ContentType).map(Body.ContentType.fromHeader))
+
+      // Any multipart subtype uses the same boundary-delimited framing.
+      val isMultiPart = contentType.exists(_.mediaType.mainType.equalsIgnoreCase("multipart"))
+      val isFormData  =
+        contentType.exists(contentType => MediaType.multipart.`form-data`.matches(contentType.mediaType, true))
+
+      // With several declared inputs, every multipart subtype has always been
+      // decoded as a form. A single input only uses form decoding for
+      // multipart/form-data; other multipart types, such as
+      // multipart/byteranges responses, stay raw bodies.
+      val decodeAsForm = isMultiPart && inputs.nonEmpty && (inputs.length > 1 || isFormData)
+
+      if (decodeAsForm) {
+        body match {
+          case Body.ErrorBody(cause) =>
+            val error = cause.squash
+            ZIO.fail(
+              HttpCodecError.MalformedBody(
+                s"Failed to read multipart body: ${Option(error.getMessage).getOrElse(error.toString)}",
+                Some(error),
+              ),
+            )
+          case _                     =>
+            // Attach the resolved content type so a header-only Content-Type
+            // can supply the boundary to the multipart parser. Some bodies,
+            // such as Body.empty, ignore the attachment, so check the boundary
+            // on the body that will actually be parsed.
+            val multipartBody = contentType.fold(body)(body.contentType)
+            if (contentType.flatMap(_.boundary).isEmpty) {
+              ZIO.fail(HttpCodecError.MalformedBody("Multipart body is missing a boundary in its Content-Type"))
+            } else
+              multipartBody.boundary match {
+                case Some(_) =>
+                  val form = multipartBody.asMultipartFormStream
+                  flattened.content match {
+                    case Chunk(codec: BodyCodec.Multiple[_]) if inputs.length == 1 =>
+                      inputs(0) = decodeStreamingField(
+                        form,
+                        codec.asInstanceOf[BodyCodec.Multiple[Any]],
+                        nameByIndex(0),
+                        config,
+                      )
+                      ZIO.unit
+                    case _                                                         =>
+                      decodeForm(form, inputs, config) *> check(inputs)
+                  }
+                case None    =>
+                  if (body.isEmpty)
+                    ZIO.fail(HttpCodecError.MalformedBody("Multipart body is empty"))
+                  else
+                    ZIO.fail(
+                      HttpCodecError.MalformedBody("Multipart body is missing a boundary in its Content-Type"),
+                    )
+              }
+        }
+      } else if (inputs.length <= 1) {
         val codecs = flattened.content
 
         // noinspection SimplifyUnlessInspection
@@ -295,8 +355,11 @@ private[codec] object EncoderDecoder {
             )
         }
       } else {
-        // multi-part
-        decodeForm(body.asMultipartFormStream, inputs, config) *> check(inputs)
+        ZIO.fail(
+          HttpCodecError.MalformedBody(
+            s"Expected a multipart body with ${inputs.length} parts, but found ${contentType.fold("no Content-Type")(_.mediaType.fullType)}",
+          ),
+        )
       }
     }
 
@@ -305,18 +368,90 @@ private[codec] object EncoderDecoder {
       inputs: Array[Any],
       config: CodecConfig,
     ): ZIO[Any, Throwable, Unit] =
-      form.flatMap(_.collectAll).flatMap { collectedForm =>
-        ZIO.foreachDiscard(collectedForm.formData) { field =>
-          val codecs = flattened.content
-          val i      = indexByName
-            .get(field.name)
-            .getOrElse(throw HttpCodecError.MalformedBody(s"Unexpected multipart/form-data field: ${field.name}"))
-          val codec  = codecs(i).erase
-          for {
-            decoded <- codec.decodeFromField(field, config)
-            _       <- ZIO.attempt { inputs(i) = decoded }
-          } yield ()
+      form
+        .flatMap(_.collectAll)
+        .catchAllCause(cause => normalizedFailure("Failed to parse multipart/form-data body", cause))
+        .flatMap { collectedForm =>
+          ZIO.foreachDiscard(collectedForm.formData) { field =>
+            indexByName.get(field.name) match {
+              case None    =>
+                ZIO.fail(HttpCodecError.MalformedBody(s"Unexpected multipart/form-data field: ${field.name}"))
+              case Some(i) =>
+                val codec = flattened.content(i).erase
+                codec
+                  .decodeFromField(field, config)
+                  .catchAllCause(cause =>
+                    normalizedFailure(s"Failed to decode multipart/form-data field '${field.name}'", cause),
+                  )
+                  .flatMap(decoded => ZIO.attempt { inputs(i) = decoded })
+            }
+          }
         }
+
+    /**
+     * Decodes a single streaming multipart input without collecting the part in
+     * memory. The returned stream parses the form lazily when it is consumed;
+     * the form's source is only read as fast as the consumer pulls bytes.
+     */
+    private def decodeStreamingField(
+      form: Task[StreamingForm],
+      codec: BodyCodec.Multiple[Any],
+      fieldName: String,
+      config: CodecConfig,
+    ): ZStream[Any, Nothing, Any] =
+      ZStream.unwrap {
+        for {
+          streamingForm <- form.catchAllCause { cause =>
+            if (cause.isInterruptedOnly) ZIO.failCause(cause.asInstanceOf[Cause[Nothing]])
+            else ZIO.die(normalizeFormCause("Failed to decode streaming multipart/form-data body", cause))
+          }
+          found         <- Ref.make(false)
+        } yield {
+          val fields  = streamingForm.fields.flatMap { field =>
+            if (field.name == fieldName)
+              ZStream.fromZIO(found.set(true)).flatMap { _ =>
+                ZStream.fromZIO(codec.decodeFromField(field, config)).flatMap(identity)
+              }
+            else
+              ZStream.fail(
+                HttpCodecError.MalformedBody(s"Unexpected multipart/form-data field: ${field.name}"),
+              )
+          }
+          val missing = ZStream.fromZIO(found.get).flatMap { isFound =>
+            if (isFound) ZStream.empty
+            else
+              ZStream.fail(
+                HttpCodecError.MalformedBody(s"Missing multipart/form-data field: $fieldName"),
+              )
+          }
+          (fields ++ missing).mapErrorCause { cause =>
+            if (cause.isInterruptedOnly) cause.asInstanceOf[Cause[Nothing]]
+            else Cause.die(normalizeFormCause("Failed to decode streaming multipart/form-data body", cause))
+          }
+        }
+      }
+
+    private def normalizedFailure(message: String, cause: Cause[Throwable]): ZIO[Any, Throwable, Nothing] =
+      if (cause.isInterruptedOnly) ZIO.failCause(cause)
+      else ZIO.fail(normalizeFormCause(message, cause))
+
+    private def normalizeFormCause(message: String, cause: Cause[Throwable]): HttpCodecError = {
+      val error = cause.failureOption
+        .orElse(cause.defects.headOption)
+        .getOrElse(cause.squash)
+      normalizeFormError(message, error)
+    }
+
+    private def normalizeFormError(message: String, error: Throwable): HttpCodecError =
+      error match {
+        case e: HttpCodecError                                      => e
+        case FormDecodingError.FormDecodingException(decodingError) =>
+          HttpCodecError.MalformedBody(s"$message: ${decodingError.message}", Some(error))
+        case e: FormDecodingError                                   =>
+          HttpCodecError.MalformedBody(s"$message: ${e.message}", Some(error))
+        case e                                                      =>
+          val details = Option(e.getMessage).getOrElse(e.toString)
+          HttpCodecError.MalformedBody(s"$message: $details", Some(error))
       }
 
     private def check(inputs: Array[Any]): ZIO[Any, Throwable, Unit] =
@@ -324,7 +459,7 @@ private[codec] object EncoderDecoder {
         for (i <- 0 until inputs.length) {
           if (inputs(i) == null)
             throw HttpCodecError.MalformedBody(
-              s"Missing multipart/form-data field (${Try(nameByIndex(i))}",
+              s"Missing multipart/form-data field (${Try(nameByIndex(i))})",
             )
         }
       }

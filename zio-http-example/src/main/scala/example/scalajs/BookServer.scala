@@ -1,5 +1,5 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http::3.12.0"
+//> using dep "dev.zio::zio-http::3.12.1"
 //> using file BookApi.scala
 // Runs on the JVM. Serves the book API on port 8080 and the page that loads main.js on port 3000.
 // Run from this folder:  scala-cli run BookServer.scala

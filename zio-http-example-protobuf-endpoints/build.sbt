@@ -7,7 +7,7 @@ publishArtifact := false
 run / fork      := true
 
 libraryDependencies ++= Seq(
-  "dev.zio"              %% "zio-http"        % "3.12.0",
+  "dev.zio"              %% "zio-http"        % "3.12.1",
   "com.thesamet.scalapb" %% "scalapb-runtime" % scalapb.compiler.Version.scalapbVersion % "protobuf",
 )
 

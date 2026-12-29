@@ -1,5 +1,5 @@
 //> using scala 2.13.18
-//> using dep "dev.zio::zio-http:3.12.0"
+//> using dep "dev.zio::zio-http:3.12.1"
 //> using file Model.scala
 // Run from this folder:  scala-cli run Step4RoutesHandleErrorExample.scala
 // Or from the repository root:  sbt "zioHttpExample/runMain example.domainerrors.Step4RoutesHandleErrorExample"

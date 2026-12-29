@@ -3990,10 +3990,11 @@ object Header {
     /**
      * Parses a media type with optional parameters, such as
      * `multipart/form-data; boundary=abc`. It keeps the `charset` and
-     * `boundary` parameters and drops the others. The main type is
-     * case-sensitive and must be a known one or start with `x-` (in any case).
-     * A `charset` that names an unsupported charset, such as `charset=foo`, is
-     * dropped. Returns a `Left` with the decoding error otherwise.
+     * `boundary` parameters and drops the others. The main type is matched
+     * case-insensitively and must be a known one or start with `x-` (in any
+     * case). A `charset` that names an unsupported charset, such as
+     * `charset=foo`, is dropped. Returns a `Left` with the decoding error
+     * otherwise.
      */
     def parse(s: String): Either[String, ContentType] = {
       // Guard against malicious registering of invalid content types
@@ -4017,7 +4018,7 @@ object Header {
       val tokenStringQuoted = RichTextCodec.charsNot(' ', '"').repeat.string
 
       val type1        = RichTextCodec.string.collectOrFail("unsupported main type") {
-        case value if MediaType.mainTypeMap.contains(value) => value
+        case value if MediaType.mainTypeMap.contains(value.toLowerCase(java.util.Locale.ROOT)) => value
       }
       val type1x       = (RichTextCodec.literalCI("x-") ~ tokenString).transform[String](in => s"${in._1}${in._2}")(in => ("x-", s"${in.substring(2)}"))
       val codecType1   = type1 | type1x
