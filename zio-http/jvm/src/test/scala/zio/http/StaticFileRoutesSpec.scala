@@ -72,6 +72,27 @@ object StaticFileRoutesSpec extends RoutesRunnableSpec {
           logged   <- ZTestLogger.logOutput
         } yield assertTrue(response.status == Status.NotFound, !logged.exists(_.logLevel >= LogLevel.Error))
       },
+      test("with withErrorBody, the response for a non-existing file shows the request path") {
+        for {
+          tempPath <- createAndDeleteTempFile
+          routes  = Routes.serveDirectory(Path.empty / "assets", tempPath.getParent.toFile)
+          request = Request.get(URL(Path.root / "assets" / tempPath.getFileName.toString))
+          response <- ErrorResponseConfig.configRef.locally(ErrorResponseConfig(withErrorBody = true)) {
+            routes.runZIO(request)
+          }
+          body     <- response.body.asString
+        } yield assertTrue(response.status == Status.NotFound, body.contains(request.path.encode))
+      },
+      test("a request for a file that can't be read logs an error") {
+        for {
+          tempPath <- ZIO.acquireRelease(createTempFile)(deleteTempFile)
+          _        <- ZIO.attempt(tempPath.toFile.setReadable(false))
+          routes  = Routes.serveDirectory(Path.empty / "assets", tempPath.getParent.toFile)
+          request = Request.get(URL(Path.root / "assets" / tempPath.getFileName.toString))
+          response <- routes.runZIO(request)
+          logged   <- ZTestLogger.logOutput
+        } yield assertTrue(response.status == Status.Forbidden, logged.exists(_.logLevel == LogLevel.Error))
+      } @@ TestAspect.os(o => o.isUnix || o.isMac),
     ),
     suite("serveResources")(
       test("serve an existing resource") {
