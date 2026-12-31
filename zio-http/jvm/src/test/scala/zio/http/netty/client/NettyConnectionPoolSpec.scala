@@ -16,7 +16,7 @@
 
 package zio.http.netty.client
 
-import java.net.{Inet4Address, Inet6Address, InetAddress}
+import java.net.{Inet4Address, Inet6Address, InetAddress, ServerSocket, Socket}
 
 import scala.annotation.nowarn
 
@@ -345,8 +345,53 @@ object NettyConnectionPoolSpec extends RoutesRunnableSpec {
       ),
     )
 
+  private def acquireFromPool(pool: NettyConnectionPool, port: Int) =
+    pool.get(
+      URL.Location.Absolute(Scheme.HTTP, "127.0.0.1", Some(port)),
+      proxy = None,
+      sslOptions = ClientSSLConfig.Default,
+      maxInitialLineLength = 4096,
+      maxHeaderSize = 8192,
+      decompression = Decompression.No,
+      idleTimeout = None,
+      connectionTimeout = Some(1.second),
+    )
+
+  private def connectionPoolFailureRecoverySpec(config: ConnectionPoolConfig, label: String) =
+    test(s"does not replay a connection failure after the endpoint recovers ($label)") {
+      val reservePort =
+        ZIO.attemptBlocking {
+          val socket = new ServerSocket(0)
+          try socket.getLocalPort
+          finally socket.close()
+        }
+
+      ZIO.scoped {
+        for {
+          port  <- reservePort
+          pool  <- NettyConnectionPool.fromConfig(config)
+          first <- acquireFromPool(pool, port).exit
+          _     <- ZIO.unless(first.isFailure)(ZIO.fail(new RuntimeException("expected the first acquisition to fail")))
+          server <- ZIO.acquireRelease(ZIO.attemptBlocking(new ServerSocket(port)))(socket =>
+            ZIO.attemptBlocking(socket.close()).ignore,
+          )
+          result <- acquireFromPool(pool, port).map(channel => (channel.isOpen, server.isBound, !server.isClosed))
+        } yield result
+      }.map { case (channelOpen, serverBound, serverOpen) =>
+        assertTrue(channelOpen, serverBound, serverOpen)
+      }
+    }.provide(
+      NettyClientDriver.live.asInstanceOf[ZLayer[NettyConfig, Throwable, NettyClientDriver]],
+      DnsResolver.default,
+      ZLayer.succeed(NettyConfig.defaultWithFastShutdown),
+    ) @@ withLiveClock
+
+  private def connectionPoolFailureRecoverySpecs =
+    connectionPoolFailureRecoverySpec(ConnectionPoolConfig.Fixed(3), "fixed") +
+      connectionPoolFailureRecoverySpec(ConnectionPoolConfig.Dynamic(3, 10, Duration.Infinity), "dynamic")
+
   override def spec: Spec[Scope, Throwable] = {
-    (connectionPoolSpec + connectionPoolIssuesSpec + sortAddressesSpec) @@ sequential @@ withLiveClock
+    (connectionPoolFailureRecoverySpecs + connectionPoolSpec + connectionPoolIssuesSpec + sortAddressesSpec) @@ sequential @@ withLiveClock
   }
 
   private def sortAddressesSpec: Spec[Any, Nothing] =
