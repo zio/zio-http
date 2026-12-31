@@ -25,7 +25,7 @@ Use the correct section for your agent below.
 
 ### Claude Code
 
-Install the plugin — it bundles both the ZIO Knowledge and ZIO HTTP Knowledge skills:
+Install the plugin — it includes the ZIO Knowledge, ZIO HTTP Knowledge and ZIO Blocks Knowledge skills:
 
 ```
 claude plugin marketplace add zio/zio-skills
