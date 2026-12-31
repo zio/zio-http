@@ -142,7 +142,7 @@ Each file is served by `Handler.fromFile`, which sets these headers:
 
 Because the `ETag` comes from the modification time and the size, copying a new version of a file over the old one changes it, and so does touching the file without changing its content.
 
-A path with no file behind it gets `404 Not Found`, and the server logs the `java.io.FileNotFoundException` at the error level. A path that contains `..` or names a directory gets `400 Bad Request`:
+A path with no file behind it gets `404 Not Found`. A path that contains `..` or names a directory gets `400 Bad Request`:
 
 ```
 $ curl -i localhost:8080/assets/missing.js
