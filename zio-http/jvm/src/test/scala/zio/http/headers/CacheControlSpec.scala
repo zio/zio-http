@@ -37,5 +37,17 @@ object CacheControlSpec extends ZIOHttpSpec {
         }
       },
     ),
+    test("empty list elements are ignored") {
+      val both = CacheControl.parse("public, private")
+      assertTrue(
+        both.isRight,
+        CacheControl.parse("public,,private") == both,
+        CacheControl.parse(", public, ,private,") == both,
+        CacheControl.parse("public,") == Right(CacheControl.Public),
+        CacheControl.parse(",").isLeft,
+        CacheControl.parse("").isLeft,
+        CacheControl.parse("public,,unknown").isLeft,
+      )
+    },
   )
 }
