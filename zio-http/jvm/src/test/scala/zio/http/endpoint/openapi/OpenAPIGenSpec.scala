@@ -5290,6 +5290,14 @@ object OpenAPIGenSpec extends ZIOSpecDefault {
         val genericEndpoint = Endpoint(GET / "users").ext("foo", Json.Num(5)).tag("t")
         assertTagsAndExtensions(OpenAPIGen.fromEndpoints("Generic Endpoint", "1.0", genericEndpoint))
       },
+      test("negated string length validations exclude the given length") {
+        val max = JsonSchema.String.fromValidation(Some(!Validation.maxLength(8)))
+        val min = JsonSchema.String.fromValidation(Some(!Validation.minLength(8)))
+        assertTrue(
+          toJsonAst(max.toJson) == toJsonAst("""{"type":"string","minLength":9}"""),
+          toJsonAst(min.toJson) == toJsonAst("""{"type":"string","maxLength":7}"""),
+        )
+      },
     )
 
 }

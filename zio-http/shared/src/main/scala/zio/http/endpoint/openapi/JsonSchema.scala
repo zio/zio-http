@@ -1643,8 +1643,8 @@ object JsonSchema {
    * Returns the leaf predicates of a ZIO Schema validation that JSON Schema
    * keywords can express. Both sides of `&&` are kept, `||` gives nothing, and
    * so does a predicate such as `equalTo`. Inside `!` (or with `not = true`),
-   * `maxLength(n)` becomes `minLength(n)`, `minLength(n)` becomes
-   * `maxLength(n)`, an `Int` bound `greaterThan(n)` becomes `lessThan(n + 1)`
+   * `maxLength(n)` becomes `minLength(n + 1)`, `minLength(n)` becomes
+   * `maxLength(n - 1)`, an `Int` bound `greaterThan(n)` becomes `lessThan(n + 1)`
    * and `lessThan(n)` becomes `greaterThan(n - 1)`, and a `regex` is kept as it
    * is; an inverted `Float`, `Double` or `BigDecimal` bound throws a
    * `java.lang.IllegalArgumentException`, and an inverted `Long`, `Short` or
@@ -1660,11 +1660,11 @@ object JsonSchema {
       case Bool.Leaf(Predicate.Contramap(p, _))                                                                 =>
         flatten(p.asInstanceOf[Bool[Predicate[_]]], not)
       case Bool.Leaf(Predicate.Str.MaxLength(l)) if not                                                         =>
-        Chunk(Predicate.Str.MinLength(l).asInstanceOf[Predicate[_]])
+        Chunk(Predicate.Str.MinLength(l + 1).asInstanceOf[Predicate[_]])
       case Bool.Leaf(Predicate.Str.MaxLength(l))                                                                =>
         Chunk(Predicate.Str.MaxLength(l).asInstanceOf[Predicate[_]])
       case Bool.Leaf(Predicate.Str.MinLength(l)) if not                                                         =>
-        Chunk(Predicate.Str.MaxLength(l).asInstanceOf[Predicate[_]])
+        Chunk(Predicate.Str.MaxLength(l - 1).asInstanceOf[Predicate[_]])
       case Bool.Leaf(Predicate.Str.MinLength(l))                                                                =>
         Chunk(Predicate.Str.MinLength(l).asInstanceOf[Predicate[_]])
       case Bool.Leaf(Predicate.Str.Matches(r))                                                                  =>
