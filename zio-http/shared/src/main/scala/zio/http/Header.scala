@@ -2127,12 +2127,14 @@ object Header {
     /**
      * Parses one directive, or several separated by commas into a `Multiple`.
      * Directive names are case-sensitive; a directive that takes seconds, such
-     * as `max-age`, gets `0` when its value is missing or not a number. Returns
-     * `Left` with a message that starts with `Unknown cache control value: `
-     * for an unknown or empty directive.
+     * as `max-age`, gets `0` when its value is missing or not a number. Empty
+     * list elements are ignored (RFC 9110, section 5.6.1). Returns `Left` with
+     * a message that starts with `Unknown cache control value: ` for an unknown
+     * directive, or when there is no directive.
      */
     def parse(value: String): Either[String, CacheControl] = {
-      val index = value.indexOf(",")
+      val directives = value.split(",").filter(_.trim.nonEmpty).mkString(",")
+      val index      = directives.indexOf(",")
 
       @tailrec def loop(value: String, index: Int, acc: Chunk[CacheControl]): Either[String, Chunk[CacheControl]] = {
         if (index == -1) {
@@ -2157,9 +2159,9 @@ object Header {
       }
 
       if (index == -1)
-        identifyCacheControl(value)
+        identifyCacheControl(directives)
       else
-        loop(value, index, Chunk.empty[CacheControl]).flatMap { cacheControls =>
+        loop(directives, index, Chunk.empty[CacheControl]).flatMap { cacheControls =>
           NonEmptyChunk.fromChunk(cacheControls) match {
             case None        => Left("Cache-Control header must contain at least one value")
             case Some(value) => Right(Multiple(value))
