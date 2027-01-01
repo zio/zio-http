@@ -52,8 +52,8 @@ trait ZClientPlatformSpecific {
    * A layer that creates a `Client` from a [[ZClient.Config]] in the
    * environment. The layer is fresh: each use builds a new client instead of
    * sharing one. Inside one `provide` or `ZLayer.make`, though, the layers that
-   * need a client share it, and on the JVM its connection pool too. To give them
-   * separate clients, build them with separate `ZLayer.make` calls.
+   * need a client share it, and on the JVM its connection pool too. To give
+   * them separate clients, build them with separate `ZLayer.make` calls.
    *
    * On the JVM, this layer uses the Netty driver and also needs a `NettyConfig`
    * and a [[DnsResolver]]. On Scala.js, it uses the Fetch API.
