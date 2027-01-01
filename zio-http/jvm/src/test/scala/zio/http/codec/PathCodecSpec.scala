@@ -174,6 +174,20 @@ object PathCodecSpec extends ZIOHttpSpec {
             int("baz")
           assertTrue(codec.decode(Path("/abc/foo/cba133333333333/bar/42")) == Right(("abc", "cba", 133333333333L, 42)))
         },
+        test("smallest and largest numbers") {
+          val ints  = PathCodec.empty / (SegmentCodec.literal("n") ~ SegmentCodec.int("a"))
+          val longs = PathCodec.empty / (SegmentCodec.literal("n") ~ SegmentCodec.long("a"))
+
+          assertTrue(
+            ints.decode(Path("/n-2147483648")) == Right(Int.MinValue),
+            ints.decode(Path("/n2147483647")) == Right(Int.MaxValue),
+            ints.decode(Path("/n00000000012")) == Right(12),
+            ints.decode(Path("/n2147483648")).isLeft,
+            longs.decode(Path("/n-9223372036854775808")) == Right(Long.MinValue),
+            longs.decode(Path("/n9223372036854775807")) == Right(Long.MaxValue),
+            longs.decode(Path("/n9223372036854775808")).isLeft,
+          )
+        },
         test("trailing literal") {
           val codec = PathCodec.empty /
             string("foo") /

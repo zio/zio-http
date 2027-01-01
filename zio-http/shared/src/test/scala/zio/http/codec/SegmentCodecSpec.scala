@@ -11,6 +11,9 @@ import zio.http._
 import zio.http.codec.SegmentCodec.literal
 
 object SegmentCodecSpec extends ZIOSpecDefault {
+  private def matches(codec: SegmentCodec[_], segment: String): Boolean =
+    codec.matches(Chunk(segment), 0) == 1
+
   override def spec: Spec[TestEnvironment with Scope, Any] = suite("SegmentCodec")(
     test("combining literals is simplified to a single literal") {
       val combineLitLit = Try(
@@ -99,6 +102,59 @@ object SegmentCodecSpec extends ZIOSpecDefault {
         val uuid  = new UUID(101, 304)
         val path  = Chunk("api", uuid.toString())
         assertTrue(codec.matches(path, 1) == 1)
+      },
+      test("int") {
+        val codec = SegmentCodec.int("id")
+        val valid = List("0", "7", "12", "-5", "00000000012", "2147483647", "-2147483648")
+        val other = List("", "-", "--5", "x", "-x", "abc", "12x", "1x2", "2147483648", "-2147483649", "99999999999")
+        assertTrue(
+          valid.filter(matches(codec, _)) == valid,
+          other.filter(matches(codec, _)) == Nil,
+        )
+      },
+      test("long") {
+        val codec = SegmentCodec.long("id")
+        val valid =
+          List("0", "7", "12", "-5", "00000000000000000012", "9223372036854775807", "-9223372036854775808")
+        val other =
+          List("", "-", "x", "abc", "12x", "9223372036854775808", "-9223372036854775809", "99999999999999999999")
+        assertTrue(
+          valid.filter(matches(codec, _)) == valid,
+          other.filter(matches(codec, _)) == Nil,
+        )
+      },
+      test("literal followed by a number") {
+        val codec = literal("user-") ~ SegmentCodec.int("id")
+        val valid = List("user-1", "user-12", "user--5", "user-00000000012", "user-2147483647", "user--2147483648")
+        val other = List("user-", "user--", "user-x", "user-abc", "user-12x", "user-2147483648", "user--2147483649")
+        assertTrue(
+          valid.filter(matches(codec, _)) == valid,
+          other.filter(matches(codec, _)) == Nil,
+        )
+      },
+      test("number followed by a literal") {
+        val codec = SegmentCodec.long("id") ~ ".json"
+        val valid = List("1.json", "-5.json", "-9223372036854775808.json")
+        val other = List(".json", "-.json", "x.json", "1.jsonx", "1.jso", "1", "9223372036854775808.json")
+        assertTrue(
+          valid.filter(matches(codec, _)) == valid,
+          other.filter(matches(codec, _)) == Nil,
+        )
+      },
+      test("number followed by another codec") {
+        val numbers = SegmentCodec.int("a") ~ "_" ~ SegmentCodec.long("b")
+        val text    = SegmentCodec.int("a") ~ SegmentCodec.string("b")
+        assertTrue(
+          matches(numbers, "1_2"),
+          !matches(numbers, "1_"),
+          !matches(numbers, "1_x"),
+          !matches(numbers, "1_2x"),
+          matches(text, "12abc"),
+          matches(text, "12"),
+          !matches(text, "abc"),
+          !matches(text, "2147483648abc"),
+          !matches(literal("user-") ~ SegmentCodec.string("name"), "user-"),
+        )
       },
     ),
     suite("hashCode")(
