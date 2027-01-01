@@ -1644,11 +1644,11 @@ object JsonSchema {
    * keywords can express. Both sides of `&&` are kept, `||` gives nothing, and
    * so does a predicate such as `equalTo`. Inside `!` (or with `not = true`),
    * `maxLength(n)` becomes `minLength(n + 1)`, `minLength(n)` becomes
-   * `maxLength(n - 1)`, an `Int` bound `greaterThan(n)` becomes `lessThan(n + 1)`
-   * and `lessThan(n)` becomes `greaterThan(n - 1)`, and a `regex` is kept as it
-   * is; an inverted `Float`, `Double` or `BigDecimal` bound throws a
-   * `java.lang.IllegalArgumentException`, and an inverted `Long`, `Short` or
-   * `BigInt` bound throws a `java.lang.ClassCastException`.
+   * `maxLength(n - 1)`, an `Int` bound `greaterThan(n)` becomes
+   * `lessThan(n + 1)` and `lessThan(n)` becomes `greaterThan(n - 1)`, and a
+   * `regex` is kept as it is; an inverted `Float`, `Double` or `BigDecimal`
+   * bound throws a `java.lang.IllegalArgumentException`, and an inverted
+   * `Long`, `Short` or `BigInt` bound throws a `java.lang.ClassCastException`.
    */
   def flatten(value: Bool[Predicate[_]], not: Boolean = false): Chunk[Predicate[_]] = {
     value match {
