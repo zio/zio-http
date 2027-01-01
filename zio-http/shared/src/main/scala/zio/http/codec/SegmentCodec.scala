@@ -137,10 +137,9 @@ sealed trait SegmentCodec[A] { self =>
   /**
    * Returns the position in `segment` where the text that this codec matches,
    * starting at `from`, ends, or -1 when it does not match there. It is used to
-   * match codecs combined with `~`. For a literal it is the index after the
-   * match (`literal("ab")` in `"ab"` gives 2); for `int` and `long` codecs
-   * whose digits run to the end of `segment` it is the index of the last digit
-   * (`int("id")` in `"12"` gives 1).
+   * match codecs combined with `~`. It is the index after the match:
+   * `literal("ab")` in `"ab"` and `int("id")` in `"12"` both give 2. `int` and
+   * `long` codecs do not match a number that does not fit into the type.
    */
   def inSegmentUntil(segment: String, from: Int): Int
 
@@ -541,6 +540,22 @@ object SegmentCodec {
 
   }
 
+  private def numberUntil(segment: String, from: Int, min: Long): Int = {
+    val isNegative = from < segment.length && segment.charAt(from) == '-'
+    val start      = if (isNegative) from + 1 else from
+    // Accumulates negatively, because the smallest value has no positive counterpart
+    val limit      = if (isNegative) min else min + 1
+    var value      = 0L
+    var i          = start
+    while (i < segment.length && segment.charAt(i).isDigit) {
+      val digit = Character.digit(segment.charAt(i), 10)
+      if (value < limit / 10 || value * 10 < limit + digit) return -1
+      value = value * 10 - digit
+      i += 1
+    }
+    if (i == start) -1 else i
+  }
+
   private[http] final case class IntSeg(name: String) extends SegmentCodec[Int] {
 
     def format(value: Int): Path = Path(s"/$value")
@@ -549,22 +564,12 @@ object SegmentCodec {
       if (index < 0 || index >= segments.length) -1
       else {
         val lastIndex = inSegmentUntil(segments(index), 0)
-        if (lastIndex == -1 || lastIndex + 1 != segments(index).length) -1
+        if (lastIndex == -1 || lastIndex != segments(index).length) -1
         else 1
       }
 
     override def inSegmentUntil(segment: String, from: Int): Int =
-      if (segment.isEmpty || from >= segment.length) {
-        -1
-      } else {
-        var i          = from
-        val isNegative = segment.charAt(i) == '-'
-        // 10 digits is the maximum for an Int
-        val maxDigits  = if (isNegative) 11 else 10
-        if (segment.length > 1 && isNegative) i += 1
-        while (i + 1 < segment.length && i - from < maxDigits && segment.charAt(i).isDigit) i += 1
-        i
-      }
+      numberUntil(segment, from, Int.MinValue.toLong)
 
   }
 
@@ -576,24 +581,13 @@ object SegmentCodec {
       if (index < 0 || index >= segments.length) -1
       else {
         val lastIndex = inSegmentUntil(segments(index), 0)
-        if (lastIndex == -1 || lastIndex + 1 != segments(index).length) -1
+        if (lastIndex == -1 || lastIndex != segments(index).length) -1
         else 1
       }
     }
 
-    override def inSegmentUntil(segment: String, from: Int): Int = {
-      if (segment.isEmpty || from >= segment.length) {
-        -1
-      } else {
-        var i          = from
-        val isNegative = segment.charAt(i) == '-'
-        // 19 digits is the maximum for a Long
-        val maxDigits  = if (isNegative) 20 else 19
-        if (segment.length > 1 && isNegative) i += 1
-        while (i + 1 < segment.length && i - from < maxDigits && segment.charAt(i).isDigit) i += 1
-        i
-      }
-    }
+    override def inSegmentUntil(segment: String, from: Int): Int =
+      numberUntil(segment, from, Long.MinValue)
 
   }
   private[http] final case class Text(name: String) extends SegmentCodec[String] {
@@ -683,15 +677,18 @@ object SegmentCodec {
         val length  = segment.length
         var from    = 0
         var i       = 0
+        var number  = false
         while (i < flattened.length) {
-          if (from >= length) return -1
           val codec = flattened(i)
+          // A string directly after a number may be empty
+          if (from >= length && !(number && codec.isInstanceOf[Text])) return -1
           val s     = codec.inSegmentUntil(segment, from)
           if (s == -1) return -1
           from = s
+          number = codec.isInstanceOf[IntSeg] || codec.isInstanceOf[LongSeg]
           i += 1
         }
-        1
+        if (from == length) 1 else -1
       }
 
     override def inSegmentUntil(segment: String, from: Int): Int = {

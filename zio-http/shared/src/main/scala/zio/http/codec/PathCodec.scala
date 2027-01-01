@@ -411,14 +411,12 @@ sealed trait PathCodec[A] extends codec.PathCodecPlatformSpecific { self =>
           while (end < size && value(end).isDigit) end += 1
           if (end == j) {
             return "Expected integer path segment but found end of segment"
-          } else if (end - j > 10) {
-            return "Expected integer path segment but found: " + value.substring(j, end)
           } else {
 
             try {
-              val int = parseInt(value, j, end, 10)
+              val int = parseInt(value, if (isNegative) j - 1 else j, end, 10)
               j = end
-              if (isNegative) stack.push(-int) else stack.push(int)
+              stack.push(int)
             } catch {
               case _: NumberFormatException =>
                 return "Expected integer path segment but found: " + value.substring(j, end)
@@ -431,13 +429,11 @@ sealed trait PathCodec[A] extends codec.PathCodecPlatformSpecific { self =>
           while (end < size && value(end).isDigit) end += 1
           if (end == j) {
             return "Expected long path segment but found end of segment"
-          } else if (end - j > 19) {
-            return "Expected long path segment but found: " + value.substring(j, end)
           } else {
             try {
-              val long = parseLong(value, j, end, 10)
+              val long = parseLong(value, if (isNegative) j - 1 else j, end, 10)
               j = end
-              if (isNegative) stack.push(-long) else stack.push(long)
+              stack.push(long)
             } catch {
               case _: NumberFormatException => return "Expected long path segment but found: " + value.substring(j, end)
             }

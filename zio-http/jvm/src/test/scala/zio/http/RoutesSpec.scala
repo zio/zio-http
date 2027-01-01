@@ -16,6 +16,7 @@
 
 package zio.http
 
+import zio._
 import zio.test._
 
 import zio.http.codec.{PathCodec, SegmentCodec}
@@ -48,6 +49,48 @@ object RoutesSpec extends ZIOHttpSpec {
       for {
         result <- app.runZIO(Request(body = body))
       } yield assertTrue(result.body == body)
+    },
+    test("segments that are not a valid number are not found") {
+      val routes   = Routes(
+        Method.GET / "int" / int("id")   -> handler((id: Int, _: Request) => Response.text(id.toString)),
+        Method.GET / "long" / long("id") -> handler((id: Long, _: Request) => Response.text(id.toString)),
+        Method.GET / "combined" / (SegmentCodec.literal("user-") ~ SegmentCodec.int("id")) ->
+          handler((id: Int, _: Request) => Response.text(id.toString)),
+      )
+      val found    = List("/int/12", "/int/-2147483648", "/long/12", "/combined/user-12", "/combined/user--2147483648")
+      val notFound = List(
+        "/int/abc",
+        "/int/x",
+        "/int/-",
+        "/int/12x",
+        "/int/2147483648",
+        "/long/abc",
+        "/long/12x",
+        "/long/9223372036854775808",
+        "/combined/user-abc",
+        "/combined/user-x",
+        "/combined/user-12x",
+      )
+
+      for {
+        ok      <- ZIO.foreach(found)(path => routes.runZIO(Request.get(path)).map(path -> extractStatus(_)))
+        missing <- ZIO.foreach(notFound)(path => routes.runZIO(Request.get(path)).map(path -> extractStatus(_)))
+      } yield assertTrue(
+        ok == found.map(_ -> Status.Ok),
+        missing == notFound.map(_ -> Status.NotFound),
+      )
+    },
+    test("a segment that is not a valid number falls back to a string route") {
+      val routes = Routes(
+        Method.GET / "items" / string("name") -> handler((_: String, _: Request) => Response.text("string")),
+        Method.GET / "items" / int("id")      -> handler((_: Int, _: Request) => Response.text("int")),
+      )
+
+      for {
+        bodies <- ZIO.foreach(List("12", "x", "12x", "2147483648")) { segment =>
+          routes.runZIO(Request.get(s"/items/$segment")).flatMap(_.body.asString)
+        }
+      } yield assertTrue(bodies == List("int", "string", "string", "string"))
     },
     test("routes with different path parameter arities should all be handled") {
       val one    = Method.GET / string("first") -> Handler.ok
