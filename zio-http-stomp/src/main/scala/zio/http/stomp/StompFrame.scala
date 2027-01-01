@@ -199,8 +199,8 @@ object StompFrame {
       val colonIndex = line.indexOf(':')
 
       if (colonIndex > 0) {
-        val key   = decodeHeaderKey(line.substring(0, colonIndex))
-        val value = decodeHeaderValue(line.substring(colonIndex + 1))
+        val key   = decodeHeader(line.substring(0, colonIndex))
+        val value = decodeHeader(line.substring(colonIndex + 1))
 
         // STOMP 1.2: first header wins in case of duplicates
         if (!headers.contains(key)) {
@@ -227,26 +227,41 @@ object StompFrame {
     Right(StompFrame(command, headers.toMap, bodyBytes))
   }
 
-  /**
-   * Decode special characters in header keys according to STOMP 1.2
-   */
-  private def decodeHeaderKey(key: String): String = {
-    key
-      .replace("\\c", ":")
-      .replace("\\n", "\n")
-      .replace("\\r", "\r")
-      .replace("\\\\", "\\")
-  }
-
-  /**
-   * Decode special characters in header values according to STOMP 1.2
-   */
-  private def decodeHeaderValue(value: String): String = {
-    value
-      .replace("\\c", ":")
-      .replace("\\n", "\n")
-      .replace("\\r", "\r")
-      .replace("\\\\", "\\")
+  private def decodeHeader(s: String): String = {
+    val firstBackslash = s.indexOf('\\')
+    if (firstBackslash < 0) s
+    else {
+      val builder = new StringBuilder(s.length)
+      builder.append(s.substring(0, firstBackslash))
+      var i       = firstBackslash
+      val len     = s.length
+      while (i < len) {
+        val c = s.charAt(i)
+        if (c == '\\' && i + 1 < len) {
+          s.charAt(i + 1) match {
+            case 'c'  =>
+              builder.append(':')
+              i += 2
+            case 'n'  =>
+              builder.append('\n')
+              i += 2
+            case 'r'  =>
+              builder.append('\r')
+              i += 2
+            case '\\' =>
+              builder.append('\\')
+              i += 2
+            case _    =>
+              builder.append('\\')
+              i += 1
+          }
+        } else {
+          builder.append(c)
+          i += 1
+        }
+      }
+      builder.toString
+    }
   }
 
   /**
