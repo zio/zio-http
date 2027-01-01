@@ -139,6 +139,55 @@ object StompFrameSpec extends ZIOSpecDefault {
             Right(Some("line1\nline2\rcolons:here\\backslash")),
         )
       },
+      test("round-trip header values with backslashes and escape characters") {
+        val values = List(
+          "C:\\temp",
+          "C:\\new",
+          "C:\\readme",
+          "C:\\cache",
+          "a\\\\b",
+          "trailing\\",
+          "\\\n\\\r\\:",
+          "\n\r:",
+        )
+
+        val results = values.map { value =>
+          val frame = StompFrame(StompCommand.Send, Map("path" -> value))
+          StompFrame.decode(frame.encode).map(_.header("path"))
+        }
+
+        assertTrue(results == values.map(v => Right(Some(v))))
+      },
+      test("round-trip header keys with backslashes and escape characters") {
+        val headers = Map(
+          "key\\new"       -> "v1",
+          "key\\readme"    -> "v2",
+          "key\\cache"     -> "v3",
+          "key:name\n\r\\" -> "v4",
+        )
+        val frame   = StompFrame(StompCommand.Send, headers)
+        val decoded = StompFrame.decode(frame.encode)
+
+        assertTrue(decoded.map(_.headers) == Right(headers))
+      },
+      test("preserve undefined escapes and trailing backslash when decoding headers") {
+        val content = "SEND\nraw\\key\\:raw\\tvalue\\\n\n\u0000"
+        val decoded = StompFrame.decode(Chunk.fromArray(content.getBytes(Charsets.Utf8)))
+
+        assertTrue(decoded.map(_.header("raw\\key\\")) == Right(Some("raw\\tvalue\\")))
+      },
+      test("round-trip arbitrary ASCII header keys and values with backslashes and escapes") {
+        val charGen  = Gen.elements('\\', 'n', 'r', 'c', '\n', '\r', ':', 't', 'a')
+        val keyGen   = Gen.listOfBounded(1, 16)(charGen).map(_.mkString)
+        val valueGen = Gen.listOfBounded(0, 16)(charGen).map(_.mkString)
+
+        check(keyGen, valueGen) { (key, value) =>
+          val frame   = StompFrame(StompCommand.Send, Map(key -> value))
+          val decoded = StompFrame.decode(frame.encode)
+
+          assertTrue(decoded.map(_.header(key)) == Right(Some(value)))
+        }
+      },
       test("handle multiple line body") {
         val body  = "line1\nline2\nline3"
         val frame = StompFrame.send(
