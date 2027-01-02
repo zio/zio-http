@@ -25,7 +25,7 @@ Server.serve requires all errors to be handled (error type must be Response).
 To fix this, handle your errors before serving:
 
   - routes.handleError(err => Response.internalServerError(err.toString))
-  - routes.sandbox  // converts all errors to 500 responses
+  - routes.sandbox  // converts errors to responses via Response.fromCause
   - route.handleError(...)  // handle per-route
 
 Your current error type is: ${Err}
