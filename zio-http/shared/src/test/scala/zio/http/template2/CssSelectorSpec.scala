@@ -25,6 +25,51 @@ object CssSelectorSpec extends ZIOSpecDefault {
         assertTrue(universal.toString == "*")
       },
     ),
+    suite("CompleteAttribute Selectors")(
+      test("single class attribute selector matches CssSelector.class") {
+        val multi  = className := "card"
+        val single = Dom.attr("class", "card")
+        assertTrue(
+          multi.selector == `class`("card"),
+          multi.selector.render == ".card",
+          single.selector == `class`("card"),
+        )
+      },
+      test("multi-class attribute selector joins classes with And") {
+        val two   = className := ("card", "wide")
+        val three = className := ("card", "wide", "active")
+        assertTrue(
+          two.selector == (`class`("card") & `class`("wide")),
+          two.selector.render == ".card.wide",
+          three.selector.render == ".card.wide.active",
+          (div & two).render == "div.card.wide",
+        )
+      },
+      test("string class attribute splits on whitespace") {
+        val spaced     = Dom.attr("class", "card wide")
+        val extraSpace = Dom.attr("class", "  card   wide  ")
+        val mixedSpace = Dom.attr("class", "card\twide\nactive")
+        assertTrue(
+          spaced.selector.render == ".card.wide",
+          extraSpace.selector.render == ".card.wide",
+          mixedSpace.selector.render == ".card.wide.active",
+        )
+      },
+      test("empty class and non-class attribute selectors are unchanged") {
+        val emptyMulti  = className := List.empty[String]
+        val emptyString = Dom.attr("class", "")
+        val blankString = Dom.attr("class", "   ")
+        val idAttr      = Dom.attr("id", "main")
+        val otherAttr   = Dom.attr("data-role", "main panel")
+        assertTrue(
+          emptyMulti.selector == `class`(""),
+          emptyString.selector == `class`(""),
+          blankString.selector == `class`("   "),
+          idAttr.selector == id("main"),
+          otherAttr.selector.render == """*[data-role="main panel"]""",
+        )
+      },
+    ),
     suite("Combinator Rendering")(
       test("child combinator (>) renders correctly") {
         val child      = div > p

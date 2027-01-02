@@ -620,15 +620,23 @@ object Dom {
   }
 
   /**
-   * An attribute with a name and a value. Its `selector` is `.value` for the
-   * `class` attribute, `#value` for `id`, and `*[name="value"]` for other
-   * names, where the value is `value.toString`; a boolean value gives `true` or
-   * `false`.
+   * An attribute with a name and a value. Its `selector` is `.value` for a
+   * single `class` name (or `.a.b` for whitespace-separated names), `#value`
+   * for `id`, and `*[name="value"]` for other names, where the value is
+   * `value.toString`; a boolean value gives `true` or `false`.
    */
   final case class CompleteAttribute(name: String, value: AttributeValue) extends Attribute with CssSelectable {
     override val selector: CssSelector =
       name match {
-        case "class" => CssSelector.`class`(value.toString)
+        case "class" =>
+          val raw = value.toString
+          raw
+            .split("\\s+")
+            .iterator
+            .filter(_.nonEmpty)
+            .map(CssSelector.`class`)
+            .reduceOption[CssSelector](_ & _)
+            .getOrElse(CssSelector.`class`(raw))
         case "id"    => CssSelector.id(value.toString)
         case _       => CssSelector.Universal.withAttribute(name, value.toString)
       }
